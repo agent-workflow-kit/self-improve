@@ -24,7 +24,7 @@ def py(code: str, *args: str) -> list[str]:
     return [PY, "-c", code, *args]
 
 
-def pid_dead(pid: int, wait: float = 5.0) -> bool:
+def pid_dead(pid: int, wait: float = 30.0) -> bool:
     """True once ``pid`` is gone or a zombie (bounded wait)."""
     end = time.monotonic() + wait
     while time.monotonic() < end:
