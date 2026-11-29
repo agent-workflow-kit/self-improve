@@ -45,7 +45,7 @@ from typing import Any
 
 from . import gateway, parse
 from .errors import CliError
-from .targets import glob_pattern_error, name_collision, path_error
+from .targets import glob_pattern_error, name_collision, name_error, path_error
 
 MAX_FILE_BYTES = 1024 * 1024
 """Cap per config file (``config.yaml`` and each drop-in)."""
@@ -360,10 +360,21 @@ def _check_rules(merged: dict[str, Any]) -> None:
     profile = draft.get("permission_profile")
     if profile is not None and path_error(profile) is not None:
         raise _Problem("draft.permission_profile", "The path is not absolute and normal.")
+    for index, entry in enumerate(merged.get("targets", [])):
+        fields = [(f"targets[{index}].name", entry["name"])] if "name" in entry else []
+        fields += [
+            (f"targets[{index}].aliases[{j}]", alias)
+            for j, alias in enumerate(entry.get("aliases", []))
+        ]
+        for field, text in fields:
+            if name_error(text) is not None:
+                raise _Problem(field, "The name has a control, format or separator character.")
     collision = name_collision(merged.get("targets", []))
     if collision is not None:
         raise _Problem(*collision)
     for index, entry in enumerate(merged.get("targets", [])):
+        # todo(#12): the size caps are checked before ``~/`` expansion here; #12 must re-run
+        # normalize_path (with the caps) on the expanded path.
         if path_error(entry["path"]) is not None:
             raise _Problem(f"targets[{index}].path", "The path is not absolute and normal.")
     for name, hooks in merged.get("hooks", {}).items():

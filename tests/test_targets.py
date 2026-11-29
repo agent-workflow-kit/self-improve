@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import random
 from pathlib import Path
 
 import pytest
@@ -95,7 +97,7 @@ def test_path_error_never_echoes_the_value() -> None:
     assert "secret-token" not in str(err.value)
 
 
-@pytest.mark.parametrize("bad_home", ["", "rel", "/", "/h//x", "/h/", "/h/../x", "/h\n"])
+@pytest.mark.parametrize("bad_home", ["", "rel", "/h//x", "/h/", "/h/../x", "/h\n"])
 def test_a_bad_home_or_cwd_is_refused(bad_home: str) -> None:
     with pytest.raises(targets.PathError):
         targets.normalize_path("~/x", home=bad_home, cwd=CWD)
@@ -304,8 +306,15 @@ def test_matching_cost_scales_roughly_linearly_with_path_length() -> None:
 # --- tiers ------------------------------------------------------------------------------------
 
 
+def decide(path: str, **kw: object) -> targets.TierDecision:
+    kw.setdefault("executable", False)
+    kw.setdefault("runtime_refused", [])
+    kw.setdefault("xdg_state_home", None)
+    return targets.tier_of(path, home=kw.pop("home", HOME), **kw)  # type: ignore[arg-type]
+
+
 def tier(path: str, **kw: object) -> str:
-    return targets.tier_of(path, home=HOME, **kw).tier  # type: ignore[arg-type]
+    return decide(path, **kw).tier
 
 
 @pytest.mark.parametrize(
@@ -391,7 +400,7 @@ def test_ordinary_defaults(path: str) -> None:
 
 def test_the_execute_bit_makes_an_ordinary_path_sensitive() -> None:
     assert tier("/p/CLAUDE.md", executable=False) == "ordinary"
-    decision = targets.tier_of("/p/CLAUDE.md", home=HOME, executable=True)
+    decision = decide("/p/CLAUDE.md", executable=True)
     assert decision.tier == "sensitive"
     assert decision.rule == "execute_bit"
 
@@ -464,32 +473,32 @@ def test_xdg_state_claude_session_root() -> None:
     assert tier("/xs/claude-session/a/b.md", **kw) == "refused"
     assert tier("/xs/other/CLAUDE.md", **kw) == "ordinary"
     # a relative or non-normal value can only add nothing, never raise
-    for bad in ("rel", "/x/../y", "", "/x/"):
+    for bad in ("rel", "", None):
         assert tier("/p/CLAUDE.md", xdg_state_home=bad) == "ordinary"
 
 
 def test_tier_is_pure_in_the_path_and_lists() -> None:
-    first = targets.tier_of("/p/CLAUDE.md", home=HOME, ordinary=["/p/**"])
-    second = targets.tier_of("/p/CLAUDE.md", home=HOME, ordinary=["/p/**"])
+    first = decide("/p/CLAUDE.md", ordinary=["/p/**"])
+    second = decide("/p/CLAUDE.md", ordinary=["/p/**"])
     assert first == second
 
 
 def test_tier_refuses_a_non_normal_path() -> None:
     for bad in ("rel", "/a/../b", "/a//b", "/a/", "/a\x00b", ""):
         with pytest.raises(ValueError):
-            targets.tier_of(bad, home=HOME)
+            decide(bad)
 
 
 def test_tier_names_the_rule_that_decided() -> None:
-    assert targets.tier_of("/home/u/.ssh/x", home=HOME).rule == "~/.ssh/**"
-    assert targets.tier_of("/p/CLAUDE.md", home=HOME).rule == "**/CLAUDE.md"
-    assert targets.tier_of("/p/Makefile", home=HOME).rule == "default"
-    assert targets.tier_of("/w/n.md", home=HOME, refuse=["/w/**"]).rule == "/w/**"
+    assert decide("/home/u/.ssh/x").rule == "~/.ssh/**"
+    assert decide("/p/CLAUDE.md").rule == "**/CLAUDE.md"
+    assert decide("/p/Makefile").rule == "default"
+    assert decide("/w/n.md", refuse=["/w/**"]).rule == "/w/**"
 
 
 def test_tier_cost_does_not_blow_up_on_a_deep_path() -> None:
     deep = "/" + "/".join(["skills"] * 500) + "/x.md"
-    timing.assert_cpu_under(lambda: targets.tier_of(deep, home=HOME), ceiling=5.0)
+    timing.assert_cpu_under(lambda: decide(deep), ceiling=5.0)
 
 
 # --- target names -----------------------------------------------------------------------------
@@ -539,3 +548,134 @@ def test_name_collision_is_linear() -> None:
     many = [entry(f"n{i}", [f"a{i}", f"b{i}"]) for i in range(256)]
     timing.assert_cpu_under(lambda: targets.name_collision(many), ceiling=2.0)
     assert targets.name_collision(many) is None
+
+
+# --- review hardening (issue #9) --------------------------------------------------------------
+
+
+def test_configured_ordinary_is_case_exact() -> None:
+    assert tier("/w/x.md", ordinary=["/W/**"]) == "sensitive"
+    assert decide("/w/x.md", ordinary=["/W/**"]).rule == "default"
+    assert tier("/W/x.md", ordinary=["/W/**"]) == "ordinary"
+
+
+def test_tier_of_requires_executable_runtime_refused_and_xdg() -> None:
+    full = {"executable": False, "runtime_refused": [], "xdg_state_home": None}
+    for missing in full:
+        kw = {k: v for k, v in full.items() if k != missing}
+        with pytest.raises(TypeError):
+            targets.tier_of("/p/CLAUDE.md", home=HOME, **kw)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("root", ["/plug/dir/", "~/plug", "~", "/", "rel", "/a/../b", "/a//b", ""])
+def test_a_bad_runtime_refused_root_raises_without_echo(root: str) -> None:
+    with pytest.raises(ValueError) as err:
+        decide("/p/CLAUDE.md", runtime_refused=["/ok", root])
+    assert root not in str(err.value) or root == ""
+
+
+def test_a_bad_root_raises_even_when_an_earlier_root_matches() -> None:
+    with pytest.raises(ValueError):
+        decide("/ok/x", runtime_refused=["/ok", "/bad/"])
+
+
+def test_xdg_state_home_is_normalized_lexically() -> None:
+    for xdg in ("/xs/", "/xs//", "/xs/./", "/xs/sub/..", "/xs"):
+        assert tier("/xs/claude-session/a.md", xdg_state_home=xdg) == "refused", xdg
+    assert tier("/xs/claude-sessionx/CLAUDE.md", xdg_state_home="/xs/") == "ordinary"
+    assert tier("/y/claude-session/a.md", xdg_state_home="/xs/sub/../../y") == "refused"
+    assert tier("/xs/claude-session/a.md", xdg_state_home="rel/xs") == "sensitive"
+    assert tier("/xs/claude-session/a.md", xdg_state_home=None) == "sensitive"
+
+
+def test_an_invalid_configured_pattern_raises_value_error() -> None:
+    for kw in ("refuse", "sensitive", "ordinary"):
+        with pytest.raises(ValueError):
+            decide("/p/x.md", **{kw: ["a/b"]})
+    with pytest.raises(ValueError):
+        decide("/p/x.md", home="rel")
+
+
+def test_normalize_path_accepts_root_as_cwd_and_home() -> None:
+    assert targets.normalize_path("a/b", home=HOME, cwd="/") == "/a/b"
+    assert targets.normalize_path("~/a", home="/", cwd=CWD) == "/a"
+    assert targets.normalize_path("/a", home="/", cwd="/") == "/a"
+    with pytest.raises(targets.PathError):
+        targets.normalize_path("~", home="/", cwd=CWD)  # the root itself is no target
+    with pytest.raises(targets.PathError):
+        targets.normalize_path("a//b", home=HOME, cwd="/")
+
+
+def test_tier_with_home_root_does_not_raise() -> None:
+    assert tier("/.ssh/x", home="/") == "refused"
+    assert tier("/CLAUDE.md", home="/") == "ordinary"
+    assert tier("/x", home="/", refuse=["~/x"]) == "refused"
+
+
+def test_caps_apply_to_the_joined_relative_path() -> None:
+    cwd = "/" + "/".join(["d" * 200] * 20)  # 4020 bytes, fine alone
+    assert targets.normalize_path("ok", home=HOME, cwd=cwd).endswith("/ok")
+    with pytest.raises(targets.PathError):
+        targets.normalize_path("x" * 100, home=HOME, cwd=cwd)
+    with pytest.raises(targets.PathError):
+        targets.normalize_path("~/" + "y" * 256, home=HOME, cwd=CWD)
+
+
+def test_tier_of_is_stable_over_generated_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = random.Random(20261129)
+    names = [".ssh", ".SSH", "id_rsa", "CLAUDE.md", "claude.md", "x.md", ".env", "skills", "a.pem"]
+    pools = ["/home/u", "/p", "/w", "/home/u/.claude", "/home/u/.config", "/opt/pkg"]
+    flipped = 0
+    for _ in range(200):
+        path = rng.choice(pools)
+        path += "".join("/" + rng.choice(names) for _ in range(rng.randint(0, 3)))
+        path += "/" + rng.choice(names)
+        kw: dict[str, object] = {
+            "executable": rng.random() < 0.5,
+            "refuse": rng.sample(["/w/**", "*.md", "/p/.ssh/**"], rng.randint(0, 2)),
+            "sensitive": rng.sample(["/p/**", "x.md"], rng.randint(0, 2)),
+            "ordinary": rng.sample(["**/*.md", "/home/**"], rng.randint(0, 2)),
+            "runtime_refused": rng.sample(["/opt/pkg", "/p/skills"], rng.randint(0, 2)),
+            "xdg_state_home": rng.choice([None, "/home/u/.state", "/home/u/.state/"]),
+        }
+        base = decide(path, **kw)
+        for _repeat in range(2):
+            assert decide(path, **kw) == base
+        monkeypatch.setenv("HOME", "/evil")
+        old = os.getcwd()
+        monkeypatch.chdir("/")
+        assert decide(path, **kw) == base
+        monkeypatch.chdir(old)
+        # equivalent argument forms: tuple vs list, generator, reordered lists, trailing slash xdg
+        same = dict(kw)
+        for key in ("refuse", "sensitive", "ordinary", "runtime_refused"):
+            same[key] = tuple(kw[key])  # type: ignore[call-overload]
+        xdg = kw["xdg_state_home"]
+        if isinstance(xdg, str):
+            same["xdg_state_home"] = xdg.rstrip("/")
+        assert decide(path, **same) == base
+        # reordering a list may change which rule is named, never the tier
+        shuffled = {k: (list(reversed(v)) if isinstance(v, list) else v) for k, v in kw.items()}
+        assert decide(path, **shuffled).tier == base.tier
+        # it can fail: adding a refused entry that names the path changes the tier
+        if base.tier != "refused":
+            more = dict(kw, refuse=[*kw["refuse"], path])  # type: ignore[misc]
+            after = decide(path, **more)
+            assert after.tier == "refused" and after.rule == path
+            flipped += 1
+    assert flipped > 20
+
+
+def test_refusal_naming_a_built_in_rule_is_the_documented_envelope(golden) -> None:  # type: ignore[no-untyped-def]
+    decision = decide("/home/u/.ssh/id_x")
+    assert decision.tier == "refused"
+    envelope = CliError("refused.refused_target", rule=decision.rule).envelope()
+    assert envelope["error"]["details"] == {"reason": "refused_target", "rule": "~/.ssh/**"}
+    golden.check_json("targets/refused_target_builtin_rule.json", envelope)
+
+
+def test_refusal_naming_a_runtime_root_is_the_documented_envelope(golden) -> None:  # type: ignore[no-untyped-def]
+    decision = decide("/opt/pkg/self_improve/x.py", runtime_refused=["/opt/pkg/self_improve"])
+    assert decision.tier == "refused"
+    envelope = CliError("refused.refused_target", rule=decision.rule).envelope()
+    golden.check_json("targets/refused_target_runtime_root.json", envelope)

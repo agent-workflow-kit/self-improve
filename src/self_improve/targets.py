@@ -10,6 +10,7 @@ Error text is fixed: a rejected path or pattern is never echoed.
 
 from __future__ import annotations
 
+import posixpath
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -73,13 +74,14 @@ def normalize_path(raw: str, *, home: str, cwd: str) -> str:
         raise PathError("The path is empty or holds an unsupported character.")
     if raw == "~" or raw.startswith("~/"):
         base = _normal_base(home)
-        joined = base + raw[1:]
+        joined = raw[1:] or "/" if base == "/" else base + raw[1:]
     elif raw.startswith("~"):
         raise PathError("Only a leading ~ or ~/ is supported.")
     elif raw.startswith("/"):
         joined = raw
     else:
-        joined = _normal_base(cwd) + "/" + raw
+        base = _normal_base(cwd)
+        joined = "/" + raw if base == "/" else base + "/" + raw
     problem = path_error(joined)
     if problem is not None:
         raise PathError("The path is not absolute and lexically normal.")
@@ -87,6 +89,8 @@ def normalize_path(raw: str, *, home: str, cwd: str) -> str:
 
 
 def _normal_base(base: str) -> str:
+    if base == "/":
+        return base  # the root is a valid base: ``~/x`` then means ``/x``
     if not base.startswith("/") or path_error(base) is not None:
         raise PathError("The home or working directory is not absolute and normal.")
     return base
@@ -209,7 +213,9 @@ def compile_glob(pattern: str, *, home: str) -> Glob:
         raise ValueError("not in the glob dialect")
     segments: list[_Segment] = []
     if pattern == "~" or pattern.startswith("~/"):
-        segments.extend(_Segment(s, literal=True) for s in _normal_base(home).split("/")[1:])
+        base = _normal_base(home)
+        if base != "/":
+            segments.extend(_Segment(s, literal=True) for s in base.split("/")[1:])
         rest = [] if pattern == "~" else pattern[2:].split("/")
     elif pattern.startswith("/"):
         rest = pattern[1:].split("/")
@@ -217,8 +223,6 @@ def compile_glob(pattern: str, *, home: str) -> Glob:
         rest = pattern.split("/")
         if len(rest) == 1 and rest[0] != "**":
             rest = ["**", rest[0]]  # a bare name is the base name at any depth
-        elif rest == ["**"]:
-            rest = ["**"]
     for text in rest:
         segments.append(_Segment(text, anystar=text == "**"))
     return Glob(pattern, tuple(segments))
@@ -290,34 +294,53 @@ def _under(root: str, path: str) -> bool:
     return path == root or path.startswith(root + "/")
 
 
+def _check_roots(runtime_refused: Iterable[str]) -> list[str]:
+    roots = list(runtime_refused)
+    for root in roots:
+        if root.startswith("~") or path_error(root) is not None:
+            raise ValueError("a runtime refused root is not an absolute normal path")
+    return roots
+
+
 def tier_of(
     path: str,
     *,
     home: str,
-    executable: bool = False,
+    executable: bool,
+    runtime_refused: Iterable[str],
+    xdg_state_home: str | None,
     refuse: Iterable[str] = (),
     sensitive: Iterable[str] = (),
     ordinary: Iterable[str] = (),
-    runtime_refused: Iterable[str] = (),
-    xdg_state_home: str | None = None,
 ) -> TierDecision:
     """The tier of a normalized absolute ``path``: refused, sensitive, ordinary, else sensitive.
 
     Built-in and configured patterns share each tier, and the order (refused, sensitive with the
     execute bit, ordinary) means config can only add refusals and sensitivity, never move a
     built-in refused or sensitive path down. Refused and sensitive matching is ASCII
-    case-insensitive; ordinary is case-exact. ``runtime_refused`` are literal paths (the package
-    directory, plugin directories, the permission profile) that cover themselves and everything
-    below; ``xdg_state_home`` adds ``<it>/claude-session`` only when absolute and normal.
-    Raises ``ValueError`` for a path that is not absolute and lexically normal.
+    case-insensitive (only ``A-Z`` is folded; a Unicode case-fold equivalent on a case-insensitive
+    filesystem lands in the sensitive default); ordinary is case-exact. ``executable``,
+    ``runtime_refused`` and ``xdg_state_home`` are required so that no caller can forget them and
+    fail open. ``runtime_refused`` are literal absolute normal paths (the package directory,
+    plugin directories, the permission profile) that cover themselves and everything below;
+    ``xdg_state_home``, when absolute, is normalized lexically and adds ``<it>/claude-session``;
+    a ``None`` or relative value adds nothing.
+
+    Raises ``ValueError`` (``PathError`` is one) for a ``path`` that is not absolute and lexically
+    normal, for ``home`` that is not an absolute normal directory, for an invalid configured
+    pattern and for a ``runtime_refused`` root that is not absolute and normal, starts with ``~``
+    or is ``/``; the text is fixed and never echoes the value. A caller must treat it as a usage
+    error or a refusal, never as an allowed path.
     """
+    # todo(#10): map ValueError from tier_of to exit 2 or a refusal, and pass a normalized path.
     if path_error(path) is not None or path.startswith("~"):
         raise ValueError("not an absolute normal path")
-    for root in runtime_refused:
+    for root in _check_roots(runtime_refused):
         if _under(root, path):
             return TierDecision("refused", root)
-    if xdg_state_home is not None and path_error(xdg_state_home) is None:
-        if not xdg_state_home.startswith("~") and _under(xdg_state_home + "/claude-session", path):
+    if xdg_state_home is not None and xdg_state_home.startswith("/"):
+        xdg_root = posixpath.normpath(xdg_state_home).rstrip("/") + "/claude-session"
+        if _under(xdg_root, path):
             return TierDecision("refused", "$XDG_STATE_HOME/claude-session")
     for pattern in (*REFUSED_DEFAULTS, *refuse):
         if compile_glob(pattern, home=home).matches(path, ascii_fold=True):
@@ -339,6 +362,13 @@ def tier_of(
 def fold_name(text: str) -> str:
     """The comparison form of a target name or hint: NFKC, case-folded, trimmed."""
     return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", text).casefold()).strip()
+
+
+def name_error(text: str) -> str | None:
+    """Why a target name or alias is refused (a fixed phrase), or ``None``."""
+    if _bad_character(text):
+        return "control, format or surrogate character"
+    return None
 
 
 def name_collision(entries: Sequence[Mapping[str, Any]]) -> tuple[str, str] | None:

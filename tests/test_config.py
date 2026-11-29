@@ -847,6 +847,28 @@ def test_non_normal_target_and_plugin_paths_are_invalid(home: Path, path: str) -
         load()
 
 
+@pytest.mark.parametrize(
+    "bad", ["a\u200bb", "a\u202eb", "a\ufeffb", "a\x85b", "a\u2028b", "a\x07b"]
+)
+def test_target_names_and_aliases_refuse_control_and_format_characters(
+    home: Path, bad: str
+) -> None:
+    import json as _json
+
+    text = _json.dumps(bad)
+    entry = "{path: /a, class: skill, " + "%s}"
+    write(home, "config.yaml", f"targets: [{entry % ('name: ' + text)}]\n")
+    with pytest.raises(CliError) as err:
+        load()
+    assert err.value.details["field"] == "targets[0].name"
+    assert bad not in str(err.value) and bad not in repr(err.value.details)
+    write(home, "config.yaml", f"targets: [{entry % ('aliases: [ok, ' + text + ']')}]\n")
+    with pytest.raises(CliError) as err:
+        load()
+    assert err.value.details["field"] == "targets[0].aliases[1]"
+    assert bad not in str(err.value) and bad not in repr(err.value.details)
+
+
 # --- environment ------------------------------------------------------------------------------
 
 
