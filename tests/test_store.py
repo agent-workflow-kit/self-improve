@@ -179,7 +179,8 @@ def test_dedupe_index_is_plain_not_unique(db: store.Store) -> None:
     with db.write() as tx:
         for pid in ("p1", "p2"):
             tx.execute(
-                f"INSERT INTO proposals ({cols}) VALUES (?, 'r', 'c', '{{}}', 'k', 'ready', 't', 't')",
+                f"INSERT INTO proposals ({cols}) VALUES "
+                "(?, 'r', 'c', '{}', 'k', 'ready', 't', 't')",
                 (pid,),
             )
     assert db.conn.execute("SELECT count(*) FROM proposals WHERE dedupe_key='k'").fetchone()[0] == 2
@@ -459,7 +460,8 @@ def test_runs_cascade_with_proposal(db: store.Store) -> None:
     add(db)
     with db.write() as tx:
         tx.execute(
-            "INSERT INTO runs (proposal_id, run_number, kind, state) VALUES ('p1', 1, 'draft', 'done')"
+            "INSERT INTO runs (proposal_id, run_number, kind, state) "
+            "VALUES ('p1', 1, 'draft', 'done')"
         )
         tx.execute("DELETE FROM proposals WHERE id = 'p1'")
     assert db.conn.execute("SELECT count(*) FROM runs").fetchone()[0] == 0

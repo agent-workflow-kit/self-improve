@@ -18,8 +18,8 @@ import os
 import pwd
 import selectors
 import signal
-import subprocess
 import stat as stat_module
+import subprocess
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
