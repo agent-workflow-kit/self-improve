@@ -491,5 +491,5 @@ def zone_is_valid(lines: list[str], *, max_bytes: int = DEFAULT_MAX_BYTES) -> bo
 # edit.apply_pairs.
 # TODO(#31): wiring: edit creates one ParseBudget per command, as propose does.
 # TODO(#33): wiring: accept creates one ParseBudget per command, as propose does.
-# TODO(#16): the markdown line-form rule consumes frontmatter_zone, FENCE, FM_LINE and
+# The markdown line-form rule (mdrule.py) consumes frontmatter_zone, FENCE, FM_LINE and
 # zone_is_valid.
