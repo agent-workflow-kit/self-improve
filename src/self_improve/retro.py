@@ -8,10 +8,14 @@ decide the outcome, each with a 60 s timeout (docs/interface.md, Order of checks
 2. ``retro list --key <key> --state done --limit 1000 --json``: supersession is read from the
    row whose ``id`` equals the retro id, never from ``retro show``.
 
-The used fields of both documents are validated here against the constraints of the pinned
-copies in ``schemas/pinned/`` (``tests/test_retro.py`` cross-checks this validator against
-those schemas); every other field is ignored. Everything session-audit prints is untrusted
-text: failures report fixed messages and closed details, never its output.
+Validation is lazy. ``read_retro`` keeps only what the outcome needs: the retro id, its state
+and key (strict), and the findings and candidates as lists of objects with a string ``id``.
+The selected candidate and the findings it cites are validated in full (``Retro.snapshot``)
+against the constraints of the pinned copies in ``schemas/pinned/`` (``tests/test_retro.py``
+cross-checks this validator against those schemas), with the tolerant limits of ``_finding``
+and ``_candidate``; an unused finding or candidate, and every other field, is ignored.
+Everything session-audit prints is untrusted text: failures report fixed messages and
+closed details, never its output.
 
 All subprocess work goes through ``gateway.run`` (called as an attribute so tests can patch it).
 The environment is inherited: session-audit finds its own store and config through it, and no
@@ -28,8 +32,12 @@ from . import gateway, idgrammar, parse
 from .errors import CliError
 
 PROGRAM = "session-audit"
-MIN_VERSION: tuple[int, int, int] = (0, 1, 0)
-"""The first release that ships ``retro show --json`` (the constant is 0.1.0 until it ships)."""
+MIN_VERSION: tuple[int, int, int] = (0, 30, 0)
+"""The first release that ships ``retro show --json`` and ``retro list`` with ``superseded``.
+
+session-audit 0.4.0 to 0.29.0 print stubs for ``retro`` and exit 1; 0.30.0 (2026-11-26) is the
+first real one.
+"""
 CALL_TIMEOUT = 60.0
 VERSION_TIMEOUT = 15.0
 SHOW_MAX_BYTES = 2 * 1024 * 1024
@@ -44,7 +52,10 @@ CANDIDATES_MAX = 20
 SESSIONS_MAX = 500
 
 _VERSION_RE = re.compile(
-    r"session-audit (\d+)\.(\d+)\.(\d+)(?:[-+.][0-9A-Za-z.+-]{0,64})?\Z", re.ASCII
+    r"session-audit (\d+)\.(\d+)\.(\d+)"
+    r"(?:(?:a|b|rc)\d{1,9})?(?:\.post\d{1,9})?(?:\.dev\d{1,9})?"
+    r"(?:\+[0-9A-Za-z]{1,32}(?:[._-][0-9A-Za-z]{1,32}){0,8})?\Z",
+    re.ASCII,
 )
 _STATES = frozenset(
     {"digesting", "running", "validating", "done", "failed", "escalated", "canceled"}
@@ -134,15 +145,16 @@ def _document(result: gateway.CallResult, *, max_bytes: int) -> dict[str, Any]:
 def _check_exit(result: gateway.CallResult, *, retro_id: str, unknown_is_not_found: bool) -> None:
     """Map a nonzero exit of ``retro show`` or ``retro list`` before the output is read.
 
-    Exit 10 of ``retro show`` is an unknown (or deleted, or unreadable) retro. Exit 2 means the
-    program rejected a well-formed call: a release without ``retro show --json``.
+    Exit 10 of ``retro show`` is an unknown (or deleted, or unreadable) retro. Every other exit,
+    exit 2 included, is ``session_audit_error``: session-audit's exit 2 is a usage error or an
+    invalid configuration, not a missing command (releases without the command are stubs that
+    exit 1, or are refused earlier by the version gate). Only ``check_version`` reports
+    ``session_audit_too_old`` and ``session_audit_missing``.
     """
     if result.timed_out or result.truncated or result.returncode == 0:
         return
     if result.returncode == 10 and unknown_is_not_found:
         raise CliError("not_found", retro_id=retro_id)
-    if result.returncode == 2:
-        raise _failed("session_audit_too_old")
     raise _failed("session_audit_error")
 
 
@@ -154,20 +166,31 @@ def _need(condition: bool) -> None:
         raise _Mismatch
 
 
-def _text(value: object, maximum: int) -> str:
-    _need(isinstance(value, str) and 1 <= len(value) <= maximum)
+def _string(value: object) -> str:
+    """A string that can be stored as UTF-8 (a lone surrogate from a ``\\ud800`` escape cannot)."""
+    _need(isinstance(value, str))
     assert isinstance(value, str)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _Mismatch from None
     return value
+
+
+def _text(value: object, maximum: int) -> str:
+    text = _string(value)
+    _need(1 <= len(text) <= maximum)
+    return text
 
 
 def _matching(value: object, pattern: re.Pattern[str]) -> str:
-    _need(isinstance(value, str) and pattern.fullmatch(value) is not None)
-    assert isinstance(value, str)
-    return value
+    text = _string(value)
+    _need(pattern.fullmatch(text) is not None)
+    return text
 
 
-def _array(value: object, low: int, high: int) -> list[Any]:
-    _need(isinstance(value, list) and low <= len(value) <= high)
+def _array(value: object, low: int, high: int | None) -> list[Any]:
+    _need(isinstance(value, list) and low <= len(value) and (high is None or len(value) <= high))
     assert isinstance(value, list)
     return value
 
@@ -183,71 +206,92 @@ def _field(obj: dict[str, Any], name: str) -> Any:
     return obj[name]
 
 
-def _finding(item: object) -> dict[str, str]:
-    _need(isinstance(item, dict))
-    assert isinstance(item, dict)
+def _objects(value: object) -> list[dict[str, Any]]:
+    """The structural minimum of ``findings`` and ``candidates``: objects with a string ``id``."""
+    items = _array(value, 0, None)
+    for item in items:
+        _need(isinstance(item, dict) and isinstance(item.get("id"), str))
+    return items
+
+
+def _optional_text(value: object) -> str | None:
+    """A string of any length; the empty string is stored as ``None`` (shown as "missing")."""
+    return _string(value) or None
+
+
+def _finding(item: dict[str, Any]) -> dict[str, str | None]:
+    """A cited finding; ``build_snapshot`` cuts title and detail, so only their type counts."""
     return {
         "id": _matching(_field(item, "id"), _FINDING_ID),
-        "title": _text(_field(item, "title"), TITLE_MAX),
-        "detail": _text(_field(item, "detail"), DETAIL_MAX),
+        "title": _optional_text(_field(item, "title")),
+        "detail": _optional_text(_field(item, "detail")),
     }
 
 
-def _candidate(item: object) -> dict[str, Any]:
-    _need(isinstance(item, dict))
-    assert isinstance(item, dict)
+def _candidate(item: dict[str, Any]) -> dict[str, Any]:
+    """The selected candidate. Cited ids beyond the first 50 are cut and repeats collapsed."""
     target_class = _field(item, "target_class")
     _need(isinstance(target_class, str) and target_class in _TARGET_CLASSES)
     risk = _field(item, "risk")
     _need(isinstance(risk, str) and risk in _RISKS)
+    cited = _array(_field(item, "findings"), 1, None)[:FINDINGS_MAX]
     return {
         "id": _matching(_field(item, "id"), _CANDIDATE_ID),
         "target_class": target_class,
         "target_hint": _text(_field(item, "target_hint"), 200),
         "proposal": _text(_field(item, "proposal"), DETAIL_MAX),
-        "findings": _unique_ids(_array(_field(item, "findings"), 1, FINDINGS_MAX), _FINDING_ID),
+        "findings": list(dict.fromkeys(_matching(i, _FINDING_ID) for i in cited)),
         "risk": risk,
         "sessions": _unique_ids(_array(_field(item, "sessions"), 0, SESSIONS_MAX), _SESSION_REF),
     }
 
 
+def _only(items: list[dict[str, Any]], item_id: str) -> dict[str, Any] | None:
+    """The one item with this id (``None`` when none; a repeated id is a mismatch)."""
+    found = [item for item in items if item["id"] == item_id]
+    _need(len(found) <= 1)
+    return found[0] if found else None
+
+
 @dataclass(frozen=True)
 class Retro:
-    """The validated used fields of one ``retro show`` document."""
+    """The used fields of one ``retro show`` document; candidates and findings stay raw."""
 
     id: str
     state: str
     key: str
-    findings: dict[str, dict[str, str]]
-    candidates: dict[str, dict[str, Any]]
+    findings: list[dict[str, Any]]
+    candidates: list[dict[str, Any]]
 
     def snapshot(self, candidate_id: str) -> dict[str, Any] | None:
-        """The candidate snapshot (``candidate_snapshot`` in schemas/defs.json), or ``None``."""
-        candidate = self.candidates.get(candidate_id)
-        if candidate is None:
-            return None
-        return build_snapshot(candidate, self.findings)
+        """The candidate snapshot (``candidate_snapshot`` in schemas/defs.json), or ``None``.
+
+        Only the selected candidate and the findings it cites are validated.
+        """
+        try:
+            raw = _only(self.candidates, candidate_id)
+            if raw is None:
+                return None
+            candidate = _candidate(raw)
+            cited: dict[str, dict[str, str | None]] = {}
+            for finding_id in candidate["findings"]:
+                found = _only(self.findings, finding_id)
+                if found is not None:
+                    cited[finding_id] = _finding(found)
+        except _Mismatch:
+            raise _failed("session_audit_error") from None
+        return build_snapshot(candidate, cited)
 
 
 def _parse_show(document: dict[str, Any]) -> Retro:
     state = _field(document, "state")
     _need(isinstance(state, str) and state in _STATES)
-    findings: dict[str, dict[str, str]] = {}
-    for item in _array(_field(document, "findings"), 0, FINDINGS_MAX):
-        finding = _finding(item)
-        _need(finding["id"] not in findings)
-        findings[finding["id"]] = finding
-    candidates: dict[str, dict[str, Any]] = {}
-    for item in _array(_field(document, "candidates"), 0, CANDIDATES_MAX):
-        candidate = _candidate(item)
-        _need(candidate["id"] not in candidates)
-        candidates[candidate["id"]] = candidate
     return Retro(
         id=_matching(_field(document, "id"), idgrammar.RETRO_ID_RE),
         state=state,
         key=_matching(_field(document, "key"), _SHA256),
-        findings=findings,
-        candidates=candidates,
+        findings=_objects(_field(document, "findings")),
+        candidates=_objects(_field(document, "candidates")),
     )
 
 
@@ -257,6 +301,7 @@ def _row_of(document: dict[str, Any], retro_id: str) -> dict[str, Any] | None:
     Other rows are ignored, valid or not: only the row that decides the outcome is checked.
     """
     rows = _array(_field(document, "retros"), 0, LIST_LIMIT)
+    _need(isinstance(_field(document, "truncated"), bool))
     found: dict[str, Any] | None = None
     for row in rows:
         _need(isinstance(row, dict))
@@ -275,22 +320,25 @@ def _row_of(document: dict[str, Any], retro_id: str) -> dict[str, Any] | None:
 
 
 def build_snapshot(
-    candidate: dict[str, Any], findings: dict[str, dict[str, str]]
+    candidate: dict[str, Any], findings: dict[str, dict[str, str | None]]
 ) -> dict[str, Any]:
     """The stored candidate: its fields plus the cited findings copied as ``{id, title, detail}``.
 
-    ``title`` is cut to 120 and ``detail`` to 1500 characters, at most 50 findings are kept, and
-    a cited finding that the retro does not have is stored with null title and detail (shown as
-    "missing"). ``risk`` and ``sessions`` are the tool-written values; they are copied as read.
+    ``title`` is cut to 120 and ``detail`` to 1500 characters (code points), at most 50 findings
+    are kept, and a cited finding that the retro does not have (or whose text is empty) is stored
+    with null title and detail (shown as "missing"). ``risk`` and ``sessions`` are the
+    tool-written values; they are copied as read.
     """
     cited: list[dict[str, str | None]] = []
     for finding_id in candidate["findings"][:FINDINGS_MAX]:
         found = findings.get(finding_id)
+        title = None if found is None else found["title"]
+        detail = None if found is None else found["detail"]
         cited.append(
             {
                 "id": finding_id,
-                "title": None if found is None else found["title"][:TITLE_MAX],
-                "detail": None if found is None else found["detail"][:DETAIL_MAX],
+                "title": None if title is None else title[:TITLE_MAX],
+                "detail": None if detail is None else detail[:DETAIL_MAX],
             }
         )
     return {
@@ -347,6 +395,8 @@ def read_retro(retro_id: str, *, allow_superseded: bool = False) -> Retro:
         row = _row_of(_document(listed, max_bytes=LIST_MAX_BYTES), retro_id)
     except _Mismatch:
         raise _failed("session_audit_error") from None
+    # No row: a done retro the list left out, or a retro deleted between the two calls (the list
+    # is truncated, or show succeeded just before a delete). Both are retro_not_done.
     if row is None or row["state"] != "done":
         raise _not_done(retro_id)
     if row["superseded"] and not allow_superseded:

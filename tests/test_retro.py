@@ -250,6 +250,17 @@ def _finding(fid: str, title: str = "T", detail: str = "D") -> dict[str, Any]:
     return {"id": fid, "category": "friction", "severity": "low", "title": title, "detail": detail}
 
 
+def show_with(
+    fake: FakeScript, *, findings: list[Any] | None = None, candidates: list[Any] | None = None
+) -> None:
+    doc: dict[str, Any] = {}
+    if findings is not None:
+        doc["findings"] = findings
+    if candidates is not None:
+        doc["candidates"] = candidates
+    fake.script("session-audit", "retro_show", {"doc": doc})
+
+
 @pytest.mark.parametrize(
     ("title", "detail", "want_title", "want_detail"),
     [
@@ -259,25 +270,98 @@ def _finding(fid: str, title: str = "T", detail: str = "D") -> dict[str, Any]:
         ("t" * 5000, "d" * 100000, 120, 1500),
     ],
 )
-def test_snapshot_truncation_boundaries(
-    title: str, detail: str, want_title: int, want_detail: int
+def test_finding_text_is_cut_at_the_snapshot_limits(
+    fake_script: FakeScript, title: str, detail: str, want_title: int, want_detail: int
 ) -> None:
-    snap = retro.build_snapshot(_cand(), {"f1": _finding("f1", title, detail)})
+    show_with(fake_script, findings=[_finding("f1", title, detail)])
+    snap = retro.read_candidate(RETRO, "c1").snapshot
     assert len(snap["findings"][0]["title"]) == want_title
     assert len(snap["findings"][0]["detail"]) == want_detail
+    schemacheck.assert_valid(snap, "defs.json#/$defs/candidate_snapshot")
 
 
-def test_snapshot_keeps_at_most_50_findings() -> None:
+def test_truncation_counts_characters_not_bytes(fake_script: FakeScript) -> None:
+    show_with(fake_script, findings=[_finding("f1", "\u00e9" * 121, "\u65e5" * 1501)])
+    finding = retro.read_candidate(RETRO, "c1").snapshot["findings"][0]
+    assert finding["title"] == "\u00e9" * 120
+    assert finding["detail"] == "\u65e5" * 1500
+
+
+def test_empty_finding_text_is_stored_as_null(fake_script: FakeScript) -> None:
+    show_with(fake_script, findings=[_finding("f1", "", "")])
+    finding = retro.read_candidate(RETRO, "c1").snapshot["findings"][0]
+    assert finding == {"id": "f1", "title": None, "detail": None}
+
+
+@pytest.mark.parametrize("count", [49, 50, 51, 80])
+def test_at_most_50_cited_findings_are_kept(fake_script: FakeScript, count: int) -> None:
     ids = [f"f{n}" for n in range(1, 51)]
-    assert len(retro.build_snapshot(_cand(findings=ids), {})["findings"]) == 50
-    ids_over = [*ids, "f51"]
-    assert len(retro.build_snapshot(_cand(findings=ids_over), {})["findings"]) == 50
+    cited = (ids + ["f1"] * 40)[:count] if count > 50 else ids[:count]
+    if count == 51:
+        cited = [*ids, "f51"]  # an id past the 50th is cut before it is checked
+    show_with(fake_script, candidates=[_cand(findings=cited)])
+    got = retro.read_candidate(RETRO, "c1").snapshot["findings"]
+    assert len(got) == min(count, 50)
 
 
-def test_truncation_counts_characters_not_bytes() -> None:
-    snap = retro.build_snapshot(_cand(), {"f1": _finding("f1", "é" * 121, "日" * 1501)})
-    assert snap["findings"][0]["title"] == "é" * 120
-    assert snap["findings"][0]["detail"] == "日" * 1500
+def test_repeated_cited_findings_are_collapsed_keeping_the_first(fake_script: FakeScript) -> None:
+    show_with(fake_script, candidates=[_cand(findings=["f2", "f1", "f2", "f1"])])
+    got = retro.read_candidate(RETRO, "c1").snapshot["findings"]
+    assert [f["id"] for f in got] == ["f2", "f1"]
+
+
+@pytest.mark.parametrize(
+    ("field", "size", "ok"),
+    [
+        ("target_hint", 200, True),
+        ("target_hint", 201, False),
+        ("proposal", 1500, True),
+        ("proposal", 1501, False),
+    ],
+)
+def test_candidate_text_limits_are_strict(
+    fake_script: FakeScript, field: str, size: int, ok: bool
+) -> None:
+    show_with(fake_script, candidates=[_cand(**{field: "x" * size})])
+    if ok:
+        assert len(retro.read_candidate(RETRO, "c1").snapshot[field]) == size
+    else:
+        assert fail(raises(RETRO, "c1")) == (12, "session_audit_error")
+
+
+def test_twenty_candidates_are_accepted(fake_script: FakeScript) -> None:
+    show_with(fake_script, candidates=[_cand(id=f"c{n}") for n in range(1, 21)])
+    assert retro.read_candidate(RETRO, "c20").candidate_id == "c20"
+
+
+def test_repeated_selected_candidate_id_is_a_mismatch(fake_script: FakeScript) -> None:
+    show_with(fake_script, candidates=[_cand(), _cand(proposal="other")])
+    assert fail(raises(RETRO, "c1")) == (12, "session_audit_error")
+
+
+@pytest.mark.parametrize("where", ["finding_title", "target_hint", "proposal"])
+def test_lone_surrogate_in_used_text_is_a_mismatch(fake_script: FakeScript, where: str) -> None:
+    doc = show_doc()
+    if where == "finding_title":
+        doc["findings"][0]["title"] = "bad \ud800 text"
+    else:
+        doc["candidates"][0][where] = "bad \ud800 text"
+    raw(fake_script, "retro_show", json.dumps(doc))
+    assert fail(raises(RETRO, "c1")) == (12, "session_audit_error")
+
+
+def test_lone_surrogate_in_the_retro_key_is_a_mismatch(fake_script: FakeScript) -> None:
+    doc = show_doc()
+    doc["key"] = "\ud800" * 64
+    raw(fake_script, "retro_show", json.dumps(doc))
+    assert fail(raises(RETRO, "c1")) == (12, "session_audit_error")
+
+
+def test_lone_surrogate_in_an_unused_finding_is_ignored(fake_script: FakeScript) -> None:
+    doc = show_doc()
+    doc["findings"].append(_finding("f2", "bad \ud800", "d"))
+    raw(fake_script, "retro_show", json.dumps(doc))
+    assert retro.read_candidate(RETRO, "c1").snapshot["risk"] == "medium"
 
 
 def test_injection_shaped_text_is_copied_verbatim(fake_script: FakeScript) -> None:
@@ -301,7 +385,7 @@ def test_risk_and_sessions_come_from_the_tool_fields_only(fake_script: FakeScrip
 # --- schema mismatches ------------------------------------------------------------------------
 
 
-def show_doc() -> dict[str, Any]:
+def show_doc(state: str = "done") -> dict[str, Any]:
     from importlib.machinery import SourceFileLoader
     from importlib.util import module_from_spec, spec_from_loader
 
@@ -317,7 +401,7 @@ def show_doc() -> dict[str, Any]:
         loader.exec_module(module)
     finally:
         sys.path.pop(0)
-    return module.retro_show(RETRO)
+    return module.retro_show(RETRO, state)
 
 
 def raw(fake: FakeScript, step: str, text: str, **extra: Any) -> None:
@@ -353,18 +437,14 @@ def mutations() -> list[tuple[str, Any]]:
         ("key", "a" * 63),
         ("findings", {}),
         ("candidates", "x"),
-        ("findings.0.id", "f0"),
-        ("findings.0.title", ""),
-        ("findings.0.title", "t" * 121),
-        ("findings.0.detail", "d" * 1501),
+        ("findings.0.id", 5),
+        ("findings.0.title", 5),
         ("findings.0.detail", None),
-        ("candidates.0.id", "c21"),
         ("candidates.0.target_class", "other"),
         ("candidates.0.target_hint", "h" * 201),
         ("candidates.0.proposal", ""),
         ("candidates.0.proposal", "p" * 1501),
         ("candidates.0.findings", []),
-        ("candidates.0.findings", ["f1", "f1"]),
         ("candidates.0.findings", ["x"]),
         ("candidates.0.risk", "low"),
         ("candidates.0.sessions", ["s0"]),
@@ -388,6 +468,67 @@ def apply(doc: dict[str, Any], path: str, value: Any) -> dict[str, Any]:
     return doc
 
 
+def unused_mutations() -> list[tuple[str, Any]]:
+    """Bad values in a finding or candidate that nothing uses (the second of each)."""
+    return [
+        ("findings.1.title", "t" * 121),
+        ("findings.1.title", ""),
+        ("findings.1.title", "<delete>"),
+        ("findings.1.detail", "d" * 1501),
+        ("findings.1.detail", ""),
+        ("findings.1.id", "f0"),
+        ("candidates.1.id", "c21"),
+        ("candidates.1.target_class", "other"),
+        ("candidates.1.target_hint", "h" * 201),
+        ("candidates.1.proposal", ""),
+        ("candidates.1.findings", []),
+        ("candidates.1.findings", ["x"]),
+        ("candidates.1.risk", "low"),
+        ("candidates.1.sessions", ["s0"]),
+    ]
+
+
+def two_item_doc() -> dict[str, Any]:
+    doc = show_doc()
+    doc["findings"].append({**doc["findings"][0], "id": "f2"})
+    doc["candidates"].append({**doc["candidates"][0], "id": "c2", "findings": ["f1"]})
+    return doc
+
+
+@pytest.mark.parametrize(("path", "value"), unused_mutations())
+def test_unused_finding_or_candidate_mismatch_is_ignored(
+    fake_script: FakeScript, path: str, value: Any
+) -> None:
+    doc = apply(two_item_doc(), path, value)
+    assert schemacheck.errors(doc, "pinned/retro-show.json"), "pinned schema accepts the mutation"
+    raw(fake_script, "retro_show", json.dumps(doc))
+    assert retro.read_candidate(RETRO, "c1").snapshot["findings"][0]["id"] == "f1"
+
+
+def test_a_bad_selected_candidate_fails_while_a_sibling_is_fine(fake_script: FakeScript) -> None:
+    doc = apply(two_item_doc(), "candidates.1.risk", "low")
+    raw(fake_script, "retro_show", json.dumps(doc))
+    assert fail(raises(RETRO, "c2")) == (12, "session_audit_error")
+
+
+def test_a_bad_cited_finding_fails_while_an_uncited_one_is_fine(fake_script: FakeScript) -> None:
+    doc = apply(two_item_doc(), "findings.1.detail", None)
+    raw(fake_script, "retro_show", json.dumps(doc))
+    assert retro.read_candidate(RETRO, "c1").snapshot["findings"][0]["id"] == "f1"
+    doc = apply(two_item_doc(), "candidates.1.findings", ["f2"])
+    doc = apply(doc, "findings.1.detail", None)
+    raw(fake_script, "retro_show", json.dumps(doc))
+    assert fail(raises(RETRO, "c2")) == (12, "session_audit_error")
+
+
+def test_a_cited_finding_with_another_id_is_stored_as_missing(fake_script: FakeScript) -> None:
+    doc = apply(show_doc(), "findings.0.id", "f9")
+    raw(fake_script, "retro_show", json.dumps(doc))
+    assert retro.read_candidate(RETRO, "c1").snapshot["findings"] == [
+        {"id": "f1", "title": None, "detail": None}
+    ]
+
+
 @pytest.mark.parametrize(("path", "value"), mutations())
 def test_show_mismatch_fails_here_and_against_the_pinned_schema(
     fake_script: FakeScript, path: str, value: Any
@@ -400,6 +541,13 @@ def test_show_mismatch_fails_here_and_against_the_pinned_schema(
 
 def test_the_unmutated_fake_document_is_valid_against_the_pinned_schema() -> None:
     schemacheck.assert_valid(show_doc(), "pinned/retro-show.json")
+
+
+def test_the_fake_show_of_a_running_retro_has_no_results_and_is_valid() -> None:
+    doc = show_doc("running")
+    empty = (doc["summary"], doc["findings"], doc["candidates"], doc["skipped"])
+    assert empty == (None, [], [], [])
+    schemacheck.assert_valid(doc, "pinned/retro-show.json")
 
 
 @pytest.mark.parametrize(
@@ -427,6 +575,20 @@ def test_list_without_retros_array(fake_script: FakeScript) -> None:
     assert fail(raises(RETRO, "c1")) == (12, "session_audit_error")
 
 
+@pytest.mark.parametrize("value", ["<delete>", "yes", 0, None])
+def test_list_truncated_must_be_a_bool(fake_script: FakeScript, value: Any) -> None:
+    doc = apply({"retros": [row()], "truncated": False}, "truncated", value)
+    assert schemacheck.errors(doc, "pinned/retro-list.json")
+    raw(fake_script, "retro_list", json.dumps(doc))
+    assert fail(raises(RETRO, "c1")) == (12, "session_audit_error")
+
+
+def test_truncated_list_without_the_row_is_retro_not_done(fake_script: FakeScript) -> None:
+    doc = {"doc": {"retros": [row(id="ra-bcdefghi")], "truncated": True}}
+    fake_script.script("session-audit", "retro_list", doc)
+    assert fail(raises(RETRO, "c1")) == (20, "retro_not_done")
+
+
 def test_show_returning_another_retro_id(fake_script: FakeScript) -> None:
     fake_script.script("session-audit", "retro_show", {"doc": {"id": "ra-bcdefghi"}})
     assert fail(raises(RETRO, "c1")) == (12, "session_audit_error")
@@ -450,11 +612,13 @@ def test_list_exit_10_is_an_error_not_not_found(fake_script: FakeScript) -> None
 
 
 @pytest.mark.parametrize("step", ["retro_show", "retro_list"])
-def test_usage_exit_means_too_old(fake_script: FakeScript, step: str) -> None:
-    fake_script.fail("session-audit", step, code=2, stderr="unknown command retro show")
+def test_exit_2_is_a_retryable_session_audit_error_not_too_old(
+    fake_script: FakeScript, step: str
+) -> None:
+    fake_script.fail("session-audit", step, code=2, stderr="invalid config")
     exc = raises(RETRO, "c1")
-    assert fail(exc) == (12, "session_audit_too_old")
-    assert exc.value.details["retryable"] is False
+    assert fail(exc) == (12, "session_audit_error")
+    assert exc.value.details["retryable"] is True
 
 
 @pytest.mark.parametrize("step", ["retro_show", "retro_list"])
@@ -532,21 +696,28 @@ def test_programmer_errors() -> None:
 
 
 def test_version_ok(fake_script: FakeScript) -> None:
-    assert retro.check_version() == (0, 1, 0)
+    assert retro.check_version() == (0, 40, 0)
 
 
 @pytest.mark.parametrize(
     ("text", "want"),
     [
         ("session-audit 0.0.9\n", "session_audit_too_old"),
-        ("session-audit 0.1.0\n", None),
+        ("session-audit 0.29.0\n", "session_audit_too_old"),
+        ("session-audit 0.29.9rc1\n", "session_audit_too_old"),
+        ("session-audit 0.30.0\n", None),
         ("session-audit 0.39.0\n", None),
-        ("session-audit 1.0.0-rc1\n", None),
-        ("session-audit 0.1.0.dev3\n", None),
+        ("session-audit 0.41.0rc1\n", None),
+        ("session-audit 0.41.0.dev3\n", None),
+        ("session-audit 0.41.0+local\n", None),
+        ("session-audit 0.41.0.post2+g1.d2\n", None),
+        ("session-audit 1.0.0-rc1\n", "session_audit_error"),
+        ("session-audit 0.41.0 extra\n", "session_audit_error"),
+        ("version 0.41.0\n", "session_audit_error"),
         ("", "session_audit_error"),
         ("something else\n", "session_audit_error"),
         ("session-audit 0.1\n", "session_audit_error"),
-        ("session-audit 0.1.0\nextra\n", "session_audit_error"),
+        ("session-audit 0.40.0\nextra\n", "session_audit_error"),
     ],
 )
 def test_version_parsing(fake_script: FakeScript, text: str, want: str | None) -> None:
@@ -579,6 +750,7 @@ def test_version_missing_binary(
 
 
 def test_only_propose_scan_and_validate_import_the_retro_reader() -> None:
+    # Weak until the commands that read retros exist: the allowed set is then a real bound.
     importers = {
         p.name
         for p in SRC.rglob("*.py")
@@ -604,6 +776,7 @@ def test_only_propose_scan_and_validate_import_the_retro_reader() -> None:
 def test_other_commands_never_call_session_audit(
     fake_script: FakeScript, argv: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # Weak until the other commands exist: today most of them do not run at all.
     called: list[list[str]] = []
     real = gateway.run
 
