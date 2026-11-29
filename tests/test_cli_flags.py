@@ -53,6 +53,19 @@ GATED_ARGV: dict[str, list[str]] = {
 }
 
 
+@pytest.fixture(autouse=True)
+def stub_cron_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests check parsing and flag placement only; ``cron`` is covered by test_cron.py
+    and must not touch a crontab here."""
+    from self_improve.commands import cmd_cron
+
+    def stub(_inv: Invocation) -> int:
+        raise CliError("internal", "This command is not implemented yet (stubbed).")
+
+    monkeypatch.setattr(cmd_cron, "install", stub)
+    monkeypatch.setattr(cmd_cron, "uninstall", stub)
+
+
 def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
     code = cli.main(list(argv))
     out = capsys.readouterr()

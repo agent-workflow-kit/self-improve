@@ -1,6 +1,6 @@
 [project]
 name = "self-improve"
-version = "0.11.0"
+version = "0.12.0"
 description = "Turn audit findings into proposed edits to skills, CLAUDE.md files or config, presented for acceptance."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -38,7 +38,11 @@ dev = [
 line-length = 100
 target-version = "py312"
 # The fake sibling tools are extensionless scripts; lint and format them too.
-extend-include = ["tests/fakebin/claude-session", "tests/fakebin/session-audit"]
+extend-include = [
+    "tests/fakebin/claude-session",
+    "tests/fakebin/session-audit",
+    "tests/fakebin/crontab",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
