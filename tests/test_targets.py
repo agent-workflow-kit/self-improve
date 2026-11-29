@@ -490,10 +490,10 @@ def test_tier_refuses_a_non_normal_path() -> None:
 
 
 def test_tier_names_the_rule_that_decided() -> None:
-    assert decide("/home/u/.ssh/x").rule == "~/.ssh/**"
-    assert decide("/p/CLAUDE.md").rule == "**/CLAUDE.md"
+    assert decide("/home/u/.ssh/x").rule == "ssh_dir"
+    assert decide("/p/CLAUDE.md").rule == "ordinary_default"
     assert decide("/p/Makefile").rule == "default"
-    assert decide("/w/n.md", refuse=["/w/**"]).rule == "/w/**"
+    assert decide("/w/n.md", refuse=["/w/**"]).rule == "config_refused"
 
 
 def test_tier_cost_does_not_blow_up_on_a_deep_path() -> None:
@@ -661,7 +661,7 @@ def test_tier_of_is_stable_over_generated_inputs(monkeypatch: pytest.MonkeyPatch
         if base.tier != "refused":
             more = dict(kw, refuse=[*kw["refuse"], path])  # type: ignore[misc]
             after = decide(path, **more)
-            assert after.tier == "refused" and after.rule == path
+            assert after.tier == "refused" and after.rule == "config_refused"
             flipped += 1
     assert flipped > 20
 
@@ -670,7 +670,7 @@ def test_refusal_naming_a_built_in_rule_is_the_documented_envelope(golden) -> No
     decision = decide("/home/u/.ssh/id_x")
     assert decision.tier == "refused"
     envelope = CliError("refused.refused_target", rule=decision.rule).envelope()
-    assert envelope["error"]["details"] == {"reason": "refused_target", "rule": "~/.ssh/**"}
+    assert envelope["error"]["details"] == {"reason": "refused_target", "rule": "ssh_dir"}
     golden.check_json("targets/refused_target_builtin_rule.json", envelope)
 
 

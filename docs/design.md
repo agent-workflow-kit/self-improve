@@ -174,3 +174,7 @@ Fail fast with a closed `reason`. A refusal writes no user file and is not audit
 - awkit's adapter reads `list --json` (attention: `ready` and recent `failed`), `validate --json`, `audit.jsonl` (paired by `attempt_id`) and the cron block. An ordinary `accept` works as a recipe (dry run, `plan_sha256` passed to `--expect-plan`, `yes: true`, `when: {tier: ordinary}`) or as a terminal action, which shows the tool's own review view; sensitive `accept`, `undo`, `edit`, `propose` and `resolve` are CLI-only because awkit passes no `--allow-sensitive`. The `scan_failing` timestamps are usable in `where` only, the cron interval is set as a string such as `1h`, and `awkit audit --label` does not match this tool's records because the audit `target` is a path.
 
 Test-only: `hatchling` (already the build backend) is a dev dependency so the packaging test builds the wheel in process with `hatchling.build.build_wheel`, without a subprocess; it never ships.
+
+## Decision: stable rule ids for tier refusals
+
+`schemas/cli/error.json` restricts `details.rule` to snake_case ids, so every built-in refused or sensitive rule has a stable id (see the Rule ids paragraph of interface.md) and `tier_of` returns the id, never the matched pattern. Config-added patterns report `config_refused`, `config_sensitive` or `config_ordinary`. The safe open lives in `targets.py` on top of descriptor primitives in `gateway.py`; it returns a `FileIdentity` that accept and apply re-compare through `targets.reopen`.
