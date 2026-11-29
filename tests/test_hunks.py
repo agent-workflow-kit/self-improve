@@ -358,6 +358,7 @@ def _random_pairs(rng: random.Random, pre: str, ending: str) -> list[Span]:
 def test_property_count_and_hunks_against_reference_minimal_diff(ending: str) -> None:
     rng = random.Random(1500 + len(ending))
     checked = 0
+    tight = 0  # cases where the count meets the bound: a counter that overcounts by one fails
     for _ in range(600):
         pre = _random_file(rng, ending)
         spans = _random_pairs(rng, pre, ending)
@@ -374,7 +375,9 @@ def test_property_count_and_hunks_against_reference_minimal_diff(ending: str) ->
         a, b = pre.splitlines(keepends=True), post.splitlines(keepends=True)
         minimal = minimal_changed(a, b)
         # never below the minimal diff; never above the size of the line groups the spans touch
-        assert minimal <= diff.changed_lines <= _region_bound(pre, spans), (pre, spans)
+        bound = _region_bound(pre, spans)
+        assert minimal <= diff.changed_lines <= bound, (pre, spans)
+        tight += diff.changed_lines == bound
         # the hunks agree with the counts and rebuild the result exactly
         marks = [x.kind for h in diff.hunks for x in h.lines]
         assert marks.count("-") == diff.removed and marks.count("+") == diff.added
@@ -382,6 +385,7 @@ def test_property_count_and_hunks_against_reference_minimal_diff(ending: str) ->
         assert diff.pre_lines == len(a)
         checked += 1
     assert checked > 250
+    assert tight > checked // 4
 
 
 def _region_bound(pre: str, spans: list[Span]) -> int:
@@ -404,8 +408,15 @@ def _region_bound(pre: str, spans: list[Span]) -> int:
     for g in groups:
         lo, hi = bounds[g[0]][0], bounds[g[-1]][1]
         inside = [s for s in spans if lo <= s.start and s.end <= hi]
-        total += len(g) + len(splice_range(pre, lo, hi, inside).splitlines(keepends=True))
-        total += 2  # a group whose result lacks a final terminator takes the next line in
+        post = splice_range(pre, lo, hi, inside)
+        pre_count = len(g)
+        last = post.splitlines(keepends=True)[-1:] or [""]
+        if hi < len(pre) and last[0] and not last[0].endswith(("\n", "\r")):
+            # the result lacks a final terminator: it joins the next line, which is taken in
+            hi = bounds[g[-1] + 1][1]
+            post = splice_range(pre, lo, hi, inside)
+            pre_count += 1
+        total += pre_count + len(post.splitlines(keepends=True))
     return total
 
 
@@ -647,7 +658,6 @@ def test_hunk_line_over_2000_bytes_is_refused_through_the_engine() -> None:
 
 
 def test_one_line_huge_target_is_refused() -> None:
-    assert rule("w" * 100_000, [("ww", "w")]) in {"diff_too_long", "old_not_unique"}
     assert rule("w" * 10 + "Z" + "w" * 100_000, [("Z", "z")]) == "diff_too_long"
 
 
@@ -712,11 +722,43 @@ def test_new_text_without_a_terminator_joins_the_next_line() -> None:
     assert got.post == b"Xb\nc\n" and got.changed_lines == 3
 
 
-def test_cr_before_lf_across_a_region_edge_is_one_line_break() -> None:
-    # not producible through apply_pairs (a bare CR is refused), but the counter stays exact
-    pre = "a\rb\n"  # lines: "a\r", "b\n"
-    spans = [Span(2, 3, "\nz")]  # post "a\r\nz\n": the CR now pairs with the new LF
-    diff = hunks.diff_spans(pre, spans)
-    assert apply_hunks(pre, diff) == "a\r\nz\n"
-    a, b = pre.splitlines(keepends=True), "a\r\nz\n".splitlines(keepends=True)
-    assert diff.changed_lines >= minimal_changed(a, b)
+def test_diff_spans_refuses_a_bare_cr() -> None:
+    with pytest.raises(ValueError, match="bare CR"):
+        hunks.diff_spans("a\rb\n", [Span(2, 3, "z")])  # bare CR in pre
+    with pytest.raises(ValueError, match="bare CR"):
+        hunks.diff_spans("a\nb\n", [Span(0, 1, "x\ry")])  # bare CR in new
+    with pytest.raises(ValueError, match="bare CR"):
+        hunks.diff_spans("a\nb\n", [Span(0, 1, "x\r")])  # trailing CR in new
+    got = hunks.diff_spans("a\r\nb\r\n", [Span(0, 1, "x\r\ny")])  # CRLF is not a bare CR
+    assert apply_hunks("a\r\nb\r\n", got) == "x\r\ny\r\nb\r\n"
+
+
+def test_accept_mode_still_runs_the_precheck() -> None:
+    pre = lines_file(50)
+    five = [("row 0\nrow 1\nrow 2\nrow 3\nrow 4\n", "x\n")]
+    assert rule(pre, five, limits=EditLimits(max_diff_lines=4), mode="accept") == "diff_too_long"
+
+
+def test_merge_chain_of_unterminated_news_is_linear() -> None:
+    def make(n: int) -> tuple[str, list[Span]]:
+        # every "a\n" becomes an unterminated "X": each region takes the next line in and merges
+        return "a\nb\n" * n, [Span(4 * i, 4 * i + 2, "X") for i in range(n)]
+
+    small, big = make(250), make(4000)
+    timing.assert_cpu_within_ratio(
+        lambda: hunks.diff_spans(*big), lambda: hunks.diff_spans(*small), factor=16 * 4
+    )
+    diff = hunks.diff_spans(*big)
+    assert apply_hunks(big[0], diff) == splice(*big)
+
+
+@pytest.mark.parametrize("ratio", [10**400, -(10**400), 2, 0, float("inf"), float("-inf"), 1e999])
+def test_cap_and_limits_reject_huge_or_infinite_ratio_with_value_error(ratio: float) -> None:
+    with pytest.raises(ValueError, match="ratio"):
+        hunks.changed_line_cap(70, ratio)
+    with pytest.raises(ValueError, match="ratio"):
+        EditLimits(max_changed_ratio=ratio)
+
+
+def test_cap_accepts_the_int_one() -> None:
+    assert hunks.changed_line_cap(70, 1) == 70

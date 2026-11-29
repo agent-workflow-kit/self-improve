@@ -27,6 +27,7 @@ the caller refuses a diff whose longest line is above ``MAX_HUNK_LINE_BYTES``.
 from __future__ import annotations
 
 import math
+import re
 from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -44,6 +45,8 @@ MIN_CHANGED_LINES_CAP = 6
 """The floor of the changed-line cap: a fixed constant, not a config key."""
 
 NO_NEWLINE_MARKER = "\\ No newline at end of file\n"
+
+_BARE_CR = re.compile(r"\r(?!\n)")
 
 Kind = Literal[" ", "-", "+"]
 
@@ -141,7 +144,12 @@ def changed_line_cap(pre_lines: int, ratio: float) -> int:
     The product is exact: ``ratio`` is read as its shortest decimal form (``0.3`` is 3/10), so 30%
     of 70 lines is 21 and not 20.999999999999996. ``ratio`` must be a finite number in (0, 1].
     """
-    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not math.isfinite(ratio):
+    if isinstance(ratio, bool) or not isinstance(ratio, (int, float)):
+        raise ValueError("ratio must be a finite number")
+    if isinstance(ratio, int):
+        if ratio != 1:  # an int in (0, 1] is 1; a huge int must not reach float conversion
+            raise ValueError("ratio must be above 0 and at most 1")
+    elif not math.isfinite(ratio):
         raise ValueError("ratio must be a finite number")
     if not 0 < ratio <= 1:
         raise ValueError("ratio must be above 0 and at most 1")
@@ -224,15 +232,27 @@ def _merge_into(regions: list[_Region], i: int) -> None:
         regions[i].spans += nxt.spans
 
 
+def _last_post_char(pre: str, starts: list[int], region: _Region) -> str:
+    """The last character of the region's post text ('' if it is empty), without building it."""
+    end = starts[region.hi] if region.hi < len(starts) else len(pre)
+    for s in reversed(region.spans):
+        if end > s.end:
+            return pre[end - 1]
+        if s.new:
+            return s.new[-1]
+        end = s.start
+    return pre[end - 1] if end > starts[region.lo] else ""
+
+
 def _regions(
     pre: str, spans: Sequence[SpanLike], lines: list[str], starts: list[int]
 ) -> list[tuple[_Region, list[str]]]:
     """Whole-line regions with their post lines.
 
-    Touching or overlapping line ranges merge. A region whose post text would run into the next
-    pre line (it lacks a line terminator, or ends in CR before a line starting with LF) takes that
-    line in, and one that starts with LF after a pre line ending in CR takes that line in, so
-    that the post lines of a region are exactly the post lines of the whole file there.
+    Touching or overlapping line ranges merge. A region whose post text lacks a line terminator
+    would run into the next pre line, so it takes that line in (and merges what it now touches),
+    which makes the post lines of a region exactly the post lines of the whole file there. The
+    regions are settled first; each post text is built once, so the work is linear.
     """
     regions: list[_Region] = []
     for s in spans:
@@ -241,30 +261,14 @@ def _regions(
         regions.append(_Region(lo, hi, [s]))
         if len(regions) > 1:
             _merge_into(regions, len(regions) - 2)
-    out: list[tuple[_Region, list[str]]] = []
-    i = 0
-    while i < len(regions):
-        r = regions[i]
-        post = _post_region(pre, starts, r)
-        last = post[-1] if post else ""
-        if (
-            r.hi < len(lines)
-            and last
-            and (not _is_terminated(last) or (last.endswith("\r") and lines[r.hi].startswith("\n")))
-        ):
+    for i, r in enumerate(regions):
+        while r.hi < len(lines):
+            last = _last_post_char(pre, starts, r)
+            if not last or _is_terminated(last):
+                break
             r.hi += 1
             _merge_into(regions, i)
-            continue
-        if r.lo > 0 and post and post[0].startswith("\n") and lines[r.lo - 1].endswith("\r"):
-            r.lo -= 1
-            if i > 0 and regions[i - 1].hi >= r.lo:
-                i -= 1
-                _merge_into(regions, i)
-                continue
-            continue
-        out.append((r, post))
-        i += 1
-    return out
+    return [(r, _post_region(pre, starts, r)) for r in regions]
 
 
 def _zones(pre: str, spans: Sequence[SpanLike], lines: list[str], starts: list[int]) -> list[_Zone]:
@@ -296,10 +300,14 @@ def diff_spans(pre: str, spans: Sequence[SpanLike]) -> Diff:
     (touching is fine); anything else is a programmer error (``ValueError``). The caller runs
     ``pairs_within_line_bounds`` first, which is what keeps the work bounded; the cost here is
     linear in the length of ``pre`` plus the lines of the touched regions, with no whole-file
-    diff. Does not check the cap or the limits; see ``changed_line_cap`` and ``Diff``.
+    diff. A bare CR (a CR not followed by LF) in ``pre`` or in a span's ``new`` raises
+    ``ValueError``: the edit rules refuse it earlier (``bare_cr``, ``invalid_edit``).
+    Does not check the cap or the limits; see ``changed_line_cap`` and ``Diff``.
     """
     spans = list(spans)
     _validate(pre, spans)
+    if _BARE_CR.search(pre) or any(_BARE_CR.search(s.new) for s in spans):
+        raise ValueError("a bare CR (CR not followed by LF) is not supported")
     lines = pre.splitlines(keepends=True)
     starts = [0, *accumulate(len(x) for x in lines)][:-1]
     zones = _zones(pre, spans, lines, starts)
