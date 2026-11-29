@@ -8,7 +8,9 @@ The state machine in one place:
 * A *holder* event is written by the process that holds the proposal's lease and is fenced on the
   lease token. A *free* event (reject, supersede, expire, resolve) is written without the lease
   and is refused while the proposal has a live lease or an ``applies`` row (exit 20
-  ``already_running``). The liveness rule is the single ``store.lease_is_live``.
+  ``already_running``). An *either* event (the accept-step outcomes stale, refused and failed) is
+  written lease-free before the lease is taken (steps 4 to 6) or with the lease (step 12 re-run).
+  The liveness rule is the single ``store.lease_is_live``.
 * Rows are created by ``propose`` (and ``adopt_resolved``), inside one ``BEGIN IMMEDIATE`` that
   repeats the dedupe lookup, reserves the slot, takes the lease and inserts, so two concurrent
   callers for one candidate cannot both create a live row. The ``dedupe_key`` index is plain.
@@ -25,7 +27,7 @@ import secrets
 import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from . import gateway, idgrammar, leases
@@ -42,10 +44,16 @@ CLOSED_STATES = ("refused", "rejected", "failed", "stale", "undone")
 """Removed ``retention.proposals`` after ``finished_at``; ``applied`` has its own window."""
 REFUSED_REASONS = ("refused_target", "plugin_cache")
 REJECTED_REASONS = ("user", "superseded", "expired")
+DRAFT_FAILED_REASONS = tuple(r for r in STORED_FAILED_REASONS if r != "write_failed")
+"""``write_failed`` is a write (accept); every other stored reason can end a draft."""
+TIERS = ("ordinary", "sensitive", "refused")
+SOURCES = ("flag", "config", "resolve")
+OUTCOMES = ("edit", "no_change")
+_ALL_REASONS = (*STORED_FAILED_REASONS, *REFUSED_REASONS, *REJECTED_REASONS)
 _REJECTABLE = ("unresolved", "ready", "no_change", "failed", "stale")
 _SUPERSEDABLE = _REJECTABLE
 
-Writer = Literal["holder", "free"]
+Writer = Literal["holder", "free", "either"]
 
 
 @dataclass(frozen=True)
@@ -60,6 +68,8 @@ class Event:
     writer: Writer = "holder"
     sets_target: bool = False
     """The event stores the target (and so moves the dedupe key)."""
+    adds: frozenset[str] = frozenset()
+    """Columns the event may set besides the payload columns."""
 
 
 _EVENT_LIST: tuple[Event, ...] = (
@@ -69,13 +79,20 @@ _EVENT_LIST: tuple[Event, ...] = (
     Event("resolve_superseded", ("unresolved",), "rejected", ("superseded",), "free"),
     Event("draft_ready", ("drafting",), "ready"),
     Event("draft_no_change", ("drafting",), "no_change"),
-    Event("draft_failed", ("drafting",), "failed", STORED_FAILED_REASONS),
+    Event("draft_failed", ("drafting",), "failed", DRAFT_FAILED_REASONS),
     Event("draft_stale", ("drafting",), "stale"),
     # accept and undo (the caller holds the proposal's lease for the apply)
     Event("accept_applied", ("ready",), "applied"),
-    Event("accept_stale", ("ready",), "stale"),
-    Event("accept_refused", ("ready",), "refused", ("refused_target",)),
-    Event("accept_failed", ("ready",), "failed", ("invalid_edit", "write_failed")),
+    Event("accept_stale", ("ready",), "stale", writer="either"),
+    Event(
+        "accept_refused",
+        ("ready",),
+        "refused",
+        ("refused_target",),
+        "either",
+        adds=frozenset({"tier", "refusal"}),
+    ),
+    Event("accept_failed", ("ready",), "failed", ("invalid_edit", "write_failed"), "either"),
     Event("undo_done", ("applied",), "undone"),
     # edit (a revision run holds the lease)
     Event("revise_ready", ("ready", "no_change"), "ready"),
@@ -97,6 +114,9 @@ CREATIONS: Mapping[str, tuple[str, ...]] = {
 
 if len(EVENTS) != len(_EVENT_LIST):  # pragma: no cover - a table authoring error
     raise RuntimeError("duplicate event name")
+
+PROMOTING = ("draft_ready", "revise_ready")
+"""Events that bring an ``--again`` row to ``ready``: they run the promotion."""
 
 # Columns a caller may set with an event, besides what the event itself sets.
 _PAYLOAD_COLUMNS = frozenset(
@@ -142,6 +162,121 @@ def _marks(count: int) -> str:
     return ", ".join("?" for _ in range(count))
 
 
+_SHA = re.compile(r"[0-9a-f]{64}")
+_PATH = re.compile(r"/[^\x00]{0,4095}")
+_TS = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?Z")
+_RULE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_SESSION = re.compile(r"s([1-9][0-9]{0,1}|[1-4][0-9]{2}|500)")
+_FINDING = re.compile(r"f([1-9]|[1-4][0-9]|50)")
+_TARGET_CLASSES = ("skill", "instructions_file", "config", "permission_profile", "workflow")
+_MAX_SECONDS = 100 * 365 * 86400
+"""Retention windows above this are a caller bug (and would overflow the clock arithmetic)."""
+
+
+def _text(value: object, what: str) -> str:
+    """``value`` is a string that encodes as UTF-8 (a lone surrogate would fail in SQLite)."""
+    if not isinstance(value, str):
+        raise ValueError(f"{what} must be text")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError(f"{what} is not valid UTF-8") from None
+    return value
+
+
+def _path(value: object, what: str) -> str:
+    if _PATH.fullmatch(_text(value, what)) is None:
+        raise ValueError(f"{what} must be an absolute path")
+    return str(value)
+
+
+def _sha(value: object, what: str) -> None:
+    if value is not None and (
+        not isinstance(value, str) or idgrammar.SHA256_RE.fullmatch(value) is None
+    ):
+        raise ValueError(f"{what} must be a lowercase hex SHA-256")
+
+
+def _seconds(value: object, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= _MAX_SECONDS:
+        raise ValueError(f"{what} must be an integer number of seconds in [0, {_MAX_SECONDS}]")
+    return value
+
+
+def check_refusal(value: object) -> dict[str, Any]:
+    """A ``refusal`` object of ``schemas/defs.json`` (the closed key set, bounded strings)."""
+    if not isinstance(value, Mapping) or set(value) != {"rule", "plugin", "version", "source"}:
+        raise ValueError("a refusal is an object with rule, plugin, version and source")
+    rule = value["rule"]
+    if not isinstance(rule, str) or _RULE.fullmatch(rule) is None:
+        raise ValueError("bad refusal rule")
+    for key, cap in (("plugin", 128), ("version", 128), ("source", 512)):
+        item = value[key]
+        if item is not None and (not 1 <= len(_text(item, key)) <= cap):
+            raise ValueError(f"bad refusal {key}")
+    return dict(value)
+
+
+def check_candidate(candidate: object) -> None:
+    """``schemas/defs.json#/$defs/candidate_snapshot``, by hand (no runtime schema library)."""
+    keys = {"target_class", "target_hint", "proposal", "findings", "risk", "sessions"}
+    if not isinstance(candidate, Mapping) or set(candidate) != keys:
+        raise ValueError("bad candidate snapshot")
+    if candidate["target_class"] not in _TARGET_CLASSES or candidate["risk"] not in RISKS:
+        raise ValueError("bad candidate snapshot")
+    for key, cap in (("target_hint", 200), ("proposal", 1500)):
+        if not 1 <= len(_text(candidate[key], key)) <= cap:
+            raise ValueError("bad candidate snapshot")
+    findings = candidate["findings"]
+    if not isinstance(findings, list) or not 1 <= len(findings) <= 50:
+        raise ValueError("bad candidate snapshot")
+    for f in findings:
+        if not isinstance(f, Mapping) or set(f) != {"id", "title", "detail"}:
+            raise ValueError("bad candidate snapshot")
+        if not isinstance(f["id"], str) or _FINDING.fullmatch(f["id"]) is None:
+            raise ValueError("bad candidate snapshot")
+        for key, cap in (("title", 120), ("detail", 1500)):
+            if f[key] is not None and not 1 <= len(_text(f[key], key)) <= cap:
+                raise ValueError("bad candidate snapshot")
+    sessions = candidate["sessions"]
+    if (
+        not isinstance(sessions, list)
+        or len(sessions) > 500
+        or len(set(map(str, sessions))) != len(sessions)
+    ):
+        raise ValueError("bad candidate snapshot")
+    for ref in sessions:
+        if not isinstance(ref, str) or _SESSION.fullmatch(ref) is None:
+            raise ValueError("bad candidate snapshot")
+
+
+RISKS = ("high", "medium")
+
+
+def _check_columns(given: Mapping[str, object]) -> None:
+    """Closed sets and shapes of the columns a caller may hand to a transition."""
+    for key, value in given.items():
+        if isinstance(value, str):
+            _text(value, key)
+    if "tier" in given and given["tier"] not in TIERS:
+        raise ValueError("bad tier")
+    if "source" in given and given["source"] not in SOURCES:
+        raise ValueError("bad source")
+    if "outcome" in given and given["outcome"] is not None and given["outcome"] not in OUTCOMES:
+        raise ValueError("bad outcome")
+    for key in ("target_sha256", "pre_sha256", "post_sha256", "plan_sha256"):
+        if key in given:
+            _sha(given[key], key)
+    if "target_path" in given:
+        _path(given["target_path"], "target_path")
+    if "context_paths" in given and given["context_paths"] is not None:
+        paths = given["context_paths"]
+        if not isinstance(paths, (list, tuple)) or len(paths) > 4:
+            raise ValueError("at most 4 context paths")
+        for item in paths:
+            _path(item, "context path")
+
+
 # --- Rows -------------------------------------------------------------------------------------
 
 
@@ -169,6 +304,35 @@ class Proposal:
         return bool(self.data["again"])
 
 
+def _row_is_clean(data: Mapping[str, Any]) -> bool:
+    """The closed sets and patterns of ``schemas/defs.json`` hold for the stored columns."""
+
+    def member(column: str, allowed: Sequence[str]) -> bool:
+        return data[column] is None or data[column] in allowed
+
+    def pattern(column: str, regex: re.Pattern[str], *, required: bool = False) -> bool:
+        value = data[column]
+        if value is None:
+            return not required
+        return isinstance(value, str) and regex.fullmatch(value) is not None
+
+    return (
+        member("reason", _ALL_REASONS)
+        and member("tier", TIERS)
+        and member("source", SOURCES)
+        and member("outcome", OUTCOMES)
+        and all(pattern(c, _TS, required=c in ("created_at", "updated_at")) for c in _TS_COLUMNS)
+        and all(
+            pattern(c, _SHA) for c in ("target_sha256", "pre_sha256", "post_sha256", "plan_sha256")
+        )
+    )
+
+
+_TS_COLUMNS = (
+    "created_at", "updated_at", "drafted_at", "applied_at", "undone_at", "finished_at",
+)  # fmt: skip
+
+
 def _load(rows: Sequence[Sequence[Any]]) -> list[Proposal]:
     out = []
     for row in rows:
@@ -176,6 +340,7 @@ def _load(rows: Sequence[Sequence[Any]]) -> list[Proposal]:
         if (
             data["state"] not in STATES
             or idgrammar.PROPOSAL_ID_RE.fullmatch(str(data["id"])) is None
+            or not _row_is_clean(data)
         ):
             raise corrupt()
         out.append(Proposal(data))
@@ -198,7 +363,9 @@ def resolve_ref(conn: sqlite3.Connection, ref: str) -> str:
         "SELECT id FROM proposals WHERE substr(id, 1, ?) = ? ORDER BY id LIMIT 21",
         (len(ref), ref),
     ).fetchall()
-    known = [r[0] for r in found if idgrammar.PROPOSAL_ID_RE.fullmatch(str(r[0])) is not None]
+    known = [str(r[0]) for r in found]
+    if any(idgrammar.PROPOSAL_ID_RE.fullmatch(i) is None for i in known):
+        raise corrupt()  # a stored id outside the grammar: never filtered away, never echoed
     return idgrammar.resolve_proposal_ref(ref, known)
 
 
@@ -369,22 +536,26 @@ def transition(
     spec = EVENTS.get(event)
     if spec is None:
         raise ValueError("unknown event")
-    if spec.writer == "holder":
-        if lease is None:
-            raise ValueError("a holder event needs the proposal's lease")
-        if lease.object_id != proposal_id:
-            raise ValueError("the lease is for another object")
-    elif lease is not None:
+    if spec.writer == "holder" and lease is None:
+        raise ValueError("a holder event needs the proposal's lease")
+    if spec.writer == "free" and lease is not None:
         raise ValueError("a free event is written without the lease")
+    if lease is not None and lease.object_id != proposal_id:
+        raise ValueError("the lease is for another object")
     if spec.reasons:
         if reason not in spec.reasons:
             raise ValueError("reason outside the event's closed set")
     elif reason is not None:
         raise ValueError("this event takes no reason")
     given = dict(fields or {})
-    allowed = _PAYLOAD_COLUMNS | (_TARGET_COLUMNS if spec.sets_target else frozenset())
+    allowed = _PAYLOAD_COLUMNS | (_TARGET_COLUMNS if spec.sets_target else frozenset()) | spec.adds
     if not set(given) <= allowed:
         raise ValueError("column not allowed for this event")
+    _check_columns(given)
+    if spec.to != "ready" and given.get("plan_sha256") is not None:
+        raise ValueError("plan_sha256 belongs to a ready proposal only")
+    if spec.to == "refused":
+        given["refusal"] = check_refusal(given.get("refusal"))
     if spec.sets_target and (
         not isinstance(given.get("target_path"), str) or not given["target_path"]
     ):
@@ -398,6 +569,8 @@ def transition(
         "last_revision_error": None,
     }
     values.update({k: _json_value(k, v) for k, v in given.items()})
+    if spec.to != "ready":
+        values["plan_sha256"] = None  # the schema allows a plan hash only on a ready proposal
     if spec.to in TERMINAL:
         values["finished_at"] = stamp
     if spec.to == "applied":
@@ -418,19 +591,20 @@ def transition(
         proposal_id,
         expected=spec.sources,
         values=values,
-        lease_free=spec.writer == "free",
+        lease_free=lease is None,
         lease=lease,
         now=when,
     )
-    superseded = _promote(tx, proposal_id, when) if event == "draft_ready" else ()
+    superseded = _promote(tx, proposal_id, when) if event in PROMOTING else ()
     return Transitioned(proposal_id, spec.to, superseded)
 
 
 def _promote(tx: sqlite3.Connection, proposal_id: str, when: datetime) -> tuple[str, ...]:
     """Promotion of an ``--again`` row to ``ready``, in the transaction of the state write.
 
-    Supersedes the same-key rows and the candidate's ``unresolved`` rows in an open or failed
-    state, skipping any with a live lease or an ``applies`` row. (``no_change`` never calls it.)
+    Runs when the row reaches ``ready`` by a draft or by an edit (``PROMOTING``). Supersedes the
+    same-key rows and the candidate's ``unresolved`` rows in an open or failed state, skipping
+    any with a live lease or an ``applies`` row. (Reaching ``no_change`` never calls it.)
     """
     row = tx.execute(
         "SELECT retro_id, candidate_id, target_path, again FROM proposals WHERE id = ?",
@@ -502,7 +676,7 @@ def reserve_slot(
     A slot is never released. Called inside the transaction that inserts the row, or by the
     start of an edit run.
     """
-    day = (now or gateway.now()).strftime("%Y-%m-%d")
+    day = (now or gateway.now()).astimezone(UTC).strftime("%Y-%m-%d")
     total = tx.execute(
         "SELECT COALESCE(SUM(count), 0) FROM draft_slots WHERE day = ?", (day,)
     ).fetchone()[0]
@@ -561,9 +735,34 @@ def _clean_labels(labels: Sequence[str]) -> list[str]:
     return out
 
 
-def _target_fields(info: TargetInfo) -> dict[str, object]:
+def _check_info(info: TargetInfo) -> None:
+    """Caller bugs in the checked target, before any write (``ValueError``)."""
+    _path(info.path, "target path")
+    if info.tier not in TIERS or info.source not in SOURCES:
+        raise ValueError("bad tier or source")
     if info.refused_reason is not None and info.refused_reason not in REFUSED_REASONS:
         raise ValueError("bad refused reason")
+    if (info.tier == "refused") != (info.refused_reason is not None):
+        raise ValueError("tier refused and a refused reason go together")
+    if info.refused_reason is not None:
+        check_refusal(info.refusal)
+    elif info.refusal is not None:
+        raise ValueError("a refusal needs a refused reason")
+    _sha(info.sha256, "target sha256")
+    if info.size is not None and (
+        isinstance(info.size, bool)
+        or not isinstance(info.size, int)
+        or not 0 <= info.size <= 4294967296  # fmt: skip
+    ):
+        raise ValueError("bad target size")
+    if len(info.context_paths) > 4:
+        raise ValueError("at most 4 context paths")
+    for item in info.context_paths:
+        _path(item, "context path")
+
+
+def _target_fields(info: TargetInfo) -> dict[str, object]:
+    _check_info(info)
     return {
         "target_path": info.path,
         "tier": info.tier,
@@ -573,6 +772,13 @@ def _target_fields(info: TargetInfo) -> dict[str, object]:
         "target_sha256": info.sha256,
         "target_size": info.size,
     }
+
+
+def _is_id_collision(exc: sqlite3.IntegrityError) -> bool:
+    return exc.sqlite_errorcode in (
+        sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY,
+        sqlite3.SQLITE_CONSTRAINT_UNIQUE,
+    ) and "proposals.id" in str(exc)
 
 
 def _insert(
@@ -615,7 +821,9 @@ def _insert(
             tx.execute(sql, [pid, *base.values()])
             tx.execute("RELEASE insert_proposal")
             return pid
-        except sqlite3.IntegrityError:
+        except sqlite3.IntegrityError as exc:
+            if not _is_id_collision(exc):
+                raise  # any other constraint is a caller bug: the transaction rolls back
             tx.execute("ROLLBACK TO insert_proposal")
             tx.execute("RELEASE insert_proposal")
     raise CliError("failed.store_unwritable", "No free proposal id.")
@@ -633,7 +841,7 @@ def propose(
     db: Store,
     *,
     retro_id: str,
-    retro_key: str | None,
+    retro_key: str,
     candidate_id: str,
     candidate: Mapping[str, Any],
     target: str | None,
@@ -652,12 +860,24 @@ def propose(
     will run a model (``drafting``) reserves ``slot`` (exit 20 ``daily_limit``, nothing written)
     and takes its lease in the same transaction. A refused target is stored ``refused`` (no
     lease, no slot). If the lookup now points at another target than ``info`` (a concurrent
-    writer), the call exits 20 ``already_running`` without writing.
+    writer), the call exits 20 ``already_running`` without writing. A ``target`` without a
+    matching ``info`` is a caller bug (``ValueError``), as is a ``drafting`` row without ``slot``.
     """
     if idgrammar.RETRO_ID_RE.fullmatch(retro_id) is None:
         raise ValueError("bad retro id")
     if idgrammar.CANDIDATE_RE.fullmatch(candidate_id) is None:
         raise ValueError("bad candidate id")
+    if not isinstance(retro_key, str) or idgrammar.SHA256_RE.fullmatch(retro_key) is None:
+        raise ValueError("bad retro key")
+    check_candidate(candidate)
+    if target is not None:
+        _text(target, "target")
+        if info is None or info.path != target:
+            raise ValueError("a target needs the checked info of that same path")
+    if resolved is not None:
+        _text(resolved, "resolved target")
+    if info is not None:
+        _check_info(info)
     clean = _clean_labels(labels)
     with db.write() as tx:
         when = gateway.now()
@@ -675,10 +895,12 @@ def propose(
         runs_model = info is not None and not refused
         state = "refused" if refused else ("drafting" if runs_model else "unresolved")
         reason = info.refused_reason if info is not None and refused else None
-        if runs_model and slot is not None:
+        if runs_model:
+            if slot is None:
+                raise ValueError("a row that runs a model needs a slot policy")
             reserve_slot(tx, slot, now=when)
         pid = _insert_new(
-            tx, retro_id, retro_key or "", candidate_id, candidate, clean, state, reason,
+            tx, retro_id, retro_key, candidate_id, candidate, clean, state, reason,
             decision.again, info, when,
         )  # fmt: skip
         lease = leases.acquire_in(tx, pid) if runs_model else None
@@ -728,8 +950,9 @@ def _adopt(
         row = get(tx, unresolved.id)
         assert row is not None
         return Proposed("adopted", row)
-    if slot is not None:
-        reserve_slot(tx, slot, now=when)
+    if slot is None:
+        raise ValueError("a row that runs a model needs a slot policy")
+    reserve_slot(tx, slot, now=when)
     lease = leases.acquire_in(tx, unresolved.id)
     transition(tx, unresolved.id, "start_draft", lease=lease, fields=fields, now=when)
     row = get(tx, unresolved.id)
@@ -746,6 +969,7 @@ def adopt_resolved(
     unresolved row is superseded (a live ``drafting`` match exits 20 ``already_running``);
     otherwise the row moves to the key and is drafted (or stored ``refused``).
     """
+    _check_info(info)
     with db.write() as tx:
         when = gateway.now()
         row = get(tx, proposal_id)
@@ -770,7 +994,7 @@ def expire_open(db: Store, *, open_seconds: int, now: datetime | None = None) ->
     Rows with a live lease or an ``applies`` row are skipped (a free writer). Returns the ids.
     """
     when = now or gateway.now()
-    cutoff = format_ts(when - timedelta(seconds=open_seconds))
+    cutoff = format_ts(when - timedelta(seconds=_seconds(open_seconds, "open_seconds")))
     done: list[str] = []
     with db.write() as tx:
         found = tx.execute(
@@ -799,8 +1023,10 @@ def removable_ids(
     ``drafting`` never. Rows with a live lease or an ``applies`` row are left out.
     """
     when = now or gateway.now()
-    closed_cutoff = format_ts(when - timedelta(seconds=proposals_seconds))
-    applied_cutoff = format_ts(when - timedelta(seconds=max(proposals_seconds, backups_seconds)))
+    closed = _seconds(proposals_seconds, "proposals_seconds")
+    kept = max(closed, _seconds(backups_seconds, "backups_seconds"))
+    closed_cutoff = format_ts(when - timedelta(seconds=closed))
+    applied_cutoff = format_ts(when - timedelta(seconds=kept))
     with db.read() as conn:
         found = conn.execute(
             "SELECT id FROM proposals WHERE ((state IN ("
@@ -814,8 +1040,6 @@ def removable_ids(
 
 
 # --- Output objects ---------------------------------------------------------------------------
-
-_SHA = re.compile(r"[0-9a-f]{64}")
 
 
 def _json_column(value: object, kind: type) -> Any:
@@ -834,6 +1058,11 @@ def to_object(p: Proposal) -> dict[str, Any]:
     ``changed_lines``, ``changed_ratio`` and ``warnings`` come from the review view.
     """
     d = p.data
+    candidate = _json_column(d["candidate"], dict)
+    try:
+        check_candidate(candidate)
+    except ValueError:
+        raise corrupt() from None
     target = None
     if d["target_path"] is not None:
         if d["tier"] is None:
@@ -852,7 +1081,7 @@ def to_object(p: Proposal) -> dict[str, Any]:
         "retro_id": d["retro_id"],
         "retro_key": d["retro_key"],
         "candidate_id": d["candidate_id"],
-        "candidate": _json_column(d["candidate"], dict),
+        "candidate": candidate,
         "target": target,
         "refusal": None if d["refusal"] is None else _json_column(d["refusal"], dict),
         "source": d["source"],
@@ -889,6 +1118,8 @@ def to_row(p: Proposal) -> dict[str, Any]:
     """The ``row`` object of ``list`` (``schemas/defs.json#/$defs/row``): no model text."""
     d = p.data
     candidate = _json_column(d["candidate"], dict)
+    if candidate.get("risk") not in RISKS:
+        raise corrupt()
     return {
         "id": d["id"],
         "state": d["state"],
@@ -897,7 +1128,7 @@ def to_row(p: Proposal) -> dict[str, Any]:
         "candidate_id": d["candidate_id"],
         "target_path": d["target_path"],
         "tier": d["tier"],
-        "risk": candidate.get("risk"),
+        "risk": candidate["risk"],
         "revision": d["revision"],
         "labels": _json_column(d["labels"], list),
         "updated_at": d["updated_at"],

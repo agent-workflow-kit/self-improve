@@ -6,7 +6,7 @@ import sys
 import textwrap
 import threading
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -90,13 +90,16 @@ def state_of(db: store.Store, pid: str) -> str:
 
 
 def info(path: str = "/t/SKILL.md", **kw: Any) -> TargetInfo:
-    return TargetInfo(path, "ordinary", "flag", "b" * 64, 10, **kw)
+    if kw.get("refused_reason") and "refusal" not in kw:
+        kw["refusal"] = REFUSAL
+    tier = "refused" if kw.get("refused_reason") else "ordinary"
+    return TargetInfo(path, tier, "flag", "b" * 64, 10, **kw)
 
 
 def run_propose(db: store.Store, **kw: Any) -> proposals.Proposed:
     args: dict[str, Any] = {
         "retro_id": RETRO, "retro_key": KEY, "candidate_id": "c1", "candidate": SNAPSHOT,
-        "target": None, "resolved": None, "info": None,
+        "target": None, "resolved": None, "info": None, "slot": SlotPolicy("manual", 1000),
     }  # fmt: skip
     args.update(kw)
     return proposals.propose(db, **args)
@@ -104,6 +107,7 @@ def run_propose(db: store.Store, **kw: Any) -> proposals.Proposed:
 
 # --- the transitions table, every event against every state ------------------------------------
 
+REFUSAL = {"rule": "tier", "plugin": None, "version": None, "source": None}
 REASON_FOR = {
     "start_draft": None,
     "resolve_refused": "refused_target",
@@ -144,7 +148,11 @@ def test_table_matches_the_documented_edges() -> None:
 def _fire(db: store.Store, pid: str, event: str) -> proposals.Transitioned:
     spec = EVENTS[event]
     lease = leases.acquire(db, pid) if spec.writer == "holder" else None
-    fields = {"target_path": "/t/new.md", "tier": "ordinary"} if spec.sets_target else None
+    fields: dict[str, Any] | None = None
+    if spec.sets_target:
+        fields = {"target_path": "/t/new.md", "tier": "ordinary"}
+    if spec.to == "refused":
+        fields = {**(fields or {}), "tier": "refused", "refusal": REFUSAL}
     with db.write() as tx:
         return proposals.transition(
             tx, pid, event, lease=lease, reason=REASON_FOR.get(event), fields=fields
@@ -507,6 +515,12 @@ LOOKUP_CASES: list[tuple[str, list[tuple[str, str, str | None, int]], dict[str, 
     ("re-run retro: new retro id, same candidate id, same retro_key",
      [("sp-aaaaaaaa", "applied", A, 0)], {"retro": "ra-cccccccc", "again": True},
      ("create", None, None, True)),  # fmt: skip
+    ("re-run retro: new retro id and new candidate id, same retro_key, no target",
+     [("sp-aaaaaaaa", "applied", A, 0)], {"retro": "ra-cccccccc", "cand": "c2", "again": True},
+     ("create", None, None, True)),  # fmt: skip
+    ("re-run retro without --again: new retro id and candidate id",
+     [("sp-aaaaaaaa", "applied", A, 0)], {"retro": "ra-cccccccc", "cand": "c2"},
+     ("create", None, None, False)),  # fmt: skip
 ]  # fmt: skip
 
 
@@ -794,7 +808,13 @@ CHILD = textwrap.dedent(
         try:
             out = proposals.propose(
                 s, retro_id="ra-aaaaaaaa", retro_key="a" * 64, candidate_id="c1",
-                candidate={"risk": "high"}, target="/t/SKILL.md", resolved=None, info=info,
+                candidate={
+                    "target_class": "skill", "target_hint": "demo", "proposal": "p",
+                    "findings": [{"id": "f1", "title": None, "detail": None}],
+                    "risk": "high", "sessions": ["s1"],
+                },
+                target="/t/SKILL.md", resolved=None, info=info,
+                slot=proposals.SlotPolicy("manual", 100),
             )
             print(out.kind, flush=True)
         except CliError as exc:
@@ -994,3 +1014,384 @@ def test_to_object_rejects_corrupt_json_and_missing_tier(db: store.Store) -> Non
 def test_migration_two_is_additive_with_default(db: store.Store) -> None:
     cols = {r[1]: r for r in db.conn.execute("PRAGMA table_info(proposals)")}
     assert cols["again"][3] == 1 and cols["again"][4] == "0"
+
+
+# --- review round 1 ----------------------------------------------------------------------------
+
+EITHER = ["accept_stale", "accept_refused", "accept_failed"]
+
+
+def _either_fields(event: str) -> dict[str, Any] | None:
+    return {"tier": "refused", "refusal": REFUSAL} if event == "accept_refused" else None
+
+
+def _either_reason(event: str) -> str | None:
+    return {"accept_refused": "refused_target", "accept_failed": "invalid_edit"}.get(event)
+
+
+def test_the_accept_step_events_are_written_by_either(db: store.Store) -> None:
+    assert {n for n, e in EVENTS.items() if e.writer == "either"} == set(EITHER)
+    assert EVENTS["accept_applied"].writer == "holder" and EVENTS["undo_done"].writer == "holder"
+
+
+@pytest.mark.parametrize("event", EITHER)
+def test_either_events_with_the_lease_are_fenced(db: store.Store, clock: Clock, event: str) -> None:
+    raw(db, "sp-aaaaaaaa", "ready")
+    old = leases.acquire(db, "sp-aaaaaaaa")
+    clock.advance(121)
+    leases.acquire(db, "sp-aaaaaaaa")  # taken over
+    with pytest.raises(CliError) as exc, db.write() as tx:
+        proposals.transition(tx, "sp-aaaaaaaa", event, lease=old, reason=_either_reason(event),
+                             fields=_either_fields(event))  # fmt: skip
+    assert reason(exc) == "already_running" and state_of(db, "sp-aaaaaaaa") == "ready"
+    raw(db, "sp-bbbbbbbb", "ready", cand="c2")
+    lease = leases.acquire(db, "sp-bbbbbbbb")
+    with db.write() as tx:
+        out = proposals.transition(
+            tx,
+            "sp-bbbbbbbb",
+            event,
+            lease=lease,
+            reason=_either_reason(event),
+            fields=_either_fields(event),
+        )
+    assert out.state == EVENTS[event].to
+    other = leases.Lease("sp-cccccccc", "x", 1, "", T0)
+    with pytest.raises(ValueError), db.write() as tx:
+        proposals.transition(tx, "sp-aaaaaaaa", event, lease=other, reason=_either_reason(event),
+                             fields=_either_fields(event))  # fmt: skip
+
+
+@pytest.mark.parametrize("event", EITHER)
+def test_either_events_without_the_lease_need_no_live_lease_and_no_applies(
+    db: store.Store, clock: Clock, event: str
+) -> None:  # R1
+    raw(db, "sp-aaaaaaaa", "ready")
+    leases.acquire(db, "sp-aaaaaaaa")
+    with pytest.raises(CliError) as exc:
+        _fire_either(db, "sp-aaaaaaaa", event)
+    assert reason(exc) == "already_running"
+    raw(db, "sp-bbbbbbbb", "ready", cand="c2")
+    with db.write() as tx:
+        tx.execute(
+            "INSERT INTO applies (attempt_id, proposal_id, action, target_path, audit_offset,"
+            " created_at) VALUES ('a1', 'sp-bbbbbbbb', 'accept', '/t', 0, 't')"
+        )
+    with pytest.raises(CliError) as exc:
+        _fire_either(db, "sp-bbbbbbbb", event)
+    assert reason(exc) == "already_running" and state_of(db, "sp-bbbbbbbb") == "ready"
+    clock.advance(121)  # the lease expired
+    assert _fire_either(db, "sp-aaaaaaaa", event).state == EVENTS[event].to
+
+
+def _fire_either(db: store.Store, pid: str, event: str) -> proposals.Transitioned:
+    with db.write() as tx:
+        return proposals.transition(tx, pid, event, reason=_either_reason(event),
+                                    fields=_either_fields(event))  # fmt: skip
+
+
+def _ready(db: store.Store, cand: str = "c1") -> proposals.Proposed:
+    out = run_propose(db, candidate_id=cand, target=A, info=info(A))
+    assert out.lease is not None
+    with db.write() as tx:
+        proposals.transition(
+            tx, out.proposal.id, "draft_ready", lease=out.lease,
+            fields={"outcome": "edit", "rationale": "why", "revision": 1, "runs": 1,
+                    "replacements": [{"old": "a", "new": "b"}], "plan_sha256": "d" * 64,
+                    "post_sha256": "c" * 64},
+        )  # fmt: skip
+    return out
+
+
+_FROM_READY = sorted(n for n, e in EVENTS.items() if "ready" in e.sources)
+_NO_CHANGE_FIELDS = {"outcome": "no_change", "replacements": [], "rationale": "nothing"}
+
+
+@pytest.mark.parametrize("event", _FROM_READY)
+def test_every_edge_out_of_ready_yields_a_schema_valid_object(
+    db: store.Store, clock: Clock, event: str
+) -> None:  # R2
+    out = _ready(db)
+    spec = EVENTS[event]
+    fields: dict[str, Any] = {}
+    if spec.to == "no_change":
+        fields = dict(_NO_CHANGE_FIELDS)
+    if spec.to == "refused":
+        fields = {"tier": "refused", "refusal": REFUSAL}
+    lease = out.lease if spec.writer == "holder" else None
+    if spec.writer != "holder":
+        clock.advance(121)
+    with db.write() as tx:
+        proposals.transition(
+            tx,
+            out.proposal.id,
+            event,
+            lease=lease,
+            reason=REASON_FOR.get(event) or ("invalid_edit" if event == "accept_failed" else None),
+            fields=fields or None,
+        )
+    row = proposals.get(db.conn, out.proposal.id)
+    assert row is not None
+    assert schemacheck.errors(proposals.to_object(row), "defs.json#/$defs/proposal") == []
+    if spec.to != "ready":
+        assert row.data["plan_sha256"] is None
+
+
+def test_plan_hash_cannot_be_set_on_a_non_ready_target(db: store.Store) -> None:
+    out = _ready(db)
+    with pytest.raises(ValueError), db.write() as tx:
+        proposals.transition(tx, out.proposal.id, "accept_stale", lease=out.lease,
+                             fields={"plan_sha256": "e" * 64})  # fmt: skip
+
+
+def test_refused_transitions_require_a_valid_refusal(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "ready")
+    for fields in (None, {"refusal": None}, {"refusal": {"rule": "x"}},
+                   {"refusal": {**REFUSAL, "rule": "Bad Rule"}},
+                   {"refusal": {**REFUSAL, "extra": 1}}, {"refusal": "text"}):  # fmt: skip
+        with pytest.raises(ValueError), db.write() as tx:
+            proposals.transition(tx, "sp-aaaaaaaa", "accept_refused", reason="refused_target",
+                                 fields=fields)  # fmt: skip
+    assert state_of(db, "sp-aaaaaaaa") == "ready"
+
+
+def test_propose_requires_a_hex_retro_key(db: store.Store) -> None:
+    for bad in (None, "", "A" * 64, "a" * 63, "a" * 65, "g" * 64, ("a" * 64) + "\n"):
+        with pytest.raises(ValueError):
+            run_propose(db, retro_key=bad)
+    assert db.conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        info("/x", refused_reason="refused_target", refusal=None),  # refused needs a refusal
+        TargetInfo("/x", "refused", "flag"),  # tier refused without a reason
+        TargetInfo("/x", "ordinary", "flag", refused_reason="refused_target", refusal=REFUSAL),
+        TargetInfo("", "ordinary", "flag", "b" * 64, 1),  # empty path
+        TargetInfo("relative.md", "ordinary", "flag", "b" * 64, 1),
+        TargetInfo("/x\ud800", "ordinary", "flag", "b" * 64, 1),  # lone surrogate
+        TargetInfo("/x", "ordinary", "flag", "b" * 64, 1, ("/c\ud800",)),
+        TargetInfo("/x", "ordinary", "flag", "B" * 64, 1),
+        TargetInfo("/x", "ordinary", "flag", "b" * 64, -1),
+        TargetInfo("/x", "bogus", "flag"),  # type: ignore[arg-type]
+        TargetInfo("/x", "ordinary", "bogus"),  # type: ignore[arg-type]
+        TargetInfo("/x", "ordinary", "flag", None, None, ("/a", "/b", "/c", "/d", "/e")),
+        info("/x", refusal=REFUSAL),  # a refusal on a row that is not refused
+    ],
+)
+def test_inconsistent_target_info_is_rejected_before_any_write(
+    db: store.Store, bad: TargetInfo
+) -> None:
+    with pytest.raises(ValueError):
+        run_propose(db, target=bad.path or None, info=bad)
+    assert db.conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 0
+    raw(db, "sp-aaaaaaaa", "unresolved", cand="c2")
+    with pytest.raises(ValueError):
+        proposals.adopt_resolved(db, "sp-aaaaaaaa", info=bad)
+    assert state_of(db, "sp-aaaaaaaa") == "unresolved"
+
+
+def test_unencodable_text_in_a_transition_payload_is_rejected(db: store.Store) -> None:
+    out = _ready(db)
+    with pytest.raises(ValueError), db.write() as tx:
+        proposals.transition(tx, out.proposal.id, "revise_ready", lease=out.lease,
+                             fields={"rationale": "x\ud800"})  # fmt: skip
+
+
+_GOOD = {
+    "target_class": "skill",
+    "target_hint": "h",
+    "proposal": "p",
+    "findings": [{"id": "f1", "title": None, "detail": "d"}],
+    "risk": "high",
+    "sessions": ["s1"],
+}
+
+
+def _snap(**kw: Any) -> dict[str, Any]:
+    out = {**_GOOD, **kw}
+    for k in [k for k, v in out.items() if v is ...]:
+        del out[k]
+    return out
+
+
+SNAPSHOT_CASES = [
+    _snap(),
+    _snap(risk="medium"),
+    _snap(risk="low"),
+    _snap(risk=...),
+    _snap(extra=1),
+    _snap(target_class="nope"),
+    _snap(target_hint=""),
+    _snap(target_hint="x" * 201),
+    _snap(proposal="x" * 1501),
+    _snap(findings=[]),
+    _snap(findings=[{"id": "f1"}]),
+    _snap(findings=[{"id": "f51", "title": None, "detail": None}]),
+    _snap(findings=[{"id": "f1", "title": "", "detail": None}]),
+    _snap(sessions=["s1", "s1"]),
+    _snap(sessions=["s0"]),
+    _snap(sessions=["s501"]),
+    _snap(sessions=[]),
+    _snap(sessions="s1"),
+    _snap(findings="f1"),
+]
+
+
+@pytest.mark.parametrize("snap", SNAPSHOT_CASES)
+def test_candidate_snapshot_check_agrees_with_the_schema(
+    db: store.Store, snap: dict[str, Any]
+) -> None:
+    valid = schemacheck.errors(snap, "defs.json#/$defs/candidate_snapshot") == []
+    if valid:
+        assert run_propose(db, candidate=snap).kind == "created"
+    else:
+        with pytest.raises(ValueError):
+            run_propose(db, candidate=snap)
+        assert db.conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 0
+
+
+def test_to_row_and_to_object_fail_closed_on_a_candidate_without_risk(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "unresolved")  # the raw snapshot has no full shape
+    p = proposals.get(db.conn, "sp-aaaaaaaa")
+    assert p is not None
+    with db.write() as tx:
+        tx.execute("UPDATE proposals SET candidate = '{}'")
+    p = proposals.get(db.conn, "sp-aaaaaaaa")
+    assert p is not None
+    for fn in (proposals.to_row, proposals.to_object):
+        with pytest.raises(CliError) as exc:
+            fn(p)
+        assert exc.value.exit_code == 12
+
+
+def test_a_model_row_needs_a_slot_policy(db: store.Store) -> None:
+    with pytest.raises(ValueError):
+        run_propose(db, target=A, info=info(A), slot=None)
+    assert db.conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 0
+    raw(db, "sp-aaaaaaaa", "unresolved", cand="c2")
+    with pytest.raises(ValueError):
+        proposals.adopt_resolved(db, "sp-aaaaaaaa", info=info(A), slot=None)
+    assert state_of(db, "sp-aaaaaaaa") == "unresolved"
+    assert db.conn.execute("SELECT count(*) FROM leases").fetchone()[0] == 0
+    # rows that run no model never need one
+    assert run_propose(db, candidate_id="c3", slot=None).kind == "created"
+    refused = info("/r", refused_reason="refused_target")
+    assert (
+        run_propose(db, candidate_id="c4", target="/r", info=refused, slot=None).kind == "created"
+    )
+
+
+def test_slot_day_is_the_utc_day_of_an_aware_clock(db: store.Store) -> None:
+    local = datetime(2026, 6, 1, 20, 0, tzinfo=timezone(timedelta(hours=-5)))  # 01:00 UTC, June 2
+    with db.write() as tx:
+        proposals.reserve_slot(tx, SlotPolicy("manual", 5), now=local)
+    assert db.conn.execute("SELECT day FROM draft_slots").fetchone()[0] == "2026-06-02"
+
+
+@pytest.mark.parametrize("seconds", [-1, 10**12, True, 1.5, "60"])
+def test_retention_seconds_are_validated(db: store.Store, seconds: Any) -> None:
+    with pytest.raises(ValueError):
+        proposals.expire_open(db, open_seconds=seconds)
+    with pytest.raises(ValueError):
+        proposals.removable_ids(db, proposals_seconds=seconds, backups_seconds=1)
+    with pytest.raises(ValueError):
+        proposals.removable_ids(db, proposals_seconds=1, backups_seconds=seconds)
+
+
+def test_draft_failed_takes_only_the_reasons_a_draft_can_produce(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "drafting")
+    lease = leases.acquire(db, "sp-aaaaaaaa")
+    for bad in ("write_failed", "refused_target", "user", "bogus"):
+        with pytest.raises(ValueError), db.write() as tx:
+            proposals.transition(tx, "sp-aaaaaaaa", "draft_failed", lease=lease, reason=bad)
+    assert state_of(db, "sp-aaaaaaaa") == "drafting"
+    assert "invalid_edit" in EVENTS["draft_failed"].reasons  # a drafted edit can be invalid
+    assert "write_failed" not in EVENTS["draft_failed"].reasons
+    assert set(EVENTS["accept_failed"].reasons) == {"invalid_edit", "write_failed"}
+
+
+def test_a_flag_target_without_matching_info_is_a_caller_bug(db: store.Store) -> None:
+    for kw in ({"target": A, "info": None}, {"target": A, "info": info(B)}):
+        with pytest.raises(ValueError):
+            run_propose(db, **kw)
+    assert db.conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 0
+
+
+TAMPER = [
+    ("reason", "'bogus'"),
+    ("reason", "'x''; DROP TABLE proposals; --'"),
+    ("tier", "'weird'"),
+    ("source", "'elsewhere'"),
+    ("created_at", "'yesterday'"),
+    ("updated_at", "''"),
+    ("finished_at", "'2026-13'"),
+    ("drafted_at", "'x'"),
+    ("applied_at", "'x'"),
+    ("undone_at", "'x'"),
+    ("outcome", "'maybe'"),
+    ("target_sha256", "'xyz'"),
+    ("post_sha256", "'xyz'"),
+    ("plan_sha256", "'xyz'"),
+]
+
+
+@pytest.mark.parametrize(("column", "value"), TAMPER)
+def test_tampered_columns_are_a_corrupt_store(db: store.Store, column: str, value: str) -> None:
+    raw(db, "sp-aaaaaaaa", "ready", target=A)
+    with db.write() as tx:
+        tx.execute(f"UPDATE proposals SET {column} = {value}")
+    with pytest.raises(CliError) as exc:
+        proposals.get(db.conn, "sp-aaaaaaaa")
+    assert exc.value.exit_code == 12 and "DROP" not in exc.value.text()
+    assert "bogus" not in exc.value.text()
+
+
+def test_promotion_also_happens_when_an_again_row_reaches_ready_by_edit(db: store.Store) -> None:
+    raw(db, "sp-1aaaaaaa", "ready", target=A)
+    out = _again_draft(db)
+    with db.write() as tx:
+        res = proposals.transition(tx, out.proposal.id, "draft_no_change", lease=out.lease)
+    assert res.superseded == () and state_of(db, "sp-1aaaaaaa") == "ready"
+    with db.write() as tx:
+        res = proposals.transition(tx, out.proposal.id, "revise_ready", lease=out.lease)
+    assert res.superseded == ("sp-1aaaaaaa",)
+    assert state_of(db, "sp-1aaaaaaa") == "rejected" and state_of(db, out.proposal.id) == "ready"
+    live = db.conn.execute("SELECT count(*) FROM proposals WHERE state = 'ready'").fetchone()[0]
+    assert live == 1
+
+
+def test_revise_ready_of_a_plain_row_supersedes_nothing(db: store.Store) -> None:
+    raw(db, "sp-1aaaaaaa", "ready", target=A, cand="c1")
+    raw(db, "sp-2aaaaaaa", "ready", target=A, cand="c1", created=T0 + timedelta(minutes=1))
+    lease = leases.acquire(db, "sp-2aaaaaaa")
+    with db.write() as tx:
+        res = proposals.transition(tx, "sp-2aaaaaaa", "revise_ready", lease=lease)
+    assert res.superseded == () and state_of(db, "sp-1aaaaaaa") == "ready"
+
+
+def test_resolve_ref_fails_closed_on_a_stored_id_outside_the_grammar(db: store.Store) -> None:
+    raw(db, "sp-aaaabbbb", "ready")
+    raw(db, "sp-aaaa!!!!", "ready", cand="c2")
+    with pytest.raises(CliError) as exc:
+        proposals.resolve_ref(db.conn, "sp-aaaa")
+    assert exc.value.exit_code == 12
+
+
+def test_insert_retries_only_a_primary_key_collision(
+    db: store.Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # R14
+    raw(db, "sp-aaaaaaaa", "ready", cand="c2")
+    ids = iter(["sp-aaaaaaaa", "sp-aaaaaaaa", "sp-bbbbbbbb"])
+    monkeypatch.setattr(proposals, "new_id", lambda: next(ids))
+    assert run_propose(db).proposal.id == "sp-bbbbbbbb"
+    with db.write() as tx:
+        tx.execute(
+            "CREATE TRIGGER refuse BEFORE INSERT ON proposals BEGIN SELECT RAISE(ABORT, 'no'); END"
+        )
+    calls = []
+    monkeypatch.setattr(proposals, "new_id", lambda: calls.append(1) or "sp-cccccccc")
+    with pytest.raises(sqlite3.IntegrityError):
+        run_propose(db, candidate_id="c5")
+    assert len(calls) == 1  # not retried

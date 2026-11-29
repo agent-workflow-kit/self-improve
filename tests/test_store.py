@@ -884,3 +884,21 @@ def test_read_only_open_of_existing_db_leaves_it_unchanged_and_sidecars_private(
         assert s.version == store.latest_version()
         with s.write() as tx:
             tx.execute("INSERT INTO draft_slots (day, source, count) VALUES ('d', 's', 1)")
+
+
+def test_v1_database_with_a_row_migrates_to_the_real_latest_version(state_root: Path) -> None:
+    v1 = store.MIGRATIONS[:1]
+    with store.open_store(migrations=v1) as s:
+        assert s.version == 1
+        assert "again" not in {r[1] for r in s.conn.execute("PRAGMA table_info(proposals)")}
+        with s.write() as tx:
+            tx.execute(
+                "INSERT INTO proposals (id, retro_id, candidate_id, candidate, dedupe_key, state,"
+                " created_at, updated_at) VALUES ('p1', 'r', 'c', '{}', 'k', 'ready', 't', 't')"
+            )
+    for _ in range(2):  # the second open changes nothing
+        with store.open_store() as s:
+            assert s.version == store.latest_version() == 2
+            assert s.conn.execute("SELECT again FROM proposals").fetchone()[0] == 0
+            assert s.conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 1
+            assert s.conn.execute("SELECT value FROM meta").fetchone()[0] == "2"
