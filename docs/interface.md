@@ -509,7 +509,7 @@ trim:     drop common leading and trailing whole lines between the pre and post 
 counts:   removed = Σ remaining pre-region lines; added = Σ remaining post-region lines; changed_lines = added + removed
 ratio:    changed_lines / max(1, len(lines(pre)))     (cap: max(6, 0.30 * len(lines(pre))) changed lines)
 render:   one unified hunk per region with 3 context lines, adjacent hunks merged; diff_lines = lines of the hunks;
-          a hunk line longer than 2000 bytes before escaping (changed or context) -> invalid_edit diff_too_long
+          a hunk line longer than 2000 bytes including its line terminator, before escaping (changed or context) -> invalid_edit diff_too_long
 ```
 
   Measures: a region also takes in the next (or previous) pre line when the post text would otherwise run into it (a `new` that lacks the line terminator joins the following line), so that region lines are lines of the whole file. `diff_lines` counts, per hunk, the `@@` header, the body lines and one `\ No newline at end of file` marker per unterminated line. A hunk line's size is its UTF-8 bytes including its line terminator, before escaping (2000 is allowed, 2001 is refused). The counter itself (`diff_spans`) requires text without a bare CR (a CR not followed by LF), which the edit rules refuse earlier (`bare_cr`, `invalid_edit`); called with one it raises `ValueError`. The ratio and the cap use exact decimal arithmetic (`0.30 * 70` is 21). The precheck, the diff length and the hunk line length are checked at `accept` as well.
