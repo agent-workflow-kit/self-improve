@@ -28,7 +28,8 @@ This plan implements [`interface.md`](interface.md) (the single normative source
 | `targets.py` | 1 | Safe open walk, target checks, tiers and the glob dialect, `targets` resolution, plugin-cache refusal. |
 | `secrets.py` | 1 | Secret shapes and masked environment values. |
 | `parse.py` | 2 | Bounded JSON, YAML and TOML parsing. |
-| `edit.py` | 2 | Pair rules, character and line-ending rules, markdown line forms, the bounded changed-line count, applying pairs to bytes. |
+| `edit.py` | 2 | Pair rules, character and line-ending rules, markdown line forms, applying pairs to bytes. |
+| `hunks.py` | 2 | The one bounded changed-line counter and the unified hunks. |
 | `retro.py` | 3 | Read retros through `session-audit` (show and list), supersession, candidate snapshot. |
 | `draft.py` | 4, 5 | Skill preflight, launch plan check, staging, prompt, start and adopt, outcome mapping, recovery, `edit` resume. |
 | `artifact.py` | 4 | Strict artifact reading and validation. |

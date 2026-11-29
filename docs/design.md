@@ -60,7 +60,7 @@ By topic, against the choices first approved:
 - Markdown trust rule: closed line forms instead of a parsed frontmatter key comparison; `name` is no longer editable.
 - Tiers: a `targets` entry never changes a tier; `sensitive_paths` does that job.
 - Dedupe: the key uses the retro id, its index is plain, and the lookup in the write transaction is the guard.
-- Size caps: caps are checked at draft time only, the diff length also at accept time; `display.max_lines` defaults to 600, and a hunk line over 2000 bytes is refused so one huge line cannot hide a change.
+- Size caps: caps are checked at draft time only, while the precheck, the diff length and the hunk-line limit are also checked at accept time; `display.max_lines` defaults to 600, and a hunk line over 2000 bytes (including its line terminator) is refused so one huge line cannot hide a change.
 - Recovery: hash-only, one decision for the live end of a write and for recovery; no phase or holder fields.
 - Counters: one run counter; `revision` is the run number of the stored edit, and `edit` stages the live target.
 - Hooks: a `pre-draft` veto on a first draft stores `failed`, like an escalation.
@@ -117,7 +117,8 @@ From architecture §20 and the seed: *what is audited, when, output, how improve
 | `draft.py` | Preflight, launch plan check, staging, prompt templates (`prompts/draft.md`, `prompts/revise.md`), start/adopt, resume, outcome mapping, draft and edit recovery. |
 | `scan.py` | The scan loop, slots and budgets. |
 | `artifact.py` | Strict artifact reading and validation. |
-| `edit.py` | Pair rules, character rules, apply to bytes, result checks, the bounded changed-line count and hunks, the markdown line-form rule. |
+| `edit.py` | Pair rules, character rules, apply to bytes, result checks, the markdown line-form rule. |
+| `hunks.py` | The one bounded changed-line counter and the unified hunks (cap, ratio, diff length); everything that counts or renders changed lines uses it. |
 | `apply.py` | The write sequence, pre-image copies, `undo`, apply recovery by one hash decision. |
 | `render.py` | The review view, diff, injective escape. |
 | `audit.py`, `log.py`, `appendlog.py` | `audit.jsonl` (`prepare`, then `attempted`, then `finish`; `recover` for a crashed attempt) and `log.jsonl` (one function per record kind, fields checked against closed patterns so no text enters). `appendlog.py` is the shared appender: lock, no-follow descriptor, torn-line healing, `fsync` before return, cut-back on failure. |
