@@ -518,6 +518,20 @@ def _check_dir(path: Path, *, follow: bool = False) -> tuple[bool, Unsafe | None
     return True, (Unsafe(str(path), reason) if reason else None)
 
 
+def check_dir_chain(target: Path, home: Path) -> list[Unsafe]:
+    """The unsafe directories above the file ``target``: every directory from ``home`` down when
+    ``target`` is under ``home`` (the home itself may be a symlink), else only its parent."""
+    chain = [target.parent]
+    if home in target.parents:
+        chain = [p for p in reversed(target.parents) if p == home or home in p.parents]
+    problems: list[Unsafe] = []
+    for index, directory in enumerate(chain):
+        _, problem = _check_dir(directory, follow=directory == home and index == 0)
+        if problem:
+            problems.append(problem)
+    return problems
+
+
 @dataclass
 class _Candidate:
     path: Path
@@ -581,13 +595,7 @@ def _plan(config_path: str | None, home: Path) -> tuple[list[Unsafe], list[_Cand
     candidates: list[_Candidate] = []
     if config_path is not None:
         target = Path(os.path.abspath(config_path))
-        chain = [target.parent]
-        if home in target.parents:
-            chain = [p for p in reversed(target.parents) if p == home or home in p.parents]
-        for index, directory in enumerate(chain):
-            _, problem = _check_dir(directory, follow=directory == home and index == 0)
-            if problem:
-                problems.append(problem)
+        problems.extend(check_dir_chain(target, home))
         if not problems:
             candidates.append(_Candidate(target, "--config", required=True))
         return problems, candidates
