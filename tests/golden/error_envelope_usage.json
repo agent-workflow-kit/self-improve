@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "usage",
+    "details": {
+      "field": "--target"
+    },
+    "message": "Invalid value for --target."
+  }
+}

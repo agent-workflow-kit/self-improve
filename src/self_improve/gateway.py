@@ -300,3 +300,19 @@ def open_tty() -> TextIO:
     except OSError as exc:
         raise NoTerminalError(f"cannot open {TTY_PATH}: {exc.strerror or exc}") from exc
     return os.fdopen(fd, "r+")
+
+
+def user_name() -> str:
+    """The login name from the password database, never from ``$USER``."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError as exc:
+        raise GatewayError("no password-database entry for the current user") from exc
+
+
+def stdin_is_tty() -> bool:
+    """Whether standard input is a terminal (used only to pick the default actor)."""
+    try:
+        return os.isatty(0)
+    except OSError:
+        return False
