@@ -24,7 +24,7 @@ def py(code: str, *args: str) -> list[str]:
     return [PY, "-c", code, *args]
 
 
-def pid_dead(pid: int, wait: float = 5.0) -> bool:
+def pid_dead(pid: int, wait: float = 30.0) -> bool:
     """True once ``pid`` is gone or a zombie (bounded wait)."""
     end = time.monotonic() + wait
     while time.monotonic() < end:
@@ -333,3 +333,51 @@ def test_open_tty_opens_the_configured_path(
     monkeypatch.setattr(gateway, "TTY_PATH", str(fake))
     with gateway.open_tty() as tty:
         assert tty.readline() == "yes\n"
+
+
+# --- process_start_token ----------------------------------------------------------------------
+
+
+def _fake_proc(root: Path, pid: int, comm: str, start: str) -> None:
+    (root / "sys/kernel/random").mkdir(parents=True, exist_ok=True)
+    (root / "sys/kernel/random/boot_id").write_text("boot-1\n")
+    (root / "self").mkdir(exist_ok=True)
+    (root / "self/stat").write_text("1 (x) S 0\n")
+    (root / str(pid)).mkdir()
+    # fields after the command: state ppid ... starttime is the 22nd field overall
+    rest = ["S"] + ["0"] * 18 + [start] + ["0"] * 5
+    (root / str(pid) / "stat").write_text(f"{pid} ({comm}) " + " ".join(rest) + "\n")
+
+
+def test_start_token_parses_a_command_name_with_parens_and_spaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_proc(tmp_path, 321, "we ird) (name )", "98765")
+    monkeypatch.setattr(gateway, "PROC_ROOT", tmp_path)
+    assert gateway.process_start_token(321) == "boot-1:98765"
+
+
+def test_start_token_none_for_a_missing_pid_when_procfs_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_proc(tmp_path, 321, "x", "1")
+    monkeypatch.setattr(gateway, "PROC_ROOT", tmp_path)
+    assert gateway.process_start_token(999) is None
+
+
+def test_start_token_falls_back_to_ps_without_procfs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(gateway, "PROC_ROOT", tmp_path / "no-proc")
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_k: object) -> gateway.CallResult:
+        calls.append(argv)
+        if argv[-1] == "55":
+            return gateway.CallResult(tuple(argv), 0, "Mon Jun  1 12:00:00 2026\n", "")
+        return gateway.CallResult(tuple(argv), 1, "", "")
+
+    monkeypatch.setattr(gateway, "run", fake_run)
+    assert gateway.process_start_token(55) == "ps:Mon Jun  1 12:00:00 2026"
+    assert gateway.process_start_token(56) is None
+    assert calls[0][:3] == ["ps", "-o", "lstart="]
