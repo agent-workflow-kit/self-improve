@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, overload
 from urllib.parse import quote
 
-from . import gateway, statedir
+from . import gateway, idgrammar, statedir
 from .errors import CliError
 
 if TYPE_CHECKING:
@@ -205,8 +205,17 @@ def _migrate_1(conn: sqlite3.Connection) -> None:
         conn.execute(statement)
 
 
-MIGRATIONS: tuple[Migration, ...] = (Migration(1, "initial schema", _migrate_1),)
-"""Append only. TODO(#18, #19, #26, #28, #32, #34, #35, #37, #38): each owns at most one
+def _migrate_2(conn: sqlite3.Connection) -> None:
+    # #19: whether the proposal was created by ``--again``; recovery of a draft that finished
+    # after a crash needs it to decide the promotion (supersession) without the original call.
+    conn.execute("ALTER TABLE proposals ADD COLUMN again INTEGER NOT NULL DEFAULT 0")
+
+
+MIGRATIONS: tuple[Migration, ...] = (
+    Migration(1, "initial schema", _migrate_1),
+    Migration(2, "proposal again flag", _migrate_2),
+)
+"""Append only. TODO(#18, #26, #28, #32, #34, #35, #37, #38): each owns at most one
 numbered migration here for the columns or tables it needs. #7 (audit pairs and the hash-only
 log) writes files, not state.db, and owns none."""
 
@@ -590,6 +599,8 @@ def cas_proposal(
     row = tx.execute("SELECT state FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
     if row is None:
         raise CliError("not_found")
+    if row[0] not in idgrammar.STATES:  # a tampered row: fail closed, never echo its text
+        raise CliError("failed.store_unwritable", "The state store holds an unrecognized state.")
     if fenced_out or lease_blocked:
         raise CliError("refused.already_running")
     if lease_free:
