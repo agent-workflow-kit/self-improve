@@ -736,3 +736,29 @@ def test_shape_table_matches_the_pinned_hash() -> None:
 
 
 PINNED_SHAPES_SHA256 = "a387e583af769351e3345a34b6fd2a516e7c64313121b3059cf175741fe35931"
+
+
+# ---- shape widths without private modules ------------------------------------------------------
+
+
+def test_shape_widths_cover_the_parser_width_of_every_shape() -> None:
+    # The test (not the module) may use the parser: it proves the public-API bound never undercuts.
+    from importlib import import_module
+
+    parser = import_module("re._parser")
+    for (name, rx), width in zip(secrets._shapes(), secrets._shape_widths(), strict=True):
+        true_max = parser.parse(rx.pattern, rx.flags).getwidth()[1]
+        assert true_max < 2**30, name  # no unbounded repetition
+        assert width >= true_max, name
+
+
+def test_the_module_does_not_import_private_re_modules() -> None:
+    assert "re._parser" not in (SRC / "secrets.py").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("name", sorted(CORPUS))
+def test_each_corpus_token_split_by_a_format_character_is_still_found(name: str) -> None:
+    token = CORPUS[name]
+    mid = len(token) // 2
+    text = token[:mid] + "​" + token[mid:]
+    assert screen(text) is not None

@@ -31,7 +31,7 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
-from importlib import import_module, resources
+from importlib import resources
 
 __all__ = [
     "MAX_TEXT_CHARS",
@@ -127,32 +127,25 @@ def _squash(text: str) -> str:
     return "".join(c for c in text if unicodedata.category(c) not in _DROPPED)
 
 
-def _squash_junctions(text: str) -> tuple[str, list[int], list[int]]:
+def _squash_junctions(text: str) -> tuple[str, list[int]]:
     """``_squash`` plus where characters were dropped.
 
-    Returns the squashed text, the sorted indexes in it where a drop happened and the sorted
-    indexes in ``text`` of each dropped character.
+    Returns the squashed text and the sorted indexes in ``text`` of each dropped character.
     """
     kept: list[str] = []
-    junctions: list[int] = []
     dropped: list[int] = []
-    size = 0
     pos = 0
     for run in _NON_ASCII.finditer(text):
         ascii_part = text[pos : run.start()]
         kept.append(ascii_part)
-        size += len(ascii_part)
         for offset, c in enumerate(run.group(), run.start()):
             if unicodedata.category(c) in _DROPPED:
                 dropped.append(offset)
-                if not junctions or junctions[-1] != size:
-                    junctions.append(size)
             else:
                 kept.append(c)
-                size += 1
         pos = run.end()
     kept.append(text[pos:])
-    return "".join(kept), junctions, dropped
+    return "".join(kept), dropped
 
 
 def _windows(junctions: list[int], radius: int, size: int) -> list[tuple[int, int]]:
@@ -167,13 +160,23 @@ def _windows(junctions: list[int], radius: int, size: int) -> list[tuple[int, in
     return spans
 
 
+_BOUND = re.compile(r"(\)?)\{(?:\d*,)?(\d+)\}")
+
+
 @cache
 def _shape_widths() -> tuple[int, ...]:
-    """The longest possible match of each shape (plus slack for look-arounds)."""
-    return tuple(
-        import_module("re._parser").parse(rx.pattern, rx.flags).getwidth()[1] + 4
-        for _, rx in _shapes()
-    )
+    """An upper bound on the longest match of each shape, from its source text (public API only).
+
+    Every repetition in a shape is bounded and sits on a single character, a class or (counted
+    double: the widest body is two characters) a group. So the sum of the repetition bounds plus
+    one position per source character (covering every other atom, look-arounds and alternation)
+    never undercounts; ``+ 4`` is slack. A test checks it against the regex parser's own width.
+    """
+    widths = []
+    for _, rx in _shapes():
+        reps = sum(int(n) * (2 if group else 1) for group, n in _BOUND.findall(rx.pattern))
+        widths.append(reps + len(rx.pattern) + 4)
+    return tuple(widths)
 
 
 def _shape_hit_around(text: str, junctions: list[int]) -> str | None:
@@ -282,7 +285,7 @@ def screen(
     if plain.isascii():
         squashed, dropped = plain, []
     else:
-        squashed, _, dropped = _squash_junctions(plain)
+        squashed, dropped = _squash_junctions(plain)
     flat = "".join(squashed.split())
     variants = [plain] if not dropped else [plain, squashed]
     ssh_literal = _ssh_literal(home)
