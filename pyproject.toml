@@ -21,6 +21,7 @@ packages = ["src/self_improve"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "plugin" = "self_improve/plugin"
+"schemas/config.json" = "self_improve/schemas/config.json"
 
 [dependency-groups]
 dev = [

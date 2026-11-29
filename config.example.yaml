@@ -13,7 +13,7 @@ draft:
   timeout: 10m                  # session timeout: seconds or s/m, 1 s to 120 m
   max_turns: 12                 # turn bound
   # permission_profile: /absolute/path/improve-draft.yaml   # default: the bundled improve-draft.yaml
-  sandbox: required             # required, preferred or off (validate warns when lowered; scan refuses to run unless required)
+  sandbox: required             # required, preferred or "off" (quote the word: a bare off is a YAML boolean and is refused; validate warns when lowered; scan refuses to run unless required)
   env_allowlist: [PATH, HOME, USER, LANG, TERM]   # names passed with --env-allowlist-only
   tools: [Read, Write, Bash, Skill]               # passed with --tools
 
@@ -51,7 +51,7 @@ redaction:
   mask_env: []                  # variables whose values are never staged or written, in addition to the secret-name shapes (TOKEN, SECRET, PASSWORD and similar; KEY, KEYS, AUTH and AUTHORIZATION as whole words)
 
 retention:
-  proposals: 90d                # proposals in refused, rejected, failed, stale or undone
+  proposals: 90d                # proposals in refused, rejected, failed, stale or undone; each retention key is at most 36500d
   backups: 90d                  # pre-images of applied proposals; config file only, at least 7d
   open: 60d                     # unresolved, ready or no_change proposals not updated for this long become rejected (expired)
 
