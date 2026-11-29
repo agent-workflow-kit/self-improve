@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "claude-session/permission-profiles.json",
+  "title": "claude-session permission_profiles (config fragment)",
+  "type": "object",
+  "additionalProperties": {
+    "type": "object",
+    "properties": {
+      "permissions": {
+        "type": "object",
+        "description": "Claude Code permissions settings (allow, deny, ask, defaultMode, ...). additionalDirectories is refused for isolated runs, and defaultMode is ignored there (isolated runs always get dontAsk). Trusted runs: a profile defaultMode is used; without one the generated settings set default when setting_sources excludes user."
+      },
+      "sandbox": {
+        "type": "object",
+        "description": "Claude Code sandbox settings (network, filesystem). For third-party-reading or sandboxed runs only an allowlist is accepted: filesystem.allowRead, filesystem.denyRead, filesystem.allowWrite, filesystem.denyWrite, network.allowedDomains, network.deniedDomains and autoAllowBashIfSandboxed: false; any other key (enabled, failIfUnavailable, excludedCommands, enableWeakerNestedSandbox, enableWeakerNetworkIsolation, allowNestedUserNamespaces, allowAppleEvents, filesystem.disabled, network.allowUnixSockets, network.allowMachLookup, ...) is refused. Generated isolation keys always override profile content."
+      }
+    },
+    "required": [],
+    "additionalProperties": false
+  },
+  "propertyNames": {
+    "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+  },
+  "description": "Names: ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ (so never ending in .json/.yaml/.yml)."
+}
