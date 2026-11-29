@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 
-from . import gateway, targets
+from . import envfile, gateway, targets
 from .errors import CliError, ambiguous, usage
 
 PROPOSAL_ID_RE = re.compile(r"sp-[a-z2-7]{8}")
@@ -85,8 +85,9 @@ def int_range_arg(field: str, low: int, high: int) -> Callable[[str], int]:
 
 
 def scan_every_arg(value: str) -> str:
-    """session-audit's grammar: ``<n>m``, ``<n>h``, ``60m`` as ``1h``, or bare minutes (not 60)."""
-    match = re.fullmatch(r"([0-9]{1,3})([mh]?)", value)
+    """session-audit's grammar: ``<n>m``, ``<n>h``, ``60m`` as ``1h``, or bare minutes (not 60);
+    no leading zero."""
+    match = re.fullmatch(r"([1-9][0-9]{0,2})([mh]?)", value)
     if match is None:
         raise usage("--scan-every")
     n, unit = int(match.group(1)), match.group(2)
@@ -101,10 +102,9 @@ def scan_every_arg(value: str) -> str:
 
 
 def env_file_arg(value: str) -> str:
-    """Lexical part only; ownership and mode checks belong to the cron command."""
-    if not value.startswith("/") or any(c in value for c in ("%", "\n", "\x00")):
+    """Lexical part only; the file checks run in the cron command (``envfile.check``)."""
+    if not envfile.lexical_ok(value):
         raise usage("--env-file")
-    # TODO(#39): the file checks (regular, owned, not group/other-writable, no symlink).
     return value
 
 
