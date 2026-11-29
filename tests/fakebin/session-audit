@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -13,7 +14,17 @@ import _fakecore as core  # noqa: E402
 TOOL = "session-audit"
 RETRO = "ra-abcdefgh"
 KEY = "a" * 64
-SCOPE = {"sessions": [], "labels": [], "project": None, "since": None, "until": None, "kind": None, "outcome": None}
+SCOPE = {
+    "sessions": [],
+    "labels": [],
+    "project": None,
+    "since": None,
+    "until": None,
+    "kind": None,
+    "outcome": None,
+}
+VERSION = "0.1.0"
+ID_RE = re.compile(r"^ra-[a-z2-7]{8}$")
 
 
 def retro_show(retro_id: str) -> dict:
@@ -41,7 +52,16 @@ def retro_show(retro_id: str) -> dict:
         "warnings": [],
         "redacted": 0,
         "again_of": None,
-        "counts": {"sessions": 1, "skipped": 0, "over_cap": 0, "items": 1, "findings": 1, "candidates": 1},
+        "attempt": 1,
+        "mode": "headless",
+        "counts": {
+            "sessions": 1,
+            "skipped": 0,
+            "over_cap": 0,
+            "items": 1,
+            "findings": 1,
+            "candidates": 1,
+        },
         "metrics": {},
         "dropped": {"findings": 0, "candidates": 0},
         "summary": "Synthetic retro summary.",
@@ -82,22 +102,78 @@ def retro_row(retro_id: str) -> dict:
         "candidates": 1,
         "key": KEY,
         "superseded": False,
+        "attempt": 1,
+        "mode": "headless",
     }
 
 
+ENVELOPES = {
+    1: ("internal", "internal error", {}),
+    2: ("usage", "usage error", {}),
+    10: ("not_found", "unknown retro", {"id": "unknown"}),
+    12: ("failed", "operation failed", {"reason": "store_unwritable", "retryable": True}),
+    20: ("refused", "refused", {"reason": "store_newer"}),
+    21: ("ambiguous", "ambiguous retro id", {"matches": [RETRO, "ra-bcdefghi"]}),
+}
+
+
+def envelope(code: int, **details: object) -> dict | None:
+    if code not in ENVELOPES:
+        return None
+    name, message, base = ENVELOPES[code]
+    return {"error": {"code": name, "message": message, "details": {**base, **details}}}
+
+
+def usage(argv: list[str], stdin: str, message: str) -> int:
+    return core.reject(TOOL, argv, stdin, message, envelope(2))
+
+
+def known_retros() -> list[str]:
+    """The retro ids the script configured (default: the one fake retro)."""
+    return list(core.load_config().get("retros") or [RETRO])
+
+
 def main(argv: list[str]) -> int:
-    pos = [a for a in argv if not a.startswith("-")]
-    if "--version" in argv and not pos:
-        code = core.respond(TOOL, "version", argv, None)
-        if code == 0:
-            print("session-audit 0.1.0")
-        return code
-    if pos[:2] == ["retro", "show"] and len(pos) == 3:
-        return core.respond(TOOL, "retro_show", argv, retro_show(pos[2]))
-    if pos[:2] == ["retro", "list"]:
-        return core.respond(TOOL, "retro_list", argv, {"retros": [retro_row(RETRO)], "truncated": False})
-    sys.stderr.write(f"fake session-audit: unsupported command {argv!r}\n")
-    return 2
+    stdin = sys.stdin.read() if not sys.stdin.isatty() else ""
+    if argv == ["--version"]:
+        spec = core.begin(TOOL, "version", argv, stdin)
+        return core.emit(spec, None, text=f"{TOOL} {VERSION}")[0]
+    try:
+        if argv[:2] == ["retro", "list"]:
+            given, pos = core.parse_args(
+                argv,
+                {"--state", "--since", "--key", "--skill", "--session", "--limit"},
+                {"--json", "--quiet"},
+            )
+            limit = int((given.get("--limit") or ["100"])[0])
+            if pos != ["retro", "list"] or "--json" not in given or not 1 <= limit <= 1000:
+                raise core.Usage("bad retro list arguments")
+            rows = [retro_row(i) for i in known_retros()]
+            if "--state" in given:
+                rows = [r for r in rows if r["state"] in given["--state"]]
+            if "--key" in given:
+                rows = [r for r in rows if r["key"] in given["--key"]]
+            if "--session" in given:  # the fake retros digest no sessions
+                rows = []
+            spec = core.begin(TOOL, "retro_list", argv, stdin)
+            doc = {"retros": rows[:limit], "truncated": len(rows) > limit}
+            return core.emit(spec, doc, failure=lambda c: envelope(c))[0]
+        if argv[:2] == ["retro", "show"]:
+            given, pos = core.parse_args(argv, set(), {"--json", "--digest"})
+            if len(pos) != 3 or "--json" not in given:
+                raise core.Usage("bad retro show arguments")
+            retro_id = pos[2]
+            if not ID_RE.match(retro_id):
+                raise core.Usage("malformed retro id")
+            if retro_id not in known_retros():
+                core.begin(TOOL, "retro_show", argv, stdin)
+                unknown = {"exit": 10}
+                return core.emit(unknown, None, failure=lambda c: envelope(c, id=retro_id))[0]
+            spec = core.begin(TOOL, "retro_show", argv, stdin)
+            return core.emit(spec, retro_show(retro_id), failure=lambda c: envelope(c))[0]
+        raise core.Usage("unknown command")
+    except core.Usage as exc:
+        return usage(argv, stdin, str(exc))
 
 
 if __name__ == "__main__":

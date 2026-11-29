@@ -65,3 +65,12 @@ def test_every_schema_is_valid_against_its_metaschema() -> None:
         assert doc.get("$schema") == "https://json-schema.org/draft/2020-12/schema", path
         Draft202012Validator.check_schema(doc)
     assert SCHEMAS.is_dir()
+
+
+def test_every_pinned_schema_is_recorded_in_pinned_md() -> None:
+    from .schemacheck import SCHEMAS
+
+    pinned = SCHEMAS / "pinned"
+    notes = (pinned / "PINNED.md").read_text(encoding="utf-8")
+    missing = [p.name for p in sorted(pinned.rglob("*.json")) if f"`{p.name}`" not in notes]
+    assert missing == []

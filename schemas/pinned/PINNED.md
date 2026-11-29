@@ -1,0 +1,26 @@
+# Pinned sibling schemas
+
+Copies of the sibling tools' JSON schemas that the fakes and tests validate against. They are
+refreshed by hand, never fetched at test time. Each entry names the repository, the release tag
+the copy was taken from and what was changed.
+
+## claude-session
+
+- Tag: v0.45.2 (the documented minimum, see the interface Overview). The fake
+  `claude-session --version` prints this version.
+- Files under `claude-session/cli/`: `error.json`, `exec-dry-run.json`, `kinds.json`,
+  `outcome.json`, `resume.json`, `start.json`, `status.json`.
+- Relaxations: none. Every file is byte-identical to the tag.
+- Not pinned yet: `stop.json` (owned by #26) and `forget.json` (owned by #28). The fake's
+  stop and forget documents follow the sibling's current schemas but are not validated here.
+
+## session-audit
+
+- Tag: v0.39.0 (the newest tag that ships these schemas). The fake `session-audit --version`
+  prints the documented minimum, 0.1.0.
+- Files: `retro-list.json` (from `schemas/cli/retro-list.json`), `retro-show.json` (from
+  `schemas/cli/retro-show.json`) and `session-audit-defs.json` (from `schemas/defs.json`).
+- Relaxations ("tolerant copies"): a new `$id` under `self-improve/pinned/`, every
+  `additionalProperties: false` becomes `true` so new fields are ignored, `$ref`s to
+  `defs.json` are rewritten to `session-audit-defs.json`, and the descriptions say the copy is
+  pinned and tolerant. Nothing else differs.

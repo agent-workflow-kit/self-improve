@@ -42,6 +42,45 @@ def test_a_real_binary_found_by_name_is_refused(
         subprocess.run([name, "config", "--global", "x", "y"], check=False)
 
 
+def test_a_relative_executable_is_resolved_against_cwd(tmp_path: Path) -> None:
+    _fake_binary(tmp_path, "crontab")
+    with pytest.raises(RealExecRefused):
+        subprocess.run(["./bin/crontab"], cwd=tmp_path, check=False)
+
+
+def test_a_relative_executable_argument_is_resolved_against_cwd(tmp_path: Path) -> None:
+    _fake_binary(tmp_path, "tmux")
+    with pytest.raises(RealExecRefused):
+        subprocess.run(["x"], executable="bin/tmux", cwd=tmp_path, check=False)
+
+
+def test_a_relative_path_entry_is_resolved_against_cwd(tmp_path: Path) -> None:
+    _fake_binary(tmp_path, "crontab")
+    with pytest.raises(RealExecRefused):
+        subprocess.run(["crontab"], cwd=tmp_path, env={"PATH": "bin"}, check=False)
+
+
+def test_a_name_with_a_separator_that_resolves_to_nothing_fails_closed(tmp_path: Path) -> None:
+    with pytest.raises(RealExecRefused):
+        subprocess.run(["./nope"], cwd=tmp_path, check=False)
+    with pytest.raises(RealExecRefused):
+        subprocess.run([str(tmp_path / "nope")], check=False)
+
+
+def test_an_empty_env_is_an_empty_environment_not_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # With env={} the child searches the default path: the guard must too, not os.environ.
+    monkeypatch.setenv("PATH", str(tmp_path))  # the inherited PATH finds nothing
+    with pytest.raises(RealExecRefused):
+        subprocess.run(["env"], env={}, check=False)
+
+
+def test_a_bare_name_that_resolves_to_nothing_is_the_ordinary_error() -> None:
+    with pytest.raises(FileNotFoundError):
+        subprocess.run(["definitely-not-a-real-binary-xyz"], check=False)
+
+
 def test_a_real_binary_by_absolute_path_is_refused() -> None:
     with pytest.raises(RealExecRefused):
         subprocess.run(["/usr/bin/env", "true"], check=False)

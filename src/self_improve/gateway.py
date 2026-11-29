@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import math
 import os
 import pwd
 import selectors
@@ -63,6 +64,17 @@ class CallResult:
         return self.returncode == 0 and not self.timed_out and not self.truncated
 
 
+MAX_TIMEOUT = 86400.0
+"""Upper bound in seconds for ``timeout`` and ``grace`` (one day); larger is a programmer error."""
+
+
+def _check_seconds(name: str, value: float) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number of seconds")
+    if not math.isfinite(value) or value > MAX_TIMEOUT:
+        raise ValueError(f"{name} must be finite and at most {MAX_TIMEOUT:.0f} seconds")
+
+
 def run(
     argv: list[str],
     *,
@@ -77,12 +89,30 @@ def run(
 
     Past ``timeout`` seconds, or once either output stream exceeds ``max_output`` bytes, the
     child's process group gets SIGTERM, then SIGKILL after ``grace`` seconds, and the call is
-    reported as failed (``timed_out`` or ``truncated``) with the output read so far.
+    reported as failed (``timed_out`` or ``truncated``) with the output read so far. A child
+    that has already exited when the deadline passes is not a timeout.
+
+    Contract:
+
+    - ``timeout`` and ``grace`` are validated before anything starts: a non-finite value or one
+      above ``MAX_TIMEOUT`` raises ``ValueError`` (a programmer error). Zero or negative means an
+      immediate timeout.
+    - A call that cannot be started returns a failed result (``returncode`` ``None`` and an
+      ``error``) instead of raising: a missing executable, a NUL byte in an argument, the
+      executable or an environment value, or text that cannot be encoded (lone surrogates in
+      argv, env or ``stdin``). The error never repeats the argument text.
+    - Any exception after the child has started (``KeyboardInterrupt`` included) first kills and
+      reaps the child's process group, then propagates.
+    - A clean exit is final: background descendants that outlive a clean call are not killed
+      (only a timeout, the output cap or an exception kill the group). ``env=None`` inherits
+      this process's environment, so callers pass an explicit minimal ``env``.
     """
     if not argv or not all(isinstance(a, str) for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
-    stdin_bytes = None if stdin is None else stdin.encode("utf-8")
+    _check_seconds("timeout", timeout)
+    _check_seconds("grace", grace)
     try:
+        stdin_bytes = None if stdin is None else stdin.encode("utf-8")
         proc = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL if stdin_bytes is None else subprocess.PIPE,
@@ -93,7 +123,10 @@ def run(
             start_new_session=True,
         )
     except OSError as exc:
-        return CallResult(tuple(argv), None, "", "", error=f"{type(exc).__name__}: {exc}")
+        return _not_started(argv, f"{type(exc).__name__}: {exc.strerror or 'OS error'}")
+    except (ValueError, UnicodeError) as exc:
+        reason = "an argument, the environment or stdin cannot be passed to a process"
+        return _not_started(argv, f"{type(exc).__name__}: {reason}")
     out: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
     deadline = time.monotonic() + timeout
     try:
@@ -103,10 +136,18 @@ def run(
                 proc.wait(timeout=max(0.0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 state = "timeout"
-        if state != "done":
+        if state == "timeout" and _leader_state(proc.pid, proc) != "running":
+            state = "done"  # the child exited as the deadline passed: not a timeout
+            _pump(proc, None, out, max_output, time.monotonic() + DRAIN_SECONDS)
+        elif state != "done":
             _kill_group(proc, grace)
             _pump(proc, None, out, max_output, time.monotonic() + DRAIN_SECONDS)
         proc.wait()
+    except BaseException:
+        _kill_group(proc, grace)
+        with contextlib.suppress(Exception):
+            proc.wait()
+        raise
     finally:
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             if stream is not None:
@@ -120,6 +161,10 @@ def run(
         timed_out=state == "timeout",
         truncated=state == "truncated",
     )
+
+
+def _not_started(argv: list[str], error: str) -> CallResult:
+    return CallResult(tuple(argv), None, "", "", error=error)
 
 
 def _pump(
@@ -181,15 +226,23 @@ def _pump(
 def _kill_group(proc: subprocess.Popen[bytes], grace: float) -> None:
     """SIGTERM the child's process group, wait up to ``grace`` for the leader, then SIGKILL.
 
-    The leader is not reaped until the group has been signalled, so the group id cannot have
-    been reused: the only pid ever signalled is the one this call started.
+    The leader is not reaped until the group has been
+    signalled (where ``os.waitid`` exists), so the group id cannot have been reused: the only
+    pid ever signalled is the one this call started. Where it does not (macOS), the leader is
+    polled with ``Popen.poll``, which reaps it: the final SIGKILL is then sent only if the
+    leader is still running after the grace, and never once it has been reaped.
     """
     pgid = proc.pid
+    if _leader_state(pgid, proc) == "reaped":
+        return  # reaped elsewhere: the group id may belong to someone else now
     _signal_group(pgid, signal.SIGTERM)
     end = time.monotonic() + grace
-    while time.monotonic() < end and not _leader_exited(pgid):
+    state = _leader_state(pgid, proc)
+    while time.monotonic() < end and state == "running":
         time.sleep(0.01)
-    _signal_group(pgid, signal.SIGKILL)
+        state = _leader_state(pgid, proc)
+    if state != "reaped":
+        _signal_group(pgid, signal.SIGKILL)
 
 
 def _signal_group(pgid: int, sig: signal.Signals) -> None:
@@ -197,12 +250,20 @@ def _signal_group(pgid: int, sig: signal.Signals) -> None:
         os.killpg(pgid, sig)
 
 
-def _leader_exited(pid: int) -> bool:
-    """True once the child has exited, without reaping it (``WNOWAIT``)."""
-    try:
-        return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
-    except ChildProcessError:
-        return True
+def _leader_state(pid: int, proc: subprocess.Popen[bytes] | None = None) -> str:
+    """``running``, ``exited`` (not reaped) or ``reaped`` (gone: its group id is not ours).
+
+    Uses ``WNOWAIT`` so the leader stays unreaped; without ``os.waitid`` it polls ``proc``.
+    """
+    if hasattr(os, "waitid"):
+        try:
+            done = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return "reaped"
+        return "running" if done is None else "exited"
+    if proc is None:
+        return "running"
+    return "running" if proc.poll() is None else "reaped"
 
 
 def home_dir() -> str:

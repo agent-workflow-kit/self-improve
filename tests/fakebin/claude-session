@@ -14,7 +14,14 @@ import _fakecore as core  # noqa: E402
 TOOL = "claude-session"
 SESSION = "cs-abcdefgh"
 KIND = "improve"
-ARTIFACT = {"name": "proposal.json", "path": "/fake/artifact/proposal.json", "sha256": "0" * 64, "size": 2}
+ARTIFACT = {
+    "name": "proposal.json",
+    "path": "/fake/artifact/proposal.json",
+    "sha256": "0" * 64,
+    "size": 2,
+}
+VERSION = "0.45.2"
+"""The pinned version (the documented minimum); see schemas/pinned/PINNED.md."""
 REPORT = {
     "status": "done",
     "implicit": False,
@@ -25,22 +32,48 @@ REPORT = {
 }
 
 
-def outcome(run: int = 1) -> dict:
+# outcome token: (exit code, final state, end reason, phase, report status or None)
+OUTCOMES = {
+    "done": (0, "exited", "normal", "session", "done"),
+    "blocked": (13, "exited", "normal", "session", "blocked"),
+    "needs-input": (13, "exited", "normal", "session", "needs-input"),
+    "failed": (18, "exited", "normal", "session", "failed"),
+    "exited-unreported": (14, "exited-unreported", "no_report", "session", None),
+    "killed": (15, "killed", "stopped", "session", None),
+    "timeout": (16, "timeout", "timeout", "session", None),
+    "lost": (17, "lost", "lost", "session", None),
+    "not-started": (12, "not-started", "claude_not_found", "launch", None),
+    "vetoed": (11, "not-started", "hook_veto", "launch", None),
+    "escalated": (13, "not-started", "hook_escalate", "launch", None),
+}
+EXIT_TOKEN = {11: "vetoed", 12: "not-started", 13: "blocked", 14: "exited-unreported",
+              15: "killed", 16: "timeout", 17: "lost", 18: "failed"}  # fmt: skip
+
+
+def outcome(run: int = 1, token: str = "done", end_reason: str | None = None) -> dict:
+    """The outcome object for ``token``, consistent with the outcome rules and exit-code table."""
+    code, state, reason, phase, report_status = OUTCOMES[token]
+    launch = phase == "launch"
+    report = None
+    if report_status is not None:
+        report = dict(REPORT, status=report_status)
+        if report_status != "done":
+            report["reason"] = "fake reason"
     return {
         "csession_id": SESSION,
         "run": run,
         "forked_from": None,
-        "claude_session_id": "00000000-0000-4000-8000-000000000000",
-        "phase": "session",
-        "outcome": "done",
-        "end_reason": "normal",
-        "exit_code": 0,
-        "state": "exited",
-        "report": REPORT,
-        "session_started_at": core.TS,
-        "cost_usd": 0.01,
-        "num_turns": 3,
-        "message": None,
+        "claude_session_id": None if launch else "00000000-0000-4000-8000-000000000000",
+        "phase": phase,
+        "outcome": token,
+        "end_reason": end_reason or reason,
+        "exit_code": code,
+        "state": state,
+        "report": report,
+        "session_started_at": None if launch else core.TS,
+        "cost_usd": None if launch else 0.01,
+        "num_turns": None if launch else 3,
+        "message": "fake launch failure" if launch else None,
         "warnings": [],
     }
 
@@ -211,21 +244,171 @@ def start_doc(run: int = 1) -> dict:
     }
 
 
-def write_outcome_file(argv: list[str], default: dict, spec_doc_exit_ok: bool) -> None:
+def stop_doc(run: int = 1, dry: bool = False, ended: bool = True) -> dict:
+    # todo(#26): pin stop.json and validate the fake stop document
+    return {
+        "csession_id": SESSION,
+        "run": run,
+        "already_final": ended,
+        "canceled": False,
+        "dry_run": dry,
+        "ended": ended,
+        "run_exit_code": 0 if ended else None,
+        "signals": [] if ended else [{"pid": 4242, "role": "child", "signal": "SIGTERM"}],
+        "state": "exited" if ended else "working",
+        "outcome": "done" if ended else None,
+        "end_reason": "normal" if ended else None,
+        "recorded_by_stop": False,
+    }
+
+
+def forget_doc(dry: bool = False, purge: bool = False, purged: bool = True) -> dict:
+    # todo(#28): pin forget.json and validate the fake forget document
+    row = {"csession_id": SESSION, "forgotten_at": core.TS, "delete_after": "2026-01-02T00:00:00Z"}
+    if purge:
+        row["purged"] = purged
+    return {"dry_run": dry, "forgotten": [row], "skipped": []}
+
+
+def envelope(code: str, message: str, **extra: object) -> dict:
+    return {"error": {"code": code, "message": message, **extra}}
+
+
+ENVELOPES = {
+    1: ("internal", "internal error", {}),
+    2: ("usage", "usage error", {}),
+    10: ("not_found", "unknown session", {}),
+    20: ("refused", "launch refused", {"reason": "live"}),
+    21: ("ambiguous", "ambiguous session id", {"matches": [SESSION, "cs-bcdefghi"]}),
+}
+
+
+def failure_doc(step: str, argv: list[str], run: int, code: int) -> object:
+    """What the real tool prints on stdout with --json for ``code`` at ``step`` (or None)."""
+    dry = step.endswith("_dry_run")
+    if step == "start" and code == 12:
+        return envelope(
+            "launch_failed", "claude was not found", end_reason="claude_not_found",
+            hint="install claude", csession_id=SESSION, run=run,
+        )  # fmt: skip
+    if dry and code in (12, 20):
+        plan = dry_run(run)
+        if code == 20:
+            plan["would_refuse"] = "live"
+        else:
+            plan["would_fail"] = "claude_not_found"
+        return plan
+    if step in ("exec", "resume") and code in EXIT_TOKEN:
+        return outcome(run, EXIT_TOKEN[code])
+    if step == "stop" and code == 12:
+        return stop_doc(run, "--dry-run" in argv, ended=False)
+    if step == "forget" and code == 12 and "--purge" in argv:
+        return forget_doc("--dry-run" in argv, True, purged=False)
+    if code in ENVELOPES:
+        name, message, extra = ENVELOPES[code]
+        return envelope(name, message, **extra)
+    if code == 12 and step != "version":
+        return envelope("failed", "operation failed", detail=None)
+    return None
+
+
+def check_outcome(code: int, doc: object) -> str | None:
+    """Scripted exec/resume answers must obey the outcome rules (e.g. failed <-> exit 18)."""
+    if not isinstance(doc, dict) or doc.get("outcome") not in OUTCOMES:
+        return None
+    token = doc["outcome"]
+    if code != OUTCOMES[token][0] or doc.get("exit_code") != code:
+        return f"outcome {token} needs exit code {OUTCOMES[token][0]}, doc and exit differ"
+    return None
+
+
+def write_outcome_file(argv: list[str], doc: dict) -> None:
     path = core.flag_value(argv, "--outcome-file")
-    if path and spec_doc_exit_ok:
+    if not path:
+        return
+    try:
         with open(path, "w", encoding="utf-8") as fh:
-            json.dump(default, fh)
+            json.dump(doc, fh)
+    except OSError:
+        sys.stderr.write("warning: outcome file not written\n")  # never an error code
+
+
+ID_MIN = 8
+LAUNCH_VALUES = {
+    "--kind", "--mode", "--skill", "--prompt-file", "--input-file", "--plugin-dir", "--repo",
+    "--label", "--hook", "--hook-timeout", "--cwd", "--timeout", "--max-turns", "--model",
+    "--permission-profile", "--sandbox", "--setting-sources", "--tools", "--env-allow",
+    "--env-allowlist-only", "--outcome-file", "--actor", "--decision-id", "--config",
+}  # fmt: skip
+LAUNCH_FLAGS = {
+    "--json", "--verbose", "--quiet", "--yes", "--reads-third-party", "--auto-exit",
+    "--no-auto-exit", "--implicit-done", "--no-implicit-done",
+}  # fmt: skip
+RESUME_VALUES = LAUNCH_VALUES | {"--reset"}
+RESUME_FLAGS = LAUNCH_FLAGS | {"--dry-run", "--fork", "--allow-tainted", "--override-escalation"}
+CONSOLE = {"--json", "--verbose", "--quiet", "--yes"}
+# command -> (value flags, boolean flags, takes an id, needs --json)
+STOP_VALUES = {"--grace", "--actor", "--decision-id", "--config"}
+FORGET_VALUES = {"--actor", "--decision-id", "--config"}
+GRAMMAR = {
+    "start": (RESUME_VALUES | {"--resume"}, RESUME_FLAGS, False, True),
+    "resume": (RESUME_VALUES, RESUME_FLAGS, True, True),
+    "status": ({"--run", "--config"}, CONSOLE, True, False),
+    "stop": (STOP_VALUES, CONSOLE | {"--dry-run"}, True, False),
+    "forget": (FORGET_VALUES, CONSOLE | {"--dry-run", "--purge"}, True, False),
+}
+EXEC_BY_ID = ({"--session-id", "--run", "--outcome-file"}, CONSOLE | {"--dry-run"})
+
+
+def check_id(value: str) -> None:
+    if len(value) < ID_MIN:
+        raise core.Usage("session id is too short")
+
+
+def parse(argv: list[str]) -> tuple[str, dict[str, list[str]]]:
+    """Validate ``argv`` against the real grammar; return ``(command, flags)``."""
+    pos = [a for a in argv if not a.startswith("-")]
+    cmd = pos[0] if pos else ""
+    if cmd == "exec":
+        by_id = any(a == "--session-id" or a.startswith("--session-id=") for a in argv)
+        values, flags = EXEC_BY_ID if by_id else (LAUNCH_VALUES | {"--run"}, LAUNCH_FLAGS)
+        given, positional = core.parse_args(argv, values, flags)
+        if "--run" in given and not by_id:
+            raise core.Usage("--run needs --session-id")
+        if by_id:
+            check_id(given["--session-id"][0])
+        needs_id, needs_json = False, True
+    elif cmd in GRAMMAR:
+        values, flags, needs_id, needs_json = GRAMMAR[cmd]
+        given, positional = core.parse_args(argv, values, flags)
+    else:
+        raise core.Usage("unknown command")
+    if positional[:1] != [cmd]:
+        raise core.Usage("the command must come first")
+    ids = positional[1:]
+    if len(ids) != (1 if needs_id else 0):
+        raise core.Usage("a session id is required" if needs_id else "unexpected argument")
+    if ids:
+        check_id(ids[0])
+    if needs_json and "--json" not in given:
+        raise core.Usage("--json is required")
+    if "--run" in given and not (given["--run"][0].isdigit() and int(given["--run"][0]) > 0):
+        raise core.Usage("--run must be a positive integer")
+    return cmd, given
 
 
 def main(argv: list[str]) -> int:
-    dry = "--dry-run" in argv
-    pos = [a for a in argv if not a.startswith("-")]
-    cmd = pos[0] if pos else ""
-    if "--version" in argv and not cmd:
-        return core.respond(TOOL, "version", argv, None) or _print("claude-session 0.45.2")
-    run = int(core.flag_value(argv, "--run", "1") or 1)
     stdin = sys.stdin.read() if not sys.stdin.isatty() else ""
+    if argv == ["--version"]:
+        spec = core.begin(TOOL, "version", argv, stdin)
+        return core.emit(spec, None, text=f"{TOOL} {VERSION}")[0]
+    try:
+        cmd, given = parse(argv)
+    except core.Usage as exc:
+        return core.reject(TOOL, argv, stdin, str(exc), envelope("usage", str(exc)))
+    dry = "--dry-run" in given
+    run = int((given.get("--run") or ["1"])[0])
+    purge = "--purge" in given
     table = {
         ("start", False): ("start", start_doc(run)),
         ("start", True): ("start_dry_run", dry_run(run)),
@@ -234,23 +417,43 @@ def main(argv: list[str]) -> int:
         ("status", False): ("status", status(run)),
         ("resume", False): ("resume", outcome(run + 1)),
         ("resume", True): ("resume_dry_run", dry_run(run + 1)),
-        ("stop", False): ("stop", {"csession_id": SESSION, "stopped": True}),
-        ("forget", False): ("forget", {"csession_id": SESSION, "forgotten": True}),
+        ("stop", False): ("stop", stop_doc(run)),
+        ("stop", True): ("stop", stop_doc(run, True)),
+        ("forget", False): ("forget", forget_doc(False, purge)),
+        ("forget", True): ("forget", forget_doc(True, purge)),
     }
     entry = table.get((cmd, dry))
     if entry is None:
-        sys.stderr.write(f"fake claude-session: unsupported command {argv!r}\n")
-        return 2
+        return core.reject(
+            TOOL, argv, stdin, "unsupported flags", envelope("usage", "unsupported flags")
+        )
     step, doc = entry
-    code = core.respond(TOOL, step, argv, doc, stdin)
-    if step in ("exec", "resume"):
-        write_outcome_file(argv, doc, code == 0)
+    spec = core.begin(TOOL, step, argv, stdin)
+    default_exit = 0
+    token = spec.get("outcome")
+    if token is not None:
+        if step not in ("exec", "resume") or token not in OUTCOMES:
+            sys.stderr.write("fake: inconsistent script: bad outcome\n")
+            return 99
+        doc = outcome(doc["run"], token)
+        default_exit = OUTCOMES[token][0]
+        if "exit" in spec and spec["exit"] != default_exit:
+            sys.stderr.write("fake: inconsistent script: exit does not match the outcome\n")
+            return 99
+    code, printed = core.emit(
+        spec,
+        doc,
+        default_exit=default_exit,
+        failure=lambda c: failure_doc(step, argv, run + (cmd == "resume"), c),
+        check=check_outcome if step in ("exec", "resume") else None,
+    )
+    if isinstance(printed, dict):
+        if step in ("exec", "resume") and "outcome" in printed:
+            write_outcome_file(argv, printed)  # every finalized run, exits 11-18 too
+        elif step == "start" and code == 12 and printed["error"].get("code") == "launch_failed":
+            err = printed["error"]
+            write_outcome_file(argv, outcome(err["run"], "not-started", err["end_reason"]))
     return code
-
-
-def _print(text: str) -> int:
-    print(text)
-    return 0
 
 
 if __name__ == "__main__":

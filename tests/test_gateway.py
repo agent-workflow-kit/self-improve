@@ -5,6 +5,7 @@ import errno
 import os
 import pwd
 import signal
+import subprocess
 import sys
 import time
 from datetime import UTC
@@ -76,9 +77,52 @@ def test_empty_argv_is_rejected() -> None:
         gateway.run([], timeout=1)
 
 
-def test_missing_executable_is_a_failed_call(tmp_path: Path) -> None:
-    r = gateway.run([str(tmp_path / "does-not-exist")], timeout=5)
+def test_missing_executable_is_a_failed_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    r = gateway.run(["definitely-not-a-real-binary-xyz"], timeout=5)
     assert not r.ok and r.returncode is None and r.error and "FileNotFoundError" in r.error
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), 86401, "5", None])
+def test_a_bad_timeout_is_a_programmer_error_raised_before_spawning(bad: object) -> None:
+    with pytest.raises(ValueError):
+        gateway.run(py("pass"), timeout=bad)  # type: ignore[arg-type]
+
+
+def test_a_bad_grace_is_a_programmer_error_too() -> None:
+    with pytest.raises(ValueError):
+        gateway.run(py("pass"), timeout=5, grace=float("nan"))
+
+
+def test_a_zero_timeout_is_an_immediate_timeout() -> None:
+    r = gateway.run(py("import time; time.sleep(120)"), timeout=0, grace=5)
+    assert r.timed_out and not r.ok
+
+
+NUL = "a\x00b"
+LONE = "\ud800"
+
+
+@pytest.mark.parametrize(
+    ("argv", "stdin", "env"),
+    [
+        (py("pass", NUL), None, None),
+        (py("pass", LONE), None, None),
+        ([NUL, "-c", "pass"], None, None),
+        (py("pass"), LONE, None),
+        (py("pass"), None, {"K": NUL}),
+        (py("pass"), None, {"K": LONE}),
+    ],
+    ids=["nul-argv", "surrogate-argv", "nul-exe", "surrogate-stdin", "nul-env", "surrogate-env"],
+)
+def test_input_that_cannot_reach_a_process_is_a_failed_call(
+    argv: list[str], stdin: str | None, env: dict[str, str] | None
+) -> None:
+    r = gateway.run(argv, timeout=20, stdin=stdin, env=env)
+    assert not r.ok and r.returncode is None and r.error
+    assert "\x00" not in r.error and LONE not in r.error
 
 
 def test_invalid_utf8_output_is_replaced_not_raised() -> None:
@@ -86,19 +130,21 @@ def test_invalid_utf8_output_is_replaced_not_raised() -> None:
     assert r.stdout == "a�b"
 
 
+# The child reports readiness (its pid, after installing handlers or spawning) before the test
+# relies on it, and the kill is triggered by the output cap rather than a tight timeout, so a
+# slow CI machine cannot make these tests flaky. Timeouts here are generous and never expire.
 GRANDCHILD = """
-import subprocess, sys, time
+import subprocess, sys
 g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])
 print(g.pid, flush=True)
-time.sleep(120)
+while True:
+    sys.stdout.write('x' * 4096); sys.stdout.flush()
 """
 
 
-def test_timeout_kills_the_whole_process_group() -> None:
-    started = time.monotonic()
-    r = gateway.run(py(GRANDCHILD), timeout=1.5, grace=0.3)
-    assert r.timed_out and not r.ok
-    assert time.monotonic() - started < 15
+def test_a_group_kill_takes_the_whole_process_group() -> None:
+    r = gateway.run(py(GRANDCHILD), timeout=60, max_output=50_000, grace=0.3)
+    assert r.truncated and not r.ok
     grandchild = int(r.stdout.split()[0])  # the exact pid the child reported
     try:
         assert pid_dead(grandchild), "grandchild survived the group kill"
@@ -107,14 +153,97 @@ def test_timeout_kills_the_whole_process_group() -> None:
             os.kill(grandchild, signal.SIGKILL)  # exact recorded pid only, if it survived
 
 
-def test_timeout_escalates_to_sigkill_when_sigterm_is_ignored() -> None:
-    code = (
-        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-        "print('r', flush=True); time.sleep(120)"
-    )
-    r = gateway.run(py(code), timeout=3, grace=0.2)
-    assert r.timed_out and r.stdout == "r\n"
+ESCALATE = """
+import signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+print('ready', flush=True)
+while True:
+    sys.stdout.write('x' * 4096); sys.stdout.flush()
+"""
+
+
+def test_a_group_kill_escalates_to_sigkill_when_sigterm_is_ignored() -> None:
+    r = gateway.run(py(ESCALATE), timeout=60, max_output=50_000, grace=0.2)
+    assert r.truncated and r.stdout.startswith("ready\n")
     assert r.returncode == -signal.SIGKILL
+
+
+def test_the_escalation_works_without_os_waitid(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(os, "waitid")
+    r = gateway.run(py(ESCALATE), timeout=60, max_output=50_000, grace=0.2)
+    assert r.truncated and r.returncode == -signal.SIGKILL
+
+
+def test_without_os_waitid_a_leader_that_dies_on_sigterm_is_not_signalled_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(os, "waitid")
+    sent: list[int] = []
+    real = gateway._signal_group
+
+    def spy(pgid: int, sig: signal.Signals) -> None:
+        sent.append(sig)
+        real(pgid, sig)
+
+    monkeypatch.setattr(gateway, "_signal_group", spy)
+    code = "import sys\nwhile True:\n    sys.stdout.write('x' * 4096); sys.stdout.flush()"
+    r = gateway.run(py(code), timeout=60, max_output=10_000, grace=30)
+    assert r.truncated and r.returncode == -signal.SIGTERM
+    assert sent == [signal.SIGTERM]  # reaped by the poll: no SIGKILL to a group id we lost
+
+
+def test_a_leader_reaped_elsewhere_is_not_signalled_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def gone(*_a: object, **_k: object) -> None:
+        raise ChildProcessError
+
+    monkeypatch.setattr(os, "waitid", gone)
+    sent: list[int] = []
+    monkeypatch.setattr(gateway, "_signal_group", lambda pgid, sig: sent.append(sig))
+    proc = subprocess.Popen(py("import time; time.sleep(120)"), start_new_session=True)
+    try:
+        gateway._kill_group(proc, 0.1)
+    finally:
+        proc.kill()
+        proc.wait()
+    assert sent == []  # not even the first SIGTERM: the group id may belong to someone else
+
+
+def test_an_exception_after_spawn_kills_the_group_and_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[int] = []
+
+    def boom(proc: subprocess.Popen[bytes], *_a: object, **_k: object) -> str:
+        seen.append(proc.pid)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(gateway, "_pump", boom)
+    with pytest.raises(KeyboardInterrupt):
+        gateway.run(py("import time; time.sleep(120)"), timeout=60, grace=0.2)
+    try:
+        assert pid_dead(seen[0]), "the child leaked after the exception"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(seen[0], signal.SIGKILL)
+
+
+def test_a_child_that_exited_as_the_deadline_passed_is_not_a_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code = "print('done', flush=True)"
+    real_pump = gateway._pump
+
+    def late(proc: subprocess.Popen[bytes], *a: object, **k: object) -> str:
+        # Wait (without reaping) until the child has exited, then claim the deadline passed.
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        real_pump(proc, *a, **k)  # type: ignore[arg-type]
+        return "timeout"
+
+    monkeypatch.setattr(gateway, "_pump", late)
+    r = gateway.run(py(code), timeout=60)
+    assert r.ok and not r.timed_out and r.stdout == "done\n"
 
 
 def test_timeout_with_sigterm_default_reports_sigterm() -> None:

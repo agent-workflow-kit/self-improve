@@ -29,11 +29,14 @@ dev = [
     "pyright>=1.1.380",
     "pymarkdownlnt>=0.9.41",
     "jsonschema>=4.26.0",
+    "referencing>=0.35",
 ]
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+# The fake sibling tools are extensionless scripts; lint and format them too.
+extend-include = ["tests/fakebin/claude-session", "tests/fakebin/session-audit"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
@@ -48,7 +51,7 @@ markers = [
     "live: needs real models/hosts/credentials; never run in CI",
     "process: real file-system races and crashes, no model; run with `-m process`",
 ]
-addopts = "-m 'not live and not process'"
+addopts = "--strict-markers -m 'not live and not process'"
 
 [tool.semantic_release]
 version_toml = ["pyproject.toml:project.version"]
