@@ -582,6 +582,14 @@ def test_appendlog_lock_file_is_private(audit_path: Path) -> None:
     assert re.fullmatch(r"audit\.jsonl\.lock", lock.name)
 
 
+def test_size_is_zero_when_the_locks_directory_is_absent(isolated_environment: Path) -> None:
+    root = isolated_environment / ".local/state/self-improve"
+    root.mkdir(parents=True)
+    root.chmod(0o700)
+    assert audit.size() == 0
+    assert list(root.iterdir()) == []
+
+
 def test_size_takes_the_append_lock(audit_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     audit.prepare(context()).attempted()
     taken: list[Path] = []

@@ -100,6 +100,8 @@ def size(name: str) -> int:
     if located is None:
         return 0
     path, state = located
+    if not os.path.lexists(state.locks) or not os.path.lexists(path):
+        return 0
     try:
         with gateway.file_lock(state.locks / f"{name}.lock", timeout=LOCK_WAIT_SECONDS):
             return gateway.log_size(path)
