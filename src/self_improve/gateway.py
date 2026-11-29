@@ -506,3 +506,11 @@ def file_lock(path: Path, *, timeout: float) -> Iterator[None]:
         yield
     finally:
         os.close(fd)
+
+
+def cwd() -> str:
+    """The process's working directory (absolute)."""
+    try:
+        return os.getcwd()
+    except OSError as exc:
+        raise GatewayError("the working directory is not available") from exc

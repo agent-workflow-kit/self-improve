@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 
+from . import gateway, targets
 from .errors import CliError, ambiguous, usage
 
 PROPOSAL_ID_RE = re.compile(r"sp-[a-z2-7]{8}")
@@ -108,14 +109,23 @@ def env_file_arg(value: str) -> str:
 
 
 def path_arg(field: str) -> Callable[[str], str]:
-    """A path flag. Only emptiness is checked here."""
+    """A path flag, returned absolute and lexically normal (``targets.normalize_path``).
+
+    A relative path is joined to the working directory and a leading ``~`` is the
+    password-database home; anything not normalizable is a usage error naming the flag.
+    """
 
     def check(value: str) -> str:
         if not value:
             raise usage(field)
-        # TODO(#9): lexical normalization (absolute, no ``.``/``..``, ``~`` expansion) lives in
-        # the path module; call it here once it exists.
-        return value
+        try:
+            if value.startswith("/"):  # needs neither the home nor the working directory
+                return targets.normalize_path(value, home="", cwd="")
+            home = gateway.home_dir() if value.startswith("~") else ""
+            cwd = "" if value.startswith("~") else gateway.cwd()
+            return targets.normalize_path(value, home=home, cwd=cwd)
+        except (targets.PathError, gateway.GatewayError):
+            raise usage(field) from None
 
     return check
 

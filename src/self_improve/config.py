@@ -45,6 +45,7 @@ from typing import Any
 
 from . import gateway, parse
 from .errors import CliError
+from .targets import glob_pattern_error, name_collision, path_error
 
 MAX_FILE_BYTES = 1024 * 1024
 """Cap per config file (``config.yaml`` and each drop-in)."""
@@ -315,59 +316,6 @@ def _tidy(seconds: float) -> int | float:
     return int(seconds) if seconds == int(seconds) else seconds
 
 
-def glob_pattern_error(pattern: str) -> str | None:
-    """Why ``pattern`` is not in the glob dialect (a fixed phrase), or ``None`` when it is.
-
-    The dialect: ``*`` and ``?`` inside one segment, ``**`` as a whole segment, a leading ``~``
-    (the user's home, never ``~name``). A pattern is rooted at ``/`` or ``~``, starts with
-    ``**/``, or is a bare name matched against the base name. No empty, ``.`` or ``..`` segment,
-    no trailing ``/``, no blank pattern, no control character (C0, DEL, C1) or bidirectional
-    control, and none of ``[ ] { } \\`` (no classes or
-    alternatives exist, so they must not silently mean something else).
-    """
-    if not pattern.strip() or len(pattern) > 1024:
-        return "empty, blank or too long"
-    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in pattern):
-        return "control character"
-    if any(0x202A <= ord(c) <= 0x202E or 0x2066 <= ord(c) <= 0x2069 for c in pattern):
-        return "bidirectional control character"
-    if any(c in pattern for c in "[]{}\\"):
-        return "unsupported character"
-    if pattern == "~":
-        return None
-    if pattern.startswith("~") and not pattern.startswith("~/"):
-        return "only a leading ~ or ~/ is supported"
-    if pattern.startswith("/"):
-        segments = pattern[1:].split("/")
-    elif pattern.startswith("~/"):
-        segments = pattern[2:].split("/")
-    else:
-        segments = pattern.split("/")
-        if len(segments) > 1 and segments[0] != "**":
-            return "a pattern with a slash must start with /, ~/ or **/"
-    for segment in segments:
-        if segment in ("", ".", ".."):
-            return "empty, . or .. segment"
-        if "**" in segment and segment != "**":
-            return "** must be a whole segment"
-    return None
-
-
-def path_error(path: str) -> str | None:
-    """Why a configured path is not lexically normal (``/abs`` or ``~/rel``), or ``None``."""
-    if path.startswith("~/"):
-        rest = path[2:]
-    elif path.startswith("/"):
-        rest = path[1:]
-    else:
-        return "not absolute"
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
-        return "control character"
-    if any(segment in ("", ".", "..") for segment in rest.split("/")):
-        return "empty, . or .. segment or trailing /"
-    return None
-
-
 def _check_no_nul(node: Any, path: str) -> None:
     """A NUL in any string (or key) is refused: YAML escapes can build one past the text check."""
     stack: list[tuple[Any, str]] = [(node, path)]
@@ -412,7 +360,9 @@ def _check_rules(merged: dict[str, Any]) -> None:
     profile = draft.get("permission_profile")
     if profile is not None and path_error(profile) is not None:
         raise _Problem("draft.permission_profile", "The path is not absolute and normal.")
-    # todo(#9): reject duplicate targets[].name and name/alias collisions (ambiguous resolution)
+    collision = name_collision(merged.get("targets", []))
+    if collision is not None:
+        raise _Problem(*collision)
     for index, entry in enumerate(merged.get("targets", [])):
         if path_error(entry["path"]) is not None:
             raise _Problem(f"targets[{index}].path", "The path is not absolute and normal.")
