@@ -819,3 +819,71 @@ def test_each_command_module_exports_the_command_of_its_own_name() -> None:
     for command in discover():
         module = importlib.import_module(f"self_improve.commands.cmd_{command.name}")
         assert module.COMMAND is command
+
+
+def test_decision_ids_before_and_after_the_command_are_both_kept_in_order(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Invocation] = []
+
+    def grab(inv: Invocation) -> int:
+        seen.append(inv)
+        return 0
+
+    monkeypatch.setattr(
+        cli, "_commands", lambda: {"stub": _stub("stub", grab, flags=STATE_CHANGING)}
+    )
+    argv = [
+        "--decision-id", "sd-aaaa1111", "stub", "--decision-id", "sd-bbbb2222",
+        "--decision-id", "sd-cccc3333",
+    ]  # fmt: skip
+    assert run(capsys, *argv)[0] == 0
+    assert seen[0].decision_ids == ["sd-aaaa1111", "sd-bbbb2222", "sd-cccc3333"]
+
+
+def test_a_single_valued_flag_is_last_wins_across_parsers(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Invocation] = []
+
+    def grab(inv: Invocation) -> int:
+        seen.append(inv)
+        return 0
+
+    monkeypatch.setattr(
+        cli, "_commands", lambda: {"stub": _stub("stub", grab, flags=STATE_CHANGING)}
+    )
+    assert run(capsys, "--actor", "auto:one", "stub", "--actor", "auto:two")[0] == 0
+    assert seen[0].actor is not None
+    assert seen[0].actor.value == "auto:two"
+
+
+class _FailingFlush:
+    def write(self, text: str) -> int:
+        return len(text)
+
+    def flush(self) -> None:
+        raise OSError(28, "No space left on device")
+
+
+@pytest.mark.parametrize("flag", ["--help", "--version"])
+def test_help_and_version_exit_through_the_flush_guard(
+    monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    monkeypatch.setattr("sys.stdout", _FailingFlush())
+    assert cli.main([flag]) == 1  # flush failure is exit 1, never an escaping SystemExit
+
+
+def test_help_and_version_still_exit_0_when_flush_works(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert run(capsys, "--help")[0] == 0
+    assert run(capsys, "--version")[0] == 0
+
+
+def test_top_level_help_does_not_list_the_gated_flags(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out = run(capsys, "--help")[1]
+    for flag in GATED_FLAGS.values():
+        assert flag not in out

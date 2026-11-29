@@ -54,23 +54,31 @@ class _Parser(argparse.ArgumentParser):
         raise _ArgumentError(message)
 
 
-def _add_gated_flags(parser: argparse.ArgumentParser) -> None:
+PRE_DECISION_ID = "pre_decision_id"
+"""Where the top-level parser keeps ``--decision-id`` values given before the command name (a
+subparser's namespace overwrites, never merges, so both copies cannot share a destination)."""
+
+
+def _add_gated_flags(parser: argparse.ArgumentParser, *, top_level: bool = False) -> None:
     """The gated flags, with suppressed defaults, so ``check_flag_placement`` sees only the ones
-    given and a value given before the command name is not overwritten by a later default.
+    given and a value given before the command name is not overwritten by a later default. The
+    top-level copies are hidden from ``--help`` (each command documents the ones it takes).
     """
     sup = argparse.SUPPRESS
-    parser.add_argument("--dry-run", action="store_true", default=sup)
-    parser.add_argument("--yes", action="store_true", default=sup)
-    parser.add_argument("--actor", default=sup, metavar="ACTOR", type=idgrammar.actor_arg)
+    hidden: dict[str, Any] = {"help": sup} if top_level else {}
+    parser.add_argument("--dry-run", action="store_true", default=sup, **hidden)
+    parser.add_argument("--yes", action="store_true", default=sup, **hidden)
+    parser.add_argument("--actor", default=sup, metavar="ACTOR", type=idgrammar.actor_arg, **hidden)
     parser.add_argument(
         "--decision-id",
         action="append",
         default=sup,
         metavar="ID",
         type=idgrammar.decision_id_arg,
+        **({"dest": PRE_DECISION_ID, **hidden} if top_level else {}),
     )
     parser.add_argument(
-        "--config", default=sup, metavar="PATH", type=idgrammar.path_arg("--config")
+        "--config", default=sup, metavar="PATH", type=idgrammar.path_arg("--config"), **hidden
     )
 
 
@@ -103,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
     parser.add_argument("--verbose", action="store_true", help="more detail on standard error")
     parser.add_argument("--quiet", action="store_true", help="silence progress and silent exits")
-    _add_gated_flags(parser)
+    _add_gated_flags(parser, top_level=True)
     sub = parser.add_subparsers(dest="command", metavar="<command>")
     common = _common_flags()
     for command in _commands().values():
@@ -276,6 +284,9 @@ def _run(args_in: list[str]) -> int:
                 command=command,
                 extra=extra,
             )
+        # Values given before and after the command name are both kept, in order.
+        if hasattr(args, PRE_DECISION_ID):
+            args.decision_id = [*getattr(args, PRE_DECISION_ID), *getattr(args, "decision_id", [])]
         name = args.command
         if name is None:
             raise CliError("usage", "A command is required.", field="command")
@@ -307,5 +318,8 @@ def main(argv: list[str] | None = None) -> int:
             return _flush(_run(args_in))
     except sigexit.SignalExit as stop:
         return stop.code
+    except SystemExit as stop:
+        # argparse's --help / --version: exit through the same flush guard (no exit 120).
+        return _flush(stop.code if isinstance(stop.code, int) else 0)
     except KeyboardInterrupt:
         return sigexit.exit_code(2)
