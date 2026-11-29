@@ -23,11 +23,14 @@ the password-database home (``gateway.home_dir()``), never from ``$HOME`` or ``X
   value from the environment, so an override can never go below a floor.
 
 Errors are ``CliError`` rows: ``refused.config_unsafe`` (exit 20) and ``config_invalid`` (exit 2)
-with ``details.field`` naming the key (never the value). Messages are fixed strings.
+with ``details.field`` naming the key (never the value; a key the schema does not know is shown
+as ``?``). ``config_invalid`` messages are fixed strings; the ``config_unsafe`` message names the
+offending path and rule (paths are the user's own).
 """
 
 from __future__ import annotations
 
+import errno
 import functools
 import json
 import math
@@ -53,6 +56,8 @@ HOOK_DEFAULT_TIMEOUT = 30.0
 HOOK_MAX_TIMEOUT = 600.0
 DRAFT_TIMEOUT_RANGE = (1.0, 7200.0)
 """``draft.timeout`` in seconds: 1 s to 120 m."""
+MAX_RETENTION_DAYS = 36500
+"""Cap per ``retention.*`` key (100 years): more overflows ``timedelta`` downstream."""
 MAX_FIELD = 200
 
 ENV_OVERRIDES: dict[str, tuple[tuple[str, str], str]] = {
@@ -90,8 +95,8 @@ class Unsafe:
 
     path: str
     reason: str
-    """``symlink``, ``foreign_owner``, ``group_writable``, ``other_writable``, ``not_regular``
-    or ``not_directory``."""
+    """``symlink``, ``foreign_owner``, ``group_writable``, ``other_writable``, ``not_regular``,
+    ``not_directory`` or ``unreadable`` (a stat failure other than absent or not a directory)."""
 
 
 @dataclass(frozen=True)
@@ -177,12 +182,19 @@ def _is_type(value: object, kind: str) -> bool:
     if kind == "number":
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             return False
-        return math.isfinite(value)
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:  # an int too large for a float is not a usable number
+            return False
     raise ValueError(f"unsupported schema type {kind}")
 
 
 def _canonical(value: object) -> str:
-    return json.dumps(value, sort_keys=True, default=str)
+    """A comparison key for ``uniqueItems``; it never raises (mixed-type mapping keys, depth)."""
+    try:
+        return json.dumps(value, sort_keys=True, default=str)
+    except (TypeError, ValueError, RecursionError):
+        return repr(value)
 
 
 def _resolve(ref: str) -> dict[str, Any]:
@@ -211,6 +223,8 @@ def _check(value: Any, schema: Mapping[str, Any], path: str) -> None:
     if "enum" in schema and not any(
         value == option and type(value) is type(option) for option in schema["enum"]
     ):
+        if isinstance(value, bool) and "off" in schema["enum"]:
+            raise _Problem(path, 'The value is a YAML boolean; quote the word ("off").')
         raise _Problem(path, "The value is not one of the allowed words.")
     if isinstance(value, str):
         _check_string(value, schema, path)
@@ -241,19 +255,22 @@ def _check_number(value: float, schema: Mapping[str, Any], path: str) -> None:
 def _check_array(value: list[Any], schema: Mapping[str, Any], path: str) -> None:
     if len(value) < schema.get("minItems", 0) or len(value) > schema.get("maxItems", 1 << 30):
         raise _Problem(path, "The list has the wrong length.")
-    if schema.get("uniqueItems") and len({_canonical(v) for v in value}) != len(value):
-        raise _Problem(path, "The list has a repeated entry.")
     items = schema.get("items")
-    if items is not None:
+    if items is not None:  # item types first, so uniqueness only compares well-formed items
         for index, item in enumerate(value):
             _check(item, items, f"{path}[{index}]")
+    if schema.get("uniqueItems") and len({_canonical(v) for v in value}) != len(value):
+        raise _Problem(path, "The list has a repeated entry.")
 
 
 def _check_object(value: dict[Any, Any], schema: Mapping[str, Any], path: str) -> None:
     properties: Mapping[str, Any] = schema.get("properties", {})
     for key in sorted(value, key=str):
         if key not in properties and schema.get("additionalProperties") is False:
-            raise _Problem(_join(path, str(key)), "This key is not known.")
+            if key == "async" and re.fullmatch(r"hooks\.pre-[a-z]+\[[0-9]+\]", path):
+                raise _Problem(_join(path, "async"), "A pre-* hook cannot take async.")
+            # the key is the user's text (a mis-indented secret can become one): never echo it
+            raise _Problem(_join(path, "?"), "This key is not known.")
     for key in schema.get("required", []):
         if key not in value:
             raise _Problem(_join(path, key), "A required key is missing.")
@@ -288,7 +305,10 @@ def _seconds(value: Any, path: str) -> float:
         if match is None:  # the schema already refused it; never trust that silently
             raise _Problem(path, "The duration is malformed.")
         return float(match.group(1)) * _UNIT_SECONDS[match.group(2)]
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:
+        raise _Problem(path, "The value has the wrong type.") from None
 
 
 def _tidy(seconds: float) -> int | float:
@@ -301,13 +321,16 @@ def glob_pattern_error(pattern: str) -> str | None:
     The dialect: ``*`` and ``?`` inside one segment, ``**`` as a whole segment, a leading ``~``
     (the user's home, never ``~name``). A pattern is rooted at ``/`` or ``~``, starts with
     ``**/``, or is a bare name matched against the base name. No empty, ``.`` or ``..`` segment,
-    no trailing ``/``, no control character, and none of ``[ ] { } \\`` (no classes or
+    no trailing ``/``, no blank pattern, no control character (C0, DEL, C1) or bidirectional
+    control, and none of ``[ ] { } \\`` (no classes or
     alternatives exist, so they must not silently mean something else).
     """
-    if not pattern or len(pattern) > 1024:
-        return "empty or too long"
-    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in pattern):
+    if not pattern.strip() or len(pattern) > 1024:
+        return "empty, blank or too long"
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in pattern):
         return "control character"
+    if any(0x202A <= ord(c) <= 0x202E or 0x2066 <= ord(c) <= 0x2069 for c in pattern):
+        return "bidirectional control character"
     if any(c in pattern for c in "[]{}\\"):
         return "unsupported character"
     if pattern == "~":
@@ -376,6 +399,9 @@ def _check_rules(merged: dict[str, Any]) -> None:
         low, high = DRAFT_TIMEOUT_RANGE
         if not low <= _seconds(draft["timeout"], "draft.timeout") <= high:
             raise _Problem("draft.timeout", "The timeout must be 1 second to 120 minutes.")
+    for key, text in merged.get("retention", {}).items():
+        if _seconds(text, f"retention.{key}") > MAX_RETENTION_DAYS * 86400:
+            raise _Problem(f"retention.{key}", "The retention is over 36500 days.")
     for key in PATH_LIST_KEYS:
         for index, pattern in enumerate(merged.get(key, [])):
             if glob_pattern_error(pattern) is not None:
@@ -386,6 +412,7 @@ def _check_rules(merged: dict[str, Any]) -> None:
     profile = draft.get("permission_profile")
     if profile is not None and path_error(profile) is not None:
         raise _Problem("draft.permission_profile", "The path is not absolute and normal.")
+    # todo(#9): reject duplicate targets[].name and name/alias collisions (ambiguous resolution)
     for index, entry in enumerate(merged.get("targets", [])):
         if path_error(entry["path"]) is not None:
             raise _Problem(f"targets[{index}].path", "The path is not absolute and normal.")
@@ -489,11 +516,11 @@ def _apply_env(merged: dict[str, Any], environ: Mapping[str, str]) -> dict[str, 
         value: Any = text
         if how == "int":
             if re.fullmatch(r"[0-9]{1,9}", text) is None:
-                raise _Problem(variable, "The variable is not a whole number.")
+                raise _Problem(variable, "The variable is not a whole number of 1 to 9 digits.")
             value = int(text)
         merged.setdefault(section, {})
-        if not isinstance(merged[section], dict):
-            merged[section] = {}
+        if not isinstance(merged[section], dict):  # present in the file, so the file is invalid
+            raise _Problem(section, "The value has the wrong type.")
         merged[section][key] = value
         origin[f"{section}.{key}"] = variable
     return origin
@@ -518,8 +545,10 @@ def _check_dir(path: Path, *, follow: bool = False) -> tuple[bool, Unsafe | None
         info = path.stat() if follow else path.lstat()
     except FileNotFoundError:
         return False, None
-    except OSError:
+    except NotADirectoryError:
         return True, Unsafe(str(path), "not_directory")
+    except OSError:
+        return True, Unsafe(str(path), "unreadable")
     if stat.S_ISLNK(info.st_mode):
         return True, Unsafe(str(path), "symlink")
     if not stat.S_ISDIR(info.st_mode):
@@ -536,7 +565,10 @@ class _Candidate:
 
 
 def _dropins(directory: Path) -> list[Path]:
-    names = [p for p in directory.iterdir() if p.name.endswith(".yaml") and p.name[0] != "."]
+    try:
+        names = [p for p in directory.iterdir() if p.name.endswith(".yaml") and p.name[0] != "."]
+    except OSError:
+        raise _Problem("config.d", "The drop-in directory cannot be read.") from None
     if len(names) > MAX_DROPINS:
         raise _Problem("config.d", "There are too many drop-in files.")
     return sorted(names, key=lambda p: p.name)
@@ -554,7 +586,7 @@ def _read(candidate: _Candidate) -> tuple[str | None, Unsafe | None]:
             raise _Problem(candidate.label, "The config file does not exist.") from None
         return None, None
     except OSError as exc:
-        if exc.errno == 40:  # ELOOP: swapped for a symlink since the check
+        if exc.errno == errno.ELOOP:  # ELOOP: swapped for a symlink since the check
             return None, Unsafe(str(path), "symlink")
         raise _Problem(candidate.label, "The config file cannot be read.") from None
     if not got.regular:
@@ -618,6 +650,29 @@ def _plan(config_path: str | None, home: Path) -> tuple[list[Unsafe], list[_Cand
     return problems, candidates
 
 
+_RULE_TEXT = {
+    "symlink": "a symlink",
+    "foreign_owner": "owned by another user",
+    "group_writable": "group-writable",
+    "other_writable": "other-writable",
+    "not_regular": "not a regular file",
+    "not_directory": "not a directory",
+    "unreadable": "unreadable",
+}
+
+
+def _unsafe_message(problems: list[Unsafe]) -> str:
+    """The ``config_unsafe`` text: the first offending path and rule (the user's own path)."""
+    first = problems[0]
+    shown = re.sub(r"[^\x20-\x7e]", "?", first.path)[:300]
+    text = f"The config is unsafe: {shown} is {_RULE_TEXT.get(first.reason, first.reason)}."
+    if first.reason in ("group_writable", "other_writable"):
+        text += " Fix it with chmod g-w,o-w on that path."
+    if len(problems) > 1:
+        text += f" ({len(problems) - 1} more unsafe)"
+    return text
+
+
 def load(
     *, strict: bool, config_path: str | None = None, env: Mapping[str, str] | None = None
 ) -> Config:
@@ -637,14 +692,21 @@ def load(
     try:
         problems, candidates = _plan(config_path, home)
         texts: list[tuple[str, str]] = []
+        deferred: list[_Problem] = []  # a read problem must not hide an unsafe file (exit 20)
         for candidate in candidates:
-            text, problem = _read(candidate)
+            try:
+                text, problem = _read(candidate)
+            except _Problem as read_problem:
+                deferred.append(read_problem)
+                continue
             if problem:
                 problems.append(problem)
             elif text is not None:
                 texts.append((candidate.label, text))
         if problems and strict:
-            raise CliError("refused.config_unsafe")
+            raise CliError("refused.config_unsafe", _unsafe_message(problems))
+        if deferred:
+            raise deferred[0]
         merged: dict[str, Any] = {}
         for label, text in texts:
             merged = _merge(merged, _parse(text, label), ())

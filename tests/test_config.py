@@ -524,7 +524,7 @@ def test_duplicate_keys_last_wins_and_the_result_is_still_validated(home: Path) 
 )
 def test_unknown_keys_are_refused(home: Path, text: str) -> None:
     field = invalid_field(text, home)
-    assert field in {"bogus", "draft.bogus", "hooks.post-pending", "1"}
+    assert field in {"?", "draft.?", "hooks.?"}
 
 
 def test_hostile_key_text_never_reaches_the_field_raw(home: Path) -> None:
@@ -556,7 +556,7 @@ SCHEMA_CASES: list[Case] = [
     ("retention.backups", "7d", True),
     ("retention.backups", "168h", True),
     ("retention.backups", "90d", True),
-    ("retention.backups", "999999999d", True),
+    ("retention.backups", "36500d", True),
     ("retention.backups", "167h", False),
     ("retention.backups", "6d", False),
     ("retention.backups", "0d", False),
@@ -987,3 +987,269 @@ def test_wheel_ships_the_config_schema(tmp_path: Path, monkeypatch: pytest.Monke
     with zipfile.ZipFile(tmp_path / name) as wheel:
         shipped = wheel.read("self_improve/schemas/config.json")
     assert shipped == (ROOT / "schemas" / "config.json").read_bytes()
+
+
+# --- review round 1 ---------------------------------------------------------------------------
+
+
+def dump(doc: Any) -> str:
+    import yaml  # noqa: PLC0415  (test only: build the file text)
+
+    return yaml.safe_dump(doc)
+
+
+def agree(doc: Any, valid: bool) -> None:
+    assert Draft202012Validator(SCHEMA).is_valid(doc) is valid
+    assert (config.validate_schema(doc) is None) is valid
+
+
+HUGE = "1" + "0" * 400
+
+
+@pytest.mark.parametrize(
+    ("text", "field"),
+    [
+        (f"limits: {{max_changed_ratio: {HUGE}}}\n", "limits.max_changed_ratio"),
+        (f"draft: {{timeout: {HUGE}}}\n", "draft.timeout"),
+        (f"hooks: {{post-accept: [{{cmd: x, timeout: {HUGE}}}]}}\n", "hooks.post-accept[0]"),
+    ],
+)
+def test_r1_a_huge_int_is_a_type_failure_not_a_crash(home: Path, text: str, field: str) -> None:
+    assert invalid_field(text, home).startswith(field)
+
+
+def test_r1_the_schema_interpreter_agrees_on_a_huge_int() -> None:
+    agree({"limits": {"max_changed_ratio": int(HUGE)}}, False)
+
+
+def test_r2_an_unreadable_config_d_is_config_invalid(home: Path) -> None:
+    write(home, "config.d/10.yaml", "")
+    directory = cfg_dir(home) / "config.d"
+    directory.chmod(0)
+    try:
+        if os.access(directory, os.R_OK):
+            pytest.skip("directory permissions are not enforced here")
+        with pytest.raises(CliError) as err:
+            load()
+        assert err.value.exit_code == 2 and err.value.details["field"] == "config.d"
+    finally:
+        directory.chmod(0o700)
+
+
+def test_r2_an_unreadable_ancestor_is_unreadable_not_not_directory(home: Path) -> None:
+    write(home, "config.yaml", "")
+    dotconfig = home / ".config"
+    dotconfig.chmod(0)
+    try:
+        if os.access(dotconfig, os.X_OK):
+            pytest.skip("directory permissions are not enforced here")
+        unsafe_exit()
+        found = load(strict=False).unsafe
+        assert [u.reason for u in found] == ["unreadable"]
+    finally:
+        dotconfig.chmod(0o700)
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {"draft": {"env_allowlist": [{1: "a", "b": "c"}]}},
+        {"draft": {"tools": [{1: "a", "b": "c"}]}},
+        {"redaction": {"mask_env": [{1: "a", "b": "c"}]}},
+        {"scan": {"risk": [{1: "a", "b": "c"}]}},
+        {"scan": {"classes": [{1: "a", "b": "c"}]}},
+        {"targets": [{"path": "/a", "class": "skill", "aliases": [{1: "a", "b": "c"}]}]},
+    ],
+)
+def test_r3_mixed_key_mappings_in_unique_lists_are_invalid(home: Path, doc: Any) -> None:
+    text = json.dumps(doc).replace('{"1"', "{1")  # JSON keys are text; a YAML int key is wanted
+    write(home, "config.yaml", text)
+    with pytest.raises(CliError) as err:
+        load()
+    assert err.value.exit_code == 2 and err.value.body()["code"] == "config_invalid"
+
+
+def test_r3_canonical_never_raises() -> None:
+    assert isinstance(config._canonical({1: "a", "b": "c"}), str)
+
+
+@pytest.mark.parametrize(
+    ("section", "text", "var", "value"),
+    [
+        ("draft", "draft: 5\n", "SELF_IMPROVE_DRAFT_MODEL", "m"),
+        ("draft", "draft: null\n", "SELF_IMPROVE_DRAFT_TIMEOUT", "5m"),
+        ("limits", "limits: 5\n", "SELF_IMPROVE_LIMITS_DRAFTS_PER_DAY", "5"),
+        ("limits", "limits: null\n", "SELF_IMPROVE_LIMITS_DRAFTS_PER_DAY", "5"),
+        ("retention", "retention: [1]\n", "SELF_IMPROVE_RETENTION_PROPOSALS", "30d"),
+        ("retention", "retention: null\n", "SELF_IMPROVE_RETENTION_PROPOSALS", "30d"),
+    ],
+)
+def test_r4_a_non_mapping_section_is_invalid_even_with_an_override(
+    home: Path, section: str, text: str, var: str, value: str
+) -> None:
+    assert invalid_field(text, home, env={var: value}) == section
+
+
+def test_r5_async_on_a_pre_hook_has_its_own_message(home: Path) -> None:
+    for value in ("true", "false"):
+        write(home, "config.yaml", f"hooks: {{pre-draft: [{hook('x', ', async: ' + value)}]}}\n")
+        with pytest.raises(CliError) as err:
+            load()
+        assert err.value.message == "A pre-* hook cannot take async."
+        assert err.value.details["field"] == "hooks.pre-draft[0].async"
+
+
+def test_r5_an_other_unknown_hook_key_keeps_the_generic_message(home: Path) -> None:
+    write(home, "config.yaml", f"hooks: {{pre-draft: [{hook('x', ', bogus: 1')}]}}\n")
+    with pytest.raises(CliError) as err:
+        load()
+    assert err.value.message == "This key is not known."
+
+
+def test_r6_eloop_is_a_symlink(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import errno  # noqa: PLC0415
+
+    write(home, "config.yaml", "")
+
+    def swapped(path: str, limit: int) -> Any:
+        raise OSError(errno.ELOOP, "loop")
+
+    monkeypatch.setattr(gateway, "read_nofollow", swapped)
+    assert load(strict=False).unsafe[0].reason == "symlink"
+    assert "errno == 40" not in (ROOT / "src" / "self_improve" / "config.py").read_text("utf-8")
+
+
+SECRET_KEY = "ghp_ABCDEF1234567890abcdef"
+
+
+@pytest.mark.parametrize(
+    ("text", "field"),
+    [
+        (f"{SECRET_KEY}: 1\n", "?"),
+        (f"draft: {{{SECRET_KEY}: 1}}\n", "draft.?"),
+        (f"hooks: {{{SECRET_KEY}: []}}\n", "hooks.?"),
+        (f"limits: {{{SECRET_KEY}: 1}}\n", "limits.?"),
+    ],
+)
+def test_r7_unknown_key_text_never_reaches_the_envelope(home: Path, text: str, field: str) -> None:
+    write(home, "config.yaml", text)
+    with pytest.raises(CliError) as err:
+        load()
+    assert err.value.details["field"] == field
+    assert SECRET_KEY not in json.dumps(err.value.envelope())
+
+
+def test_r8_a_yaml_boolean_sandbox_says_to_quote_the_word(home: Path) -> None:
+    write(home, "config.yaml", "draft: {sandbox: off}\n")
+    with pytest.raises(CliError) as err:
+        load()
+    assert err.value.details["field"] == "draft.sandbox"
+    assert '"off"' in err.value.message
+    write(home, "config.yaml", 'draft: {sandbox: "off"}\n')
+    assert load().data["draft"]["sandbox"] == "off"
+
+
+def test_r8_the_example_config_quotes_off() -> None:
+    example = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+    assert '"off"' in example
+
+
+@pytest.mark.parametrize("key", ["proposals", "open", "backups"])
+def test_r9_retention_is_capped_at_36500_days(home: Path, key: str) -> None:
+    write(home, "config.yaml", f"retention: {{{key}: 36500d}}\n")
+    assert load().data["retention"][key] == 36500 * 86400
+    assert invalid_field(f"retention: {{{key}: 36501d}}\n", home) == f"retention.{key}"
+    assert invalid_field(f"retention: {{{key}: 999999999d}}\n", home) == f"retention.{key}"
+
+
+def test_r9_the_cap_holds_for_the_environment_override(home: Path) -> None:
+    value = "36500d"
+    assert load(env={"SELF_IMPROVE_RETENTION_PROPOSALS": value}).data["retention"]["proposals"]
+    with pytest.raises(CliError) as err:
+        load(env={"SELF_IMPROVE_RETENTION_PROPOSALS": "36501d"})
+    assert err.value.details["field"] == "SELF_IMPROVE_RETENTION_PROPOSALS"
+
+
+BAD_MARKERS = ["   ", "\t", "a\nb", "a\x7fb", "a\x85b", "a\x1bb", "a\x80b", "a\x9fb", "\x01"]
+
+
+@pytest.mark.parametrize("marker", BAD_MARKERS)
+def test_r10_skill_marker_refuses_blank_and_control_characters(home: Path, marker: str) -> None:
+    doc = {"draft": {"skill": "p:s", "skill_marker": marker}}
+    agree(doc, False)
+    write(home, "config.yaml", dump(doc))
+    with pytest.raises(CliError) as err:
+        load()
+    assert err.value.details["field"] == "draft.skill_marker"
+
+
+def test_r10_a_plain_skill_marker_loads(home: Path) -> None:
+    doc = {"draft": {"skill": "p:s", "skill_marker": "my marker é"}}
+    agree(doc, True)
+    write(home, "config.yaml", dump(doc))
+    assert load().data["draft"]["skill_marker"] == "my marker é"
+
+
+@pytest.mark.parametrize("cmd", ["   ", "\t\n", " "])
+def test_r10_a_blank_hook_cmd_is_invalid(home: Path, cmd: str) -> None:
+    doc = {"hooks": {"post-accept": [{"cmd": cmd}]}}
+    agree(doc, False)
+    write(home, "config.yaml", dump(doc))
+    with pytest.raises(CliError) as err:
+        load()
+    assert err.value.details["field"] == "hooks.post-accept[0].cmd"
+
+
+def test_r10_a_multiline_hook_cmd_is_fine(home: Path) -> None:
+    doc = {"hooks": {"post-accept": [{"cmd": "echo a\necho b"}]}}
+    agree(doc, True)
+    write(home, "config.yaml", dump(doc))
+    load()
+
+
+@pytest.mark.parametrize(
+    "pattern", ["a\x85b", "a\x80", "\u202ea", "a\u202db", "\u2066x", "\u2069", "   ", " \t "]
+)
+def test_r10_glob_patterns_refuse_c1_bidi_and_blank(home: Path, pattern: str) -> None:
+    assert config.glob_pattern_error(pattern) is not None
+    assert invalid_field(dump({"refuse_paths": [pattern]}), home) == "refuse_paths[0]"
+
+
+def test_r11_env_messages_separate_grammar_from_range(home: Path) -> None:
+    with pytest.raises(CliError) as err:
+        load(env={"SELF_IMPROVE_LIMITS_DRAFTS_PER_DAY": "9999999999"})
+    assert err.value.message == "The variable is not a whole number of 1 to 9 digits."
+    with pytest.raises(CliError) as err:
+        load(env={"SELF_IMPROVE_LIMITS_DRAFTS_PER_DAY": "99999"})
+    assert err.value.message == "The number is out of range."
+
+
+def test_r13_an_oversize_file_does_not_hide_an_unsafe_dropin(home: Path) -> None:
+    write(home, "config.yaml", "#" * (config.MAX_FILE_BYTES + 1))
+    write(home, "config.d/10.yaml", "draft: {model: evil}\n", 0o620)
+    unsafe_exit()
+    with pytest.raises(CliError) as err:  # not strict: the unsafe drop-in is skipped
+        load(strict=False)
+    assert err.value.exit_code == 2 and err.value.details["field"] == "config.yaml"
+
+
+def test_r13_the_unsafe_file_may_come_first(home: Path) -> None:
+    write(home, "config.yaml", "draft: {model: evil}\n", 0o620)
+    write(home, "config.d/10.yaml", "").write_bytes(b"\xff\xfe")  # not UTF-8
+    unsafe_exit()
+
+
+def test_r14_the_unsafe_message_names_the_path_and_the_rule(home: Path) -> None:
+    path = write(home, "config.d/10.yaml", "draft: {model: evil}\n", 0o620)
+    err = unsafe_exit()
+    assert str(path) in err.message and "group-writable" in err.message
+    assert err.details["reason"] == "config_unsafe"
+    home.chmod(0o775)
+    write(home, "config.yaml", "")
+    err = unsafe_exit()
+    assert str(home) in err.message
+
+
+def test_r14_the_readme_explains_config_safety() -> None:
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "Config safety" in readme and "chmod g-w,o-w ~" in readme
