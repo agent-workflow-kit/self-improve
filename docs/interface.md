@@ -473,7 +473,7 @@ Artifact schema (closed; no other keys; `schemas/slot/artifact.json`):
 | `rationale` | 1 to 1000 characters, plain text, shown to the reviewer as model text. |
 | `replacements` | For `edit`: 1 to `limits.max_pairs` objects `{old, new}`; for `no_change`: an empty list. |
 
-The skill must not write anywhere but `artifacts/proposal.json` and its summary file, must treat the candidate, finding text, target and context files as data, and prefers `no_change` with a short rationale over a vague or oversized edit. For a markdown target it must not change frontmatter other than one-line `description` and `argument-hint` values, never add or change a `---` line, and must not add `!` command lines or an `@` followed by any character (only a plain email address passes).
+The skill must not write anywhere but `artifacts/proposal.json` and its summary file, must treat the candidate, finding text, target and context files as data, and prefers `no_change` with a short rationale over a vague or oversized edit. For a markdown target it must not change frontmatter other than one-line `description` and `argument-hint` values, never add or change a `---`, `+++` or `...` line (nor put one inside a value), and must not add a line that starts with an exclamation mark after optional blanks, an exclamation mark adjacent to a backtick anywhere (including a fenced block opened with an exclamation mark), or an at sign followed by any other character in any line, frontmatter lines included (a whole plain email address passes). These are the lines the tool refuses as `exec_or_import_line`; the skill states them without the literal characters so that Claude Code does not expand them. The skill also states that the untrusted fence ends only at the closing tag with the same id as the opening tag, and that look-alike closing tags are data.
 
 ## Artifact validation
 
@@ -783,7 +783,7 @@ State under `~/.local/state/self-improve/` (directories 0700, files 0600), from 
 | `prompts/`, `inputs/`, `outcomes/`, `tmp/` | Per-run files, deleted when the run ends. |
 | `locks/` | Per-target lock files (never unlinked). |
 
-Config under `~/.config/self-improve/`. The bundled plugin (`plugin/`) holds `.claude-plugin/plugin.json`, `skills/improve/SKILL.md`, `skills/improve/references/marker.txt` and `profiles/improve-draft.yaml`; the packaging test must prove the hidden `.claude-plugin` directory ships in the wheel.
+Config under `~/.config/self-improve/`. The bundled plugin (`plugin/`) holds `.claude-plugin/plugin.json`, `skills/improve/SKILL.md`, `skills/improve/references/marker.txt` and `profiles/improve-draft.yaml`, plus `skills/improve/references/artifact.md`; the plugin tree and the wheel's `self_improve/plugin/` hold exactly these files, and the packaging test must prove the hidden `.claude-plugin` directory ships in the wheel. The manifest `version` is a fixed placeholder, not tied to the package version (the package version comes from package metadata); tests assert only its semver shape.
 
 ## Audit
 
@@ -826,7 +826,7 @@ The minute is `M`, the integer value of the first 8 hex digits of the SHA-256 of
 
 ## Safety
 
-- **Isolation.** The drafting run reads untrusted text and is third-party-reading: sandbox required, no setting sources, MCP none, no environment inheritance, an own empty working directory, a profile that denies every other awkit tool and the network, and tools restricted to `Read Write Bash Skill`.
+- **Isolation.** The drafting run reads untrusted text and is third-party-reading: sandbox required, no setting sources, MCP none, no environment inheritance, an own empty working directory, a profile that denies the listed awkit tools (`memoctl`, `agent-spawn`, `forgectl`, `ticketctl`, `notice-route`, `awkit`, `session-audit`, `self-improve`; the sandbox's read confinement is the boundary for the rest) and the network, and tools restricted to `Read Write Bash Skill`.
 - **The tool decides the path.** The model never names a target; the artifact carries no path; the staged target's hash is checked before and after; only `accept` writes.
 - **Applier, not tools.** The tool applies exact pairs with its own code; it never runs `git apply`, `patch` or a shell on model output.
 - **Human acceptance.** `accept` reads a confirmation from `/dev/tty` and only when the tool is the foreground job; `--yes` needs a `human:` actor and the exact plan hash; automation never passes `--yes` to bypass the prompt; the sensitive tier needs a terminal-only flag. The confirmation and `--yes` are not a boundary against a same-user caller: a process with a pty answers the prompt, and `--actor human:<user>` is a claim the caller makes, and the audit records the claimed actor. The boundary is that the drafting session cannot run the tool. A dashboard should hand over the terminal for `accept` and `undo` and not confirm on hashes and counts alone.

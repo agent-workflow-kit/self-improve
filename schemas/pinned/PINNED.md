@@ -14,6 +14,19 @@ the copy was taken from and what was changed.
 - Not pinned yet: `stop.json` (owned by #26) and `forget.json` (owned by #28). The fake's
   stop and forget documents follow the sibling's current schemas but are not validated here.
 
+### claude-session `permission-profiles.json` (fragment)
+
+- Source: tag v0.45.2, the same tag as above (the property body is identical in v0.45.4).
+- Not byte-identical: extracted fragment of `schemas/config.json` plus wrapper keys.
+- Content: the `permission_profiles`
+  property of `schemas/config.json`, wrapped with a `$schema`, an `$id` and a `title`. The map
+  value schema allows only `permissions` and `sandbox` (each an object), no other key. Its
+  sandbox key allowlist exists only in prose, in the sibling's interface document, section
+  "Permission profiles" (isolated runs: `sandbox.filesystem.allowRead`, `denyRead`, `allowWrite`,
+  `denyWrite`, `sandbox.network.allowedDomains`, `deniedDomains` and
+  `sandbox.autoAllowBashIfSandboxed: false`); `tests/test_plugin.py` repeats that list.
+  Relaxations: none beyond the wrapper keys.
+
 ## session-audit
 
 - Tag: v0.39.0 (the newest tag that ships these schemas). The fake `session-audit --version`
