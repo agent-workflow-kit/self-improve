@@ -67,7 +67,8 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 256,
-          "description": "Required when draft.skill is not self-improve:improve (checked by the tool)."
+          "pattern": "^(?=\\s*\\S)[^\\x00-\\x1f\\x7f-\\x9f]+(?![\\s\\S])",
+          "description": "Not blank, no control character. Required when draft.skill is not self-improve:improve (checked by the tool)."
         },
         "plugin_dirs": {
           "type": "array",
@@ -409,7 +410,8 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 4096,
-                "description": "Run via sh -c in its own process group."
+                "pattern": "^(?=\\s*\\S)",
+                "description": "Run via sh -c in its own process group. Not blank."
               },
               "timeout": {
                 "$ref": "#/$defs/hook_timeout"
@@ -419,7 +421,7 @@
               "cmd"
             ],
             "additionalProperties": false,
-            "description": "A pre-* hook cannot be async."
+            "description": "A pre-* hook takes no async key, true or false."
           },
           "maxItems": 32,
           "default": []
@@ -433,7 +435,8 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 4096,
-                "description": "Run via sh -c in its own process group."
+                "pattern": "^(?=\\s*\\S)",
+                "description": "Run via sh -c in its own process group. Not blank."
               },
               "timeout": {
                 "$ref": "#/$defs/hook_timeout"
@@ -443,7 +446,7 @@
               "cmd"
             ],
             "additionalProperties": false,
-            "description": "A pre-* hook cannot be async."
+            "description": "A pre-* hook takes no async key, true or false."
           },
           "maxItems": 32,
           "default": []
@@ -457,7 +460,8 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 4096,
-                "description": "Run via sh -c in its own process group."
+                "pattern": "^(?=\\s*\\S)",
+                "description": "Run via sh -c in its own process group. Not blank."
               },
               "timeout": {
                 "$ref": "#/$defs/hook_timeout"
@@ -483,7 +487,8 @@
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 4096,
-                "description": "Run via sh -c in its own process group."
+                "pattern": "^(?=\\s*\\S)",
+                "description": "Run via sh -c in its own process group. Not blank."
               },
               "timeout": {
                 "$ref": "#/$defs/hook_timeout"

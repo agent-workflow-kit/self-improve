@@ -1,6 +1,6 @@
 [project]
 name = "self-improve"
-version = "0.6.0"
+version = "0.7.0"
 description = "Turn audit findings into proposed edits to skills, CLAUDE.md files or config, presented for acceptance."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -21,6 +21,7 @@ packages = ["src/self_improve"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "plugin" = "self_improve/plugin"
+"schemas/config.json" = "self_improve/schemas/config.json"
 
 [dependency-groups]
 dev = [

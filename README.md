@@ -37,6 +37,10 @@ Minimum versions are stated once, in [`docs/interface.md`](docs/interface.md) (O
 uv tool install git+https://github.com/agent-workflow-kit/self-improve
 ```
 
+## Config safety
+
+Commands that change state (`propose`, `resolve`, `scan`, `edit`, `accept`, `undo`, `reject`, `prune`, `cron install`) refuse with exit 20 `config_unsafe` when the config file, `config.d/`, a drop-in, or any directory from `~/.config/self-improve` up to your home directory is a symlink, is not owned by you, or is group- or other-writable. The home directory itself counts: a home with mode 0775 (common when each user has a private group) refuses state-changing commands. The error message names the offending path and the rule. Fix it with `chmod g-w,o-w ~` (or on the directory named in the message). Read commands (`list`, `show`, `export`) skip the unsafe file and warn instead. `validate` is not implemented yet; when it is, it will report the same problem as the failed check `config_safety`.
+
 ## Quick start
 
 ```sh
