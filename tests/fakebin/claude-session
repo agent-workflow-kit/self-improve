@@ -153,7 +153,7 @@ def status(run: int = 1) -> dict:
 def profile() -> dict:
     return {
         "name": KIND,
-        "builtin": False,
+        "builtin": True,
         "fallback": False,
         "permission_profile": "file:" + "0" * 16,
         "sandbox": "required",
@@ -181,19 +181,36 @@ def profile() -> dict:
     }
 
 
-def dry_run(run: int = 1) -> dict:
+PLACEHOLDER_SESSION = "cs-aaaaaaaa"
+"""The id a start dry run plans with (claude-session's launch.PLACEHOLDER_ID, v0.45.2)."""
+ORIGIN_KEYS = (
+    "permission_profile", "sandbox", "reads_third_party", "implicit_done", "setting_sources",
+    "mcp", "cwd", "env.inherit", "env.allow", "env.set_names", "env.path_prepend", "read_dirs",
+    "write_dirs", "timeout", "interactive_timeout", "max_turns", "auto_exit", "backstop",
+    "notes_context", "model", "claude_args", "tools", "env_allowlist_only",
+    "permission_profile_file",
+)  # fmt: skip
+"""The settings a v0.45.2 plan reports an origin for (kinds.ORIGIN_FIELDS, the flag keys and the
+renamed ``env.set_names``); an unflagged dry run reports every one of them as ``builtin``."""
+
+
+def dry_run(run: int = 1, new: bool = False) -> dict:
+    """The plan of ``start`` (``new``: no session exists yet, so ``csession_id`` is null and the
+    session directory is the placeholder one) or of ``exec --session-id`` and ``resume``."""
+    session = None if new else SESSION
+    cwd = f"/fake/state/sessions/{PLACEHOLDER_SESSION}/work" if new else "/fake/csession/work"
     return {
         "dry_run": True,
-        "csession_id": SESSION,
+        "csession_id": session,
         "run": run,
         "fork": False,
         "forked_from": None,
         "launch_kind": KIND,
         "run_kind": KIND,
         "labels": [],
-        "taints": False,
+        "taints": True,
         "mode": "headless",
-        "cwd": "/fake/cwd",
+        "cwd": cwd,
         "repo": None,
         "skill": None,
         "has_prompt": True,
@@ -209,7 +226,7 @@ def dry_run(run: int = 1) -> dict:
         "sandbox_lowered": False,
         "config_hash_changed": None,
         "profile": profile(),
-        "origins": {},
+        "origins": {key: "builtin" for key in ORIGIN_KEYS},
         "settings": {},
         "claude_argv": [],
         "env_names": [],
@@ -292,7 +309,7 @@ def failure_doc(step: str, argv: list[str], run: int, code: int) -> object:
             hint="install claude", csession_id=SESSION, run=run,
         )  # fmt: skip
     if dry and code in (12, 20):
-        plan = dry_run(run)
+        plan = dry_run(run, new=step == "start_dry_run")
         if code == 20:
             plan["would_refuse"] = "live"
         else:
@@ -411,7 +428,7 @@ def main(argv: list[str]) -> int:
     purge = "--purge" in given
     table = {
         ("start", False): ("start", start_doc(run)),
-        ("start", True): ("start_dry_run", dry_run(run)),
+        ("start", True): ("start_dry_run", dry_run(run, new=True)),
         ("exec", False): ("exec", outcome(run)),
         ("exec", True): ("exec_dry_run", dry_run(run)),
         ("status", False): ("status", status(run)),

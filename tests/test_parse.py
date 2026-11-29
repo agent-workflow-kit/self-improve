@@ -722,8 +722,20 @@ def test_nan_changed_to_a_number_warns() -> None:
 
 # --- lint: only the safe YAML entry points are reachable ---------------------------------------
 
-ALLOWED_YAML_ATTRS = {"safe_load", "YAMLError", "MarkedYAMLError", "__with_libyaml__"}
-"""Names that may be reached on a yaml alias or imported from yaml, besides the ``load`` call."""
+ALLOWED_YAML_ATTRS = {
+    "safe_load",
+    "YAMLError",
+    "MarkedYAMLError",
+    "__with_libyaml__",
+    "Node",
+    "MappingNode",
+    "MappingStartEvent",
+    "SequenceStartEvent",
+    "MappingEndEvent",
+    "SequenceEndEvent",
+}
+"""Names that may be reached on a yaml alias or imported from yaml, besides the ``load`` call
+(the node and event classes only describe a document; they load nothing)."""
 SAFE_LOADERS = {"SafeLoader", "CSafeLoader"}
 DYNAMIC_IMPORTS = {"__import__", "import_module"}
 
@@ -770,7 +782,18 @@ def yaml_violations(source: str, where: str = "<src>") -> list[str]:
                     for a in node.names
                     if a.name not in ALLOWED_YAML_ATTRS
                 ]
-    allowed: set[int] = set()  # attribute nodes of safe load calls
+    allowed: set[int] = set()  # attribute nodes of safe load calls and of safe-loader bases
+    for node in ast.walk(tree):  # a class may extend the safe loader (profile files)
+        if isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                for part in ast.walk(base):
+                    if (
+                        isinstance(part, ast.Attribute)
+                        and isinstance(part.value, ast.Name)
+                        and part.value.id in yaml_names
+                        and part.attr in SAFE_LOADERS
+                    ):
+                        allowed.add(id(part))
     attribute_bases: set[int] = set()
     for node in ast.walk(tree):
         if _is_safe_load_call(node, yaml_names):
@@ -844,6 +867,10 @@ def test_no_source_file_uses_an_unsafe_yaml_loader() -> None:
         "__import__('yaml').unsafe_load(t)\n",
         "import importlib\nimportlib.import_module(name)\n",
         "import yaml\nm = yaml\nm.unsafe_load(t)\n",
+        "import yaml\nx = yaml.SafeLoader\n",
+        "import yaml\nclass L(yaml.Loader):\n    pass\n",
+        "import yaml\nclass L(yaml.FullLoader):\n    pass\n",
+        "import yaml\nclass L(yaml.UnsafeLoader):\n    pass\n",
     ],
 )
 def test_the_yaml_lint_catches_unsafe_use(source: str) -> None:
@@ -860,6 +887,9 @@ def test_the_yaml_lint_catches_unsafe_use(source: str) -> None:
         "import yaml\nif yaml.__with_libyaml__:\n    pass\n",
         "import yaml\ntry:\n    pass\nexcept yaml.YAMLError:\n    pass\n",
         "from yaml import YAMLError, safe_load\n",
+        "import yaml\nclass L(yaml.SafeLoader):\n    pass\n",
+        "import yaml\nclass L(yaml.CSafeLoader if yaml.__with_libyaml__ else yaml.SafeLoader):\n"
+        "    pass\n",
         "import importlib\nimportlib.import_module('json')\n",
     ],
 )
