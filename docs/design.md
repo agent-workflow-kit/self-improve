@@ -129,11 +129,11 @@ Dependencies: Python 3.12 or later and the standard library (`sqlite3`, `hashlib
 
 ## Data model
 
-SQLite (`state.db`, WAL). Tables and columns only; the meaning of each proposal column is in the interface Proposal object ([Proposal lifecycle](interface.md#proposal-lifecycle)).
+SQLite (`state.db`, WAL; it must be on a local filesystem, see Platform notes in the interface). Tables and columns only; the meaning of each proposal column is in the interface Proposal object ([Proposal lifecycle](interface.md#proposal-lifecycle)).
 
 - `proposals`: id, `retro_id`, `retro_key`, `candidate_id`, candidate snapshot JSON (text fields and the cited findings' id, title and detail, all untrusted), `dedupe_key` (`sha256(retro_id, candidate_id, target_path or "")`, with a plain index; several rows may share a key and the in-transaction lookup is the only guard; `retro_key` is display data), `state`, `reason`, `refusal` JSON, `last_revision_error`, target path, `context_paths` JSON, tier, target `sha256` and `size`, `pre_sha256`, `post_sha256`, `source`, `revision`, `runs`, `outcome`, `rationale`, `replacements` JSON, `plan_sha256`, labels JSON, `csession_id`, `cost_usd`, `num_turns`, timestamps.
 - `runs`: proposal id, run number, `kind` (`draft` or `edit`), `run_token`, `csession_id`, state, outcome, end reason, artifact sha256.
-- `applies` (intent rows): `attempt_id`, proposal id, action, target path, parent, `pre_sha256`, `post_sha256`, temporary name, pre-image copy path, `audit_offset`, `created_at`.
+- `applies` (intent rows): `attempt_id`, proposal id, action, target path, parent, `pre_sha256`, `post_sha256`, temporary name, pre-image copy path, `audit_offset`, `created_at`, `target_dev`, `target_ino`, `temp_ino`.
 - `draft_slots`: UTC day, source, count.
 - `scanned_retros`: retro id, complete, slots, failures, scanned time. `scan_state`: consecutive failures, first and last failure times, `wedged_lease`.
 - `leases`: object id (a proposal id, `scan` or `prune`), holder pid and start time, started time, expiry.

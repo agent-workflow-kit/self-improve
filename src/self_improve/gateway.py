@@ -18,10 +18,13 @@ import os
 import pwd
 import selectors
 import signal
+import stat as stat_module
 import subprocess
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import TextIO
 
 DEFAULT_MAX_OUTPUT = 8 * 1024 * 1024
@@ -275,7 +278,7 @@ def _leader_state(pid: int, proc: subprocess.Popen[bytes] | None = None) -> str:
 def home_dir() -> str:
     """The user's home directory from the password database, never from ``$HOME``."""
     try:
-        return pwd.getpwuid(os.getuid()).pw_dir
+        return pwd.getpwuid(os.geteuid()).pw_dir
     except KeyError as exc:
         raise GatewayError("no password-database entry for the current user") from exc
 
@@ -328,3 +331,128 @@ def point_at_devnull(fd: int) -> None:
             os.dup2(null, fd)
         finally:
             os.close(null)
+
+
+# --- State directory, file locks and process identity (issue #6) -------------------------------
+# Small helpers appended here so the store modules never touch the home, the uid, the pid, the
+# process table or a locking call themselves. Tests patch them by attribute.
+
+STATE_DIR_RELATIVE = ".local/state/self-improve"
+"""The state directory below the password-database home. ``XDG_STATE_HOME`` never moves it."""
+LOCK_POLL_SECONDS = 0.05
+
+
+class LockTimeout(GatewayError):
+    """A file lock could not be taken within its wait."""
+
+
+def state_dir() -> Path:
+    """``<home>/.local/state/self-improve``, from the password-database home (not checked here)."""
+    return Path(home_dir()) / STATE_DIR_RELATIVE
+
+
+def current_uid() -> int:
+    """The effective user id that must own every file and directory of the state tree."""
+    return os.geteuid()
+
+
+def getpid() -> int:
+    """This process's id (the lease holder)."""
+    return os.getpid()
+
+
+PROC_ROOT = Path("/proc")
+"""The procfs mount; a module attribute so tests can point it at a fake tree."""
+
+
+def process_start_token(pid: int) -> str | None:
+    """An opaque token that names process ``pid``'s start, or ``None`` when no such process.
+
+    Together with the pid it identifies one process even after the pid is reused. On Linux it is
+    the boot id plus the start time in clock ticks from ``/proc/<pid>/stat``; elsewhere it is the
+    ``ps`` start time (``lstart`` has a resolution of one second, so two processes with one pid
+    started within the same second would share a token; reuse that fast is not expected).
+    ``None`` also when the start time cannot be read.
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    stat = PROC_ROOT / str(pid) / "stat"
+    try:
+        text = stat.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        if (PROC_ROOT / "self" / "stat").exists():
+            return None  # procfs works and the process is gone
+    except OSError:
+        return None
+    else:
+        # The command name (field 2) may contain spaces and parentheses; split after the last ")".
+        fields = text.rsplit(")", 1)[-1].split()
+        if len(fields) < 20:
+            return None
+        try:
+            boot = (PROC_ROOT / "sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        except OSError:
+            boot = ""
+        return f"{boot}:{fields[19]}"
+    result = run(
+        ["ps", "-o", "lstart=", "-p", str(pid)],
+        timeout=5.0,
+        env={"LC_ALL": "C", "PATH": "/bin:/usr/bin"},
+    )
+    started = result.stdout.strip()
+    return f"ps:{started}" if result.ok and started else None
+
+
+def create_private_file(path: Path) -> bool:
+    """Create ``path`` empty with mode 0600, never following a symlink; ``False`` if it exists."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _CLOEXEC, 0o600)
+    except FileExistsError:
+        return False
+    os.close(fd)
+    return True
+
+
+_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+@contextlib.contextmanager
+def file_lock(path: Path, *, timeout: float) -> Iterator[None]:
+    """Hold an exclusive ``flock`` on ``path`` (created 0600, never unlinked) for the block.
+
+    The file is opened without following a symlink and must be a regular file owned by the
+    current user with one link and mode 0600. Waits up to ``timeout`` seconds (polling,
+    non-blocking), then raises ``LockTimeout``. The lock is released when the descriptor closes,
+    so a crash frees it.
+    Each call opens its own descriptor, so two calls in one process also exclude each other.
+    """
+    _check_seconds("timeout", timeout)
+    import fcntl  # POSIX only; imported here so the module still imports elsewhere
+
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _CLOEXEC, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR):  # a symlink or a directory is in the way
+            raise GatewayError("lock file is a symlink or a directory") from exc
+        raise
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat_module.S_ISREG(info.st_mode)
+            or info.st_uid != current_uid()
+            or info.st_nlink != 1
+            or stat_module.S_IMODE(info.st_mode) != 0o600
+        ):
+            raise GatewayError("lock file is not a 0600 regular file owned by the user")
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise LockTimeout("lock is held by another process") from None
+                time.sleep(LOCK_POLL_SECONDS)
+        yield
+    finally:
+        os.close(fd)
