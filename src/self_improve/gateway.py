@@ -300,3 +300,31 @@ def open_tty() -> TextIO:
     except OSError as exc:
         raise NoTerminalError(f"cannot open {TTY_PATH}: {exc.strerror or exc}") from exc
     return os.fdopen(fd, "r+")
+
+
+def user_name() -> str:
+    """The login name from the password database, never from ``$USER``."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_name
+    except KeyError as exc:
+        raise GatewayError("no password-database entry for the current user") from exc
+
+
+def stdin_is_tty() -> bool:
+    """Whether standard input is a terminal (used only to pick the default actor)."""
+    try:
+        return os.isatty(0)
+    except OSError:
+        return False
+
+
+def point_at_devnull(fd: int) -> None:
+    """Make ``fd`` write to the null device, so a broken standard stream (a full disk) cannot fail
+    again when the interpreter flushes it at exit. Best effort.
+    """
+    with contextlib.suppress(OSError):
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, fd)
+        finally:
+            os.close(null)

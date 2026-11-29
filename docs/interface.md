@@ -66,6 +66,8 @@ Untrusted or model-written text is never an argument: instructions are passed wi
 
 The envelope `code` is one of `internal` (1), `usage` (2), `config_invalid` (2), `not_found` (10, also "already in that state" with `details.state`), `vetoed` (11), `failed` (12), `needs_human` (13), `session_ended` (14 to 18), `refused` (20), `ambiguous` (21), `nothing_to_do` (22).
 
+`details.retryable` (exit 12 only) is `true` for the transient reasons `session_not_started`, `claude_session_error`, `runner_lost`, `write_failed`, `session_audit_error`, `crontab_unavailable` and `store_unwritable`, and `false` for every other exit 12 reason.
+
 One table gives every condition, its exit, its `code`, its `details.reason` and the proposal state that results:
 
 | Condition | Exit | `code` | `details.reason` | Proposal state |

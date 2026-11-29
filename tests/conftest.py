@@ -27,7 +27,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def isolated_environment(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
 ) -> Path:
-    """Point HOME, the XDG dirs and the gateway home at a private temp tree for every test."""
+    """Point HOME, the XDG dirs and the gateway (home, user name, terminal) at a private tree."""
     root = tmp_path_factory.mktemp("isolated")
     for name in list(os.environ):
         if name.startswith(_SCRUBBED_PREFIXES):
@@ -42,6 +42,8 @@ def isolated_environment(
     monkeypatch.setenv("XDG_CACHE_HOME", str(home / ".cache"))
     monkeypatch.setenv("TMPDIR", str(home / "tmp"))
     monkeypatch.setattr(gateway, "home_dir", lambda: str(home))
+    monkeypatch.setattr(gateway, "user_name", lambda: "tester")
+    monkeypatch.setattr(gateway, "stdin_is_tty", lambda: False)
     return home
 
 

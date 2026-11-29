@@ -105,6 +105,9 @@ From architecture §20 and the seed: *what is audited, when, output, how improve
 | Module | Responsibility |
 |---|---|
 | `cli.py` | argparse commands, global flags, exit-code mapping, JSON envelopes. |
+| `commands/cmd_<name>.py` | One module per command exporting `COMMAND` (arguments, gated flags, cross-flag checks, handler); a later issue edits only its own module. |
+| `errors.py` | The condition table (exit code, envelope `code`, reason, resulting state) and `CliError`. |
+| `idgrammar.py`, `actor.py`, `sigexit.py` | Argument grammars and id prefix resolution; actor derivation; signal exits 129, 130, 143. |
 | `config.py` | Load and validate config with ownership and symlink checks, drop-in merge (lists under `hooks` append), safety-key rules; the password-database home is read by one gateway function that tests patch. |
 | `store.py` | SQLite proposals, runs, intent rows, scanned retros, draft slots, leases, migrations. |
 | `retro.py` | Read and validate retros through `session-audit` (gateway). |
