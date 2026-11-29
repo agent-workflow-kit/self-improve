@@ -13,7 +13,10 @@ Pipeline of ``apply_pairs`` (the first failure wins, in this order):
 4. per ``new``: line endings, then characters, then the secret screen;
 5. apply, then the result checks: size cap (draft only), byte-order mark, line endings, final
    newline, the structured parse rule;
-6. at ``accept`` the stored ``post_sha256`` must equal the recomputed one.
+6. the bounded line count (``hunks.py``): the precheck of the pairs' line counts runs after step 3
+   and before step 4; after the parse check the changed-line cap (``ratio``, draft only) and the
+   rendered diff length and hunk line length (``diff_too_long``, draft and accept);
+7. at ``accept`` the stored ``post_sha256`` must equal the recomputed one.
 
 Positions are character offsets into the decoded target. UTF-8 is self-synchronizing, so
 applying the same splices to the bytes would give the same result; the text form is used so every
@@ -29,7 +32,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, NamedTuple
 
-from self_improve import parse, secrets
+from self_improve import hunks, parse, secrets
 
 BOM = "﻿"
 RULES = (
@@ -43,11 +46,13 @@ RULES = (
     "final_newline",
     "too_large",
     "post_mismatch",
+    "ratio",
+    "diff_too_long",
     secrets.RULE,
     "parse",
 )
-"""The rules this module can produce. ``ratio``, ``diff_too_long`` (TODO(#15)) and
-``frontmatter_key``, ``exec_or_import_line`` (TODO(#16)) are added by the issues that own them."""
+"""The rules this module can produce. ``frontmatter_key`` and ``exec_or_import_line``
+(TODO(#16)) are added by the issue that owns them."""
 
 TARGET_RULES = ("not_utf8", "nul_byte", "target_too_large", "bare_cr", "mixed_line_endings")
 """Why ``decode_target`` refuses a target (``refused_target`` details.rule at the call site)."""
@@ -76,17 +81,22 @@ class Pair(NamedTuple):
 
 @dataclass(frozen=True)
 class EditLimits:
-    """The three caps the engine reads (``limits.*`` of the config)."""
+    """The caps the engine reads (``limits.*`` and ``display.max_lines`` of the config)."""
 
     max_pairs: int = 20
     new_text_max_bytes: int = 65_536
     target_max_bytes: int = 262_144
+    max_changed_ratio: float = 0.30
+    """``limits.max_changed_ratio``: a number above 0 and at most 1."""
+    max_diff_lines: int = 600
+    """``display.max_lines``: the rendered diff may have at most this many lines."""
 
     def __post_init__(self) -> None:
-        for name in ("max_pairs", "new_text_max_bytes", "target_max_bytes"):
+        for name in ("max_pairs", "new_text_max_bytes", "target_max_bytes", "max_diff_lines"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
+        hunks.changed_line_cap(0, self.max_changed_ratio)  # validates the ratio
 
 
 class InvalidEdit(Exception):
@@ -136,8 +146,30 @@ class EditResult:
     post: bytes
     post_sha256: str
     spans: tuple[Span, ...]
+    diff: hunks.Diff = field(default_factory=lambda: hunks.Diff((), 0, 0, 0, 0))
+    """The bounded counts and unified hunks (``hunks.diff_spans``); also what #16 and #17 read."""
+    max_changed_lines: int = 0
+    """The effective changed-line cap: ``request.json.limits.max_changed_lines``."""
+    warnings: tuple[str, ...] = ()
+    """Closed warning names from this module: ``changed_share_above_half_cap``."""
     trust_key_changed: bool = False
     structured: parse.StructuredCheck = field(default_factory=lambda: parse.StructuredCheck(False))
+
+    @property
+    def changed_lines(self) -> int:
+        return self.diff.changed_lines
+
+    @property
+    def changed_ratio(self) -> float:
+        return self.diff.changed_ratio
+
+    @property
+    def hunks(self) -> tuple[hunks.Hunk, ...]:
+        return self.diff.hunks
+
+    @property
+    def diff_lines(self) -> int:
+        return self.diff.diff_lines
 
 
 # --- the target -------------------------------------------------------------------------------
@@ -304,8 +336,6 @@ def apply_pairs(
     """
     if mode not in ("draft", "accept"):
         raise ValueError(f"mode must be 'draft' or 'accept', got {mode!r}")
-    # TODO(#15): the precheck (diff_too_long on pair line counts) runs here, before any result
-    # check; the bounded changed-line counter (ratio) runs after the result checks below.
     items = [pair if isinstance(pair, Pair) else Pair(*pair) for pair in pairs]
     target = decode_target(pre, max_bytes=limits.target_max_bytes)
     _check_pairs(items, limits, mode)
@@ -320,6 +350,13 @@ def apply_pairs(
             raise InvalidEdit("overlap", "two pairs overlap in the target", i)
         previous_end = end
         spans.append(Span(start, end, items[i].new))
+
+    # the precheck runs before any character, ending or parse check and before any counting; the
+    # olds are located in the target by now and the news are capped, so this work is bounded
+    if not hunks.pairs_within_line_bounds(
+        [(target.text[s.start : s.end], s.new) for s in spans], limits.max_diff_lines
+    ):
+        raise InvalidEdit("diff_too_long", "the pairs hold more lines than the diff limit allows")
 
     for i, pair in enumerate(items):
         _check_new_line_ending(pair.new, target.ending, i)
@@ -344,7 +381,18 @@ def apply_pairs(
     )
     if structured.rule is not None:
         raise InvalidEdit(structured.rule, structured.detail)
-    # TODO(#15): the ratio rule and the diff length (diff_too_long) are checked here, from spans.
+    diff = hunks.diff_spans(target.text, spans)
+    cap = hunks.changed_line_cap(diff.pre_lines, limits.max_changed_ratio)
+    if mode == "draft" and diff.changed_lines > cap:
+        raise InvalidEdit("ratio", f"{diff.changed_lines} changed lines, the cap is {cap}")
+    # the diff length is checked at accept too (the caller reports it there as too_large)
+    if diff.diff_lines > limits.max_diff_lines:
+        raise InvalidEdit("diff_too_long", f"the rendered diff is over {limits.max_diff_lines} lines")
+    if diff.max_line_bytes > hunks.MAX_HUNK_LINE_BYTES:
+        raise InvalidEdit(
+            "diff_too_long", f"a hunk line is over {hunks.MAX_HUNK_LINE_BYTES} bytes"
+        )
+    warnings = ("changed_share_above_half_cap",) if 2 * diff.changed_lines > cap else ()
     # TODO(#16): the markdown line-form rule (frontmatter_key, exec_or_import_line) runs here.
 
     digest = hashlib.sha256(post).hexdigest()
@@ -354,6 +402,9 @@ def apply_pairs(
         post=post,
         post_sha256=digest,
         spans=tuple(spans),
+        diff=diff,
+        max_changed_lines=cap,
+        warnings=warnings,
         trust_key_changed=structured.trust_key_changed,
         structured=structured,
     )
