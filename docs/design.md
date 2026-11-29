@@ -117,7 +117,8 @@ From architecture §20 and the seed: *what is audited, when, output, how improve
 | `draft.py` | Preflight, launch plan check, staging, prompt templates (`prompts/draft.md`, `prompts/revise.md`), start/adopt, resume, outcome mapping, draft and edit recovery. |
 | `scan.py` | The scan loop, slots and budgets. |
 | `artifact.py` | Strict artifact reading and validation. |
-| `edit.py` | Pair rules, character rules, apply to bytes, result checks, the bounded changed-line count and hunks, the markdown line-form rule. |
+| `edit.py` | Pair rules, character rules, apply to bytes, result checks, the markdown line-form rule. |
+| `hunks.py` | The one bounded changed-line counter and the unified hunks (cap, ratio, diff length); everything that counts or renders changed lines uses it. |
 | `apply.py` | The write sequence, pre-image copies, `undo`, apply recovery by one hash decision. |
 | `render.py` | The review view, diff, injective escape. |
 | `audit.py`, `log.py` | `audit.jsonl` and `log.jsonl` writers. |

@@ -49,7 +49,7 @@ def apply_hunks(pre: str, diff: hunks.Diff) -> str:
     return "".join(out)
 
 
-def minimal_changed(a: list[str], b: list[str]) -> int:
+def minimal_changed(a: Sequence[str], b: Sequence[str]) -> int:
     """len(a) + len(b) - 2 * LCS: the minimal added + removed line count."""
     prev = [0] * (len(b) + 1)
     for x in a:
@@ -318,8 +318,13 @@ def test_precheck_boundaries() -> None:
 
 def test_span_preconditions_are_enforced() -> None:
     pre = "abc\n"
-    for bad in ([Span(2, 2, "x")], [Span(0, 99, "x")], [Span(-1, 1, "x")], [Span(2, 3, "x"), Span(0, 1, "y")],
-                [Span(0, 2, "x"), Span(1, 3, "y")]):  # fmt: skip
+    for bad in (
+        [Span(2, 2, "x")],
+        [Span(0, 99, "x")],
+        [Span(-1, 1, "x")],
+        [Span(2, 3, "x"), Span(0, 1, "y")],
+        [Span(0, 2, "x"), Span(1, 3, "y")],
+    ):
         with pytest.raises(ValueError):
             hunks.diff_spans(pre, bad)
 
@@ -380,13 +385,15 @@ def test_property_count_and_hunks_against_reference_minimal_diff(ending: str) ->
 
 
 def _region_bound(pre: str, spans: list[Span]) -> int:
-    """Pre lines of every group of consecutive touched lines, plus the same groups after the edit."""
+    """Pre lines of each group of consecutive touched lines, plus the same groups after the edit."""
     lines = pre.splitlines(keepends=True)
     bounds, pos = [], 0
     for line in lines:
         bounds.append((pos, pos + len(line)))
         pos += len(line)
-    touched = [i for i, (lo, hi) in enumerate(bounds) if any(s.start < hi and s.end > lo for s in spans)]
+    touched = [
+        i for i, (lo, hi) in enumerate(bounds) if any(s.start < hi and s.end > lo for s in spans)
+    ]
     groups: list[list[int]] = []
     for i in touched:
         if groups and groups[-1][-1] == i - 1:
@@ -654,7 +661,10 @@ def test_crlf_and_no_final_newline_through_the_engine() -> None:
 
 def test_engine_hunks_rebuild_post() -> None:
     pre = lines_file(60)
-    got = apply(pre, [("row 3\n", "THREE\n"), ("row 4\n", "FOUR\n"), ("row 30\n", ""), ("row 50\n", "A\nB\n")])
+    got = apply(
+        pre,
+        [("row 3\n", "THREE\n"), ("row 4\n", "FOUR\n"), ("row 30\n", ""), ("row 50\n", "A\nB\n")],
+    )
     assert apply_hunks(pre, got.diff) == got.post.decode()
     assert got.changed_lines == got.diff.changed_lines
 
@@ -679,8 +689,15 @@ def test_same_line_pairs_count_once_per_line() -> None:
 
 
 def test_edit_limits_validation() -> None:
-    for kw in ({"max_changed_ratio": 0}, {"max_changed_ratio": 1.1}, {"max_changed_ratio": True},
-               {"max_diff_lines": 0}, {"max_diff_lines": True}, {"max_changed_ratio": float("nan")}):  # fmt: skip
+    bad_kwargs = [
+        {"max_changed_ratio": 0},
+        {"max_changed_ratio": 1.1},
+        {"max_changed_ratio": True},
+        {"max_changed_ratio": float("nan")},
+        {"max_diff_lines": 0},
+        {"max_diff_lines": True},
+    ]
+    for kw in bad_kwargs:
         with pytest.raises(ValueError):
             EditLimits(**kw)  # type: ignore[arg-type]
 

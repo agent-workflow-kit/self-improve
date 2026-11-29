@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
+from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import accumulate
@@ -86,7 +87,9 @@ class Hunk:
         def rng(start: int, count: int) -> str:
             return str(start) if count == 1 else f"{start},{count}"
 
-        return f"@@ -{rng(self.old_start, self.old_count)} +{rng(self.new_start, self.new_count)} @@"
+        return (
+            f"@@ -{rng(self.old_start, self.old_count)} +{rng(self.new_start, self.new_count)} @@"
+        )
 
     def render_lines(self) -> list[str]:
         """The hunk as unified-diff lines: the header (no terminator), then each body line as its
@@ -148,7 +151,7 @@ def changed_line_cap(pre_lines: int, ratio: float) -> int:
     return max(MIN_CHANGED_LINES_CAP, math.floor(share))
 
 
-def pairs_within_line_bounds(pairs: list[tuple[str, str]] | tuple[tuple[str, str], ...], max_lines: int) -> bool:
+def pairs_within_line_bounds(pairs: Sequence[tuple[str, str]], max_lines: int) -> bool:
     """The precheck: every ``old`` and ``new`` has at most ``max_lines`` lines and all of them
     together at most ``2 * max_lines``. False means ``diff_too_long`` with no counting.
 
@@ -187,7 +190,7 @@ class _Region:
     spans: list[SpanLike]
 
 
-def _validate(pre: str, spans: list[SpanLike]) -> None:
+def _validate(pre: str, spans: Sequence[SpanLike]) -> None:
     previous_end = 0
     for s in spans:
         if not 0 <= s.start < s.end <= len(pre):
@@ -204,7 +207,8 @@ def _is_terminated(line: str) -> bool:
 def _post_region(pre: str, starts: list[int], region: _Region) -> list[str]:
     begin = starts[region.lo]
     stop = starts[region.hi] if region.hi < len(starts) else len(pre)
-    pieces, cursor = [], begin
+    pieces: list[str] = []
+    cursor = begin
     for s in region.spans:
         pieces += [pre[cursor : s.start], s.new]
         cursor = s.end
@@ -221,7 +225,7 @@ def _merge_into(regions: list[_Region], i: int) -> None:
 
 
 def _regions(
-    pre: str, spans: list[SpanLike], lines: list[str], starts: list[int]
+    pre: str, spans: Sequence[SpanLike], lines: list[str], starts: list[int]
 ) -> list[tuple[_Region, list[str]]]:
     """Whole-line regions with their post lines.
 
@@ -243,8 +247,10 @@ def _regions(
         r = regions[i]
         post = _post_region(pre, starts, r)
         last = post[-1] if post else ""
-        if r.hi < len(lines) and last and (
-            not _is_terminated(last) or (last.endswith("\r") and lines[r.hi].startswith("\n"))
+        if (
+            r.hi < len(lines)
+            and last
+            and (not _is_terminated(last) or (last.endswith("\r") and lines[r.hi].startswith("\n")))
         ):
             r.hi += 1
             _merge_into(regions, i)
@@ -261,7 +267,7 @@ def _regions(
     return out
 
 
-def _zones(pre: str, spans: list[SpanLike], lines: list[str], starts: list[int]) -> list[_Zone]:
+def _zones(pre: str, spans: Sequence[SpanLike], lines: list[str], starts: list[int]) -> list[_Zone]:
     zones = []
     for region, post in _regions(pre, spans, lines, starts):
         lo, hi = region.lo, region.hi
@@ -283,7 +289,7 @@ def _zones(pre: str, spans: list[SpanLike], lines: list[str], starts: list[int])
     return zones
 
 
-def diff_spans(pre: str, spans: list[SpanLike] | tuple[SpanLike, ...]) -> Diff:
+def diff_spans(pre: str, spans: Sequence[SpanLike]) -> Diff:
     """Count the changed lines and build the unified hunks for ``spans`` applied to ``pre``.
 
     ``spans`` must be non-empty character ranges inside ``pre``, in order and not overlapping
@@ -301,7 +307,6 @@ def diff_spans(pre: str, spans: list[SpanLike] | tuple[SpanLike, ...]) -> Diff:
     added = sum(len(z.added) for z in zones)
 
     hunks: list[Hunk] = []
-    max_bytes = 0
     delta = 0  # post line number minus pre line number at the current position
     i = 0
     while i < len(zones):
@@ -316,23 +321,18 @@ def diff_spans(pre: str, spans: list[SpanLike] | tuple[SpanLike, ...]) -> Diff:
         stop = min(len(lines), last.p1 + CONTEXT_LINES)
         body: list[HunkLine] = []
 
-        def put(kind: Kind, text: str, terminated: bool | None = None) -> None:
-            nonlocal max_bytes
-            max_bytes = max(max_bytes, len(text.encode("utf-8", "surrogatepass")))
-            body.append(HunkLine(kind, text, _is_terminated(text) if terminated is None else terminated))
-
         cursor = begin
         for z in group:
             for k in range(cursor, z.p0):
-                put(" ", lines[k], k < len(lines) - 1 or _is_terminated(lines[k]))
+                body.append(HunkLine(" ", lines[k], k < len(lines) - 1 or _is_terminated(lines[k])))
             for k in range(z.p0, z.p1):
-                put("-", lines[k], k < len(lines) - 1 or _is_terminated(lines[k]))
+                body.append(HunkLine("-", lines[k], k < len(lines) - 1 or _is_terminated(lines[k])))
             for n, text in enumerate(z.added):
                 last_post = z.p1 == len(lines) and n == len(z.added) - 1
-                put("+", text, (not last_post) or _is_terminated(text))
+                body.append(HunkLine("+", text, (not last_post) or _is_terminated(text)))
             cursor = z.p1
         for k in range(cursor, stop):
-            put(" ", lines[k], k < len(lines) - 1 or _is_terminated(lines[k]))
+            body.append(HunkLine(" ", lines[k], k < len(lines) - 1 or _is_terminated(lines[k])))
 
         group_removed = sum(z.p1 - z.p0 for z in group)
         group_added = sum(len(z.added) for z in group)
@@ -350,4 +350,7 @@ def diff_spans(pre: str, spans: list[SpanLike] | tuple[SpanLike, ...]) -> Diff:
         )
         delta += group_added - group_removed
         i = j + 1
-    return Diff(tuple(hunks), len(lines), removed, added, max_bytes)
+    longest = max(
+        (len(x.text.encode("utf-8", "surrogatepass")) for h in hunks for x in h.lines), default=0
+    )
+    return Diff(tuple(hunks), len(lines), removed, added, longest)

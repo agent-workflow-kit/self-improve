@@ -212,7 +212,9 @@ NEGATIVE_CASES: dict[str, Callable[[], str]] = {
     "final_newline": _final_newline_rule,  # unreachable through apply_pairs, see below
     "too_large": lambda: rule_of("a\n", [("a", "x" * 11)], limits=_TINY),
     "ratio": lambda: rule_of(_MANY, [(f"line{i:03d}\n", "") for i in range(10)]),
-    "diff_too_long": lambda: rule_of(_MANY, [("line001", "x")], limits=EditLimits(max_diff_lines=3)),
+    "diff_too_long": lambda: rule_of(
+        _MANY, [("line001", "x")], limits=EditLimits(max_diff_lines=3)
+    ),
     "post_mismatch": lambda: rule_of(
         "a\n", [("a", "c")], mode="accept", expected_post_sha256=_OK_HASH
     ),

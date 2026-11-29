@@ -387,11 +387,11 @@ def apply_pairs(
         raise InvalidEdit("ratio", f"{diff.changed_lines} changed lines, the cap is {cap}")
     # the diff length is checked at accept too (the caller reports it there as too_large)
     if diff.diff_lines > limits.max_diff_lines:
-        raise InvalidEdit("diff_too_long", f"the rendered diff is over {limits.max_diff_lines} lines")
-    if diff.max_line_bytes > hunks.MAX_HUNK_LINE_BYTES:
         raise InvalidEdit(
-            "diff_too_long", f"a hunk line is over {hunks.MAX_HUNK_LINE_BYTES} bytes"
+            "diff_too_long", f"the rendered diff is over {limits.max_diff_lines} lines"
         )
+    if diff.max_line_bytes > hunks.MAX_HUNK_LINE_BYTES:
+        raise InvalidEdit("diff_too_long", f"a hunk line is over {hunks.MAX_HUNK_LINE_BYTES} bytes")
     warnings = ("changed_share_above_half_cap",) if 2 * diff.changed_lines > cap else ()
     # TODO(#16): the markdown line-form rule (frontmatter_key, exec_or_import_line) runs here.
 
