@@ -43,7 +43,7 @@ RULES = (
     "final_newline",
     "too_large",
     "post_mismatch",
-    "contains_secret",
+    secrets.RULE,
     "parse",
 )
 """The rules this module can produce. ``ratio``, ``diff_too_long`` (TODO(#15)) and
@@ -248,7 +248,7 @@ def _screen(
             # text too long to screen: refused, never passed unscreened
             raise InvalidEdit("too_large", "new text is too long to screen", index) from None
         if hit is not None:
-            raise InvalidEdit("contains_secret", f"new matches a secret rule ({hit.kind})", index)
+            raise InvalidEdit(secrets.RULE, f"new matches a secret rule ({hit.kind})", index)
 
 
 # --- result checks ----------------------------------------------------------------------------

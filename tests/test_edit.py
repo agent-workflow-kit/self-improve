@@ -171,7 +171,13 @@ def _generated_rows() -> list[tuple[str, list[tuple[str, str]], str]]:
                 if old == "delta" and not final:
                     post = body.replace(old, new, 1)
                 rows.append((body, [(old, new)], post))
-            rows.append((body, [("alpha", "A"), ("gamma", "G")], body.replace("alpha", "A").replace("gamma", "G")))
+            rows.append(
+                (
+                    body,
+                    [("alpha", "A"), ("gamma", "G")],
+                    body.replace("alpha", "A").replace("gamma", "G"),
+                )
+            )
     return rows
 
 
@@ -348,7 +354,9 @@ def test_old_longer_than_target() -> None:
 def test_overlap_is_checked_in_target_order_not_pair_order() -> None:
     pre = "0123456789\n"
     assert rule_of(pre, [("567", "x"), ("2345", "y")]) == "overlap"
-    assert run(pre, [("567", "x"), ("234", "y")]).post == run(pre, [("234", "y"), ("567", "x")]).post
+    assert (
+        run(pre, [("567", "x"), ("234", "y")]).post == run(pre, [("234", "y"), ("567", "x")]).post
+    )
 
 
 def test_order_independence() -> None:
