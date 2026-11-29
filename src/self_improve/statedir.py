@@ -15,7 +15,7 @@ import hashlib
 import os
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -106,13 +106,49 @@ def check_file(path: Path) -> None:
         raise _unsafe("mode", path)
 
 
+def _state_root() -> Path:
+    try:
+        return gateway.state_dir()
+    except gateway.GatewayError as exc:
+        raise CliError(
+            "failed.store_unwritable",
+            "The home directory of the current user cannot be determined.",
+            retryable=False,
+        ) from exc
+
+
+def existing_state_dir() -> StateDir | None:
+    """Check the state directory without creating anything; ``None`` when it does not exist.
+
+    Used by read-only openers (``validate``). Subdirectories that are absent are skipped; any
+    that exist are checked like ``ensure_state_dir`` does.
+    """
+    root = _state_root()
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _unwritable(exc) from exc
+    check_dir(root, create=False)
+    for name in SUBDIRS:
+        try:
+            (root / name).lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise _unwritable(exc) from exc
+        check_dir(root / name, create=False)
+    return StateDir(root)
+
+
 def ensure_state_dir(*, create: bool = True) -> StateDir:
     """Create (when ``create``) and check the state directory and its subdirectories.
 
     The parents up to the home are created with default modes when missing. Raises
     ``CliError`` ``refused.state_unsafe`` (exit 20) or ``failed.store_unwritable`` (exit 12).
     """
-    root = gateway.state_dir()
+    root = _state_root()
     if create:
         try:
             root.parent.mkdir(parents=True, exist_ok=True)
@@ -126,7 +162,7 @@ def ensure_state_dir(*, create: bool = True) -> StateDir:
 
 def target_lock_name(normalized_path: str) -> str:
     """``<sha256 hex of the normalized path>.lock``: no path text reaches a file name."""
-    return hashlib.sha256(normalized_path.encode("utf-8", "surrogateescape")).hexdigest() + ".lock"
+    return hashlib.sha256(normalized_path.encode("utf-8", "surrogatepass")).hexdigest() + ".lock"
 
 
 @contextmanager
@@ -141,9 +177,9 @@ def target_lock(
     for the write, never while waiting for a person.
     """
     path = state.locks / target_lock_name(normalized_path)
+    stack = ExitStack()
     try:
-        with gateway.file_lock(path, timeout=timeout):
-            yield
+        stack.enter_context(gateway.file_lock(path, timeout=timeout))
     except gateway.LockTimeout:
         raise CliError(
             "refused.already_running", "Another process holds the target's lock."
@@ -152,3 +188,6 @@ def target_lock(
         raise _unsafe("lock_file", path) from exc
     except OSError as exc:
         raise _unwritable(exc) from exc
+    # Only acquisition errors are translated; whatever the caller's block raises passes through.
+    with stack:
+        yield

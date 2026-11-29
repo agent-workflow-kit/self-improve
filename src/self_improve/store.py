@@ -17,12 +17,16 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, overload
+from urllib.parse import quote
 
 from . import gateway, statedir
 from .errors import CliError
+
+if TYPE_CHECKING:
+    from .leases import Lease
 
 BUSY_TIMEOUT_MS = 5000
 DB_NAME = "state.db"
@@ -44,6 +48,42 @@ def parse_ts(text: str) -> datetime:
     from datetime import UTC
 
     return datetime.strptime(text, TS_FORMAT).replace(tzinfo=UTC)
+
+
+# --- Lease liveness (one rule, shared by leases.py and cas_proposal) --------------------------
+
+EXPIRY_SECONDS = 120
+SKEW_SECONDS = 5
+
+
+def holder_alive(holder_pid: int, holder_start: str) -> bool:
+    """Whether the same process (pid and start token) still exists.
+
+    A holder whose start token could not be read when it took the lease (stored empty) counts
+    as alive while its pid exists, which is the conservative answer.
+    """
+    current = gateway.process_start_token(holder_pid)
+    if current is None:
+        return False
+    return holder_start == "" or holder_start == current
+
+
+def lease_is_live(expires_at: str, holder_pid: int, holder_start: str, now: datetime) -> bool:
+    """The one liveness rule for a lease row.
+
+    Expired (or an unparsable expiry) is not live. Up to ``EXPIRY_SECONDS + SKEW_SECONDS``
+    ahead is live. Further ahead is impossible for a normal renewal (the clock was set back), so
+    it is live only while its holder process still exists.
+    """
+    try:
+        expiry = parse_ts(expires_at)
+    except (ValueError, TypeError):
+        return False
+    if expiry <= now:
+        return False
+    if expiry - now > timedelta(seconds=EXPIRY_SECONDS + SKEW_SECONDS):
+        return holder_alive(holder_pid, holder_start)
+    return True
 
 
 # --- Migrations -------------------------------------------------------------------------------
@@ -166,8 +206,9 @@ def _migrate_1(conn: sqlite3.Connection) -> None:
 
 
 MIGRATIONS: tuple[Migration, ...] = (Migration(1, "initial schema", _migrate_1),)
-"""Append only. TODO(#7, #18, #19, #26, #28, #32, #34, #35, #37, #38): each owns at most one
-numbered migration here for the columns or tables it needs."""
+"""Append only. TODO(#18, #19, #26, #28, #32, #34, #35, #37, #38): each owns at most one
+numbered migration here for the columns or tables it needs. #7 (audit pairs and the hash-only
+log) writes files, not state.db, and owns none."""
 
 
 def latest_version(migrations: Sequence[Migration] = MIGRATIONS) -> int:
@@ -189,17 +230,26 @@ def _schema(conn: sqlite3.Connection) -> dict[str, set[str]]:
     return {t: {r[1] for r in conn.execute(f'PRAGMA table_info("{t}")')} for t in tables}
 
 
+def _unrecognized(message: str) -> CliError:
+    return CliError("failed.store_unwritable", message, retryable=False)
+
+
 def _read_version(conn: sqlite3.Connection) -> int:
-    """The stored schema version; 0 for a database with no tables at all."""
+    """The stored schema version; 0 for a database with no tables at all.
+
+    A database with tables but no ``meta`` table, no version row, or a version that is not a
+    positive decimal number is unrecognized: permanent (not retryable) and never migrated.
+    """
     schema = _schema(conn)
     if not schema:
         return 0
     if "meta" not in schema:
-        raise CliError("failed.store_unwritable", "The state store is not recognized.")
+        raise _unrecognized("The state store is not recognized.")
     row = conn.execute("SELECT value FROM meta WHERE key = ?", (VERSION_KEY,)).fetchone()
-    if row is None or not re.fullmatch(r"[0-9]{1,9}", str(row[0])):
-        raise CliError("failed.store_unwritable", "The state store has no valid schema version.")
-    return int(row[0])
+    text = str(row[0]) if row is not None else ""
+    if not re.fullmatch(r"[0-9]+", text) or int(text) == 0:
+        raise _unrecognized("The state store has no valid schema version.")
+    return int(text)
 
 
 def _migrate(conn: sqlite3.Connection, migrations: Sequence[Migration]) -> int:
@@ -249,7 +299,16 @@ def unwritable(exc: sqlite3.Error | OSError) -> CliError:
 class Store:
     """An open ``state.db`` connection (autocommit; transactions are explicit)."""
 
-    def __init__(self, conn: sqlite3.Connection, path: Path, version: int, newer: bool) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        path: Path,
+        version: int,
+        newer: bool,
+        read_only: bool = False,
+    ) -> None:
+        self.read_only = read_only
+        """True for a store opened with ``read_only``: never migrated, never written."""
         self.conn = conn
         self.path = path
         self.version = version
@@ -269,12 +328,17 @@ class Store:
     def write(self) -> Iterator[sqlite3.Connection]:
         """``BEGIN IMMEDIATE`` ... commit; roll back on any exception.
 
-        SQLite failures become ``CliError`` ``failed.store_unwritable``; a ``CliError`` or any
+        SQLite operational and database failures (busy, locked, full, I/O, corrupt) become
+        ``CliError`` ``failed.store_unwritable``; a ``CliError``, an ``IntegrityError`` or any
         other exception raised by the body rolls back and propagates unchanged. No lock or
         lease may be held across a wait for a person, so keep the body short.
         """
         if self.newer:
             raise CliError("refused.store_newer")
+        if self.read_only:
+            raise CliError(
+                "failed.store_unwritable", "The state store was opened read-only.", retryable=False
+            )
         if self.conn.in_transaction:
             raise RuntimeError("write() cannot be nested")
         try:
@@ -284,7 +348,10 @@ class Store:
         try:
             yield self.conn
             self.conn.execute("COMMIT")
-        except sqlite3.Error as exc:
+        except sqlite3.IntegrityError:
+            self._rollback()  # a constraint violation is a caller bug, not an unwritable store
+            raise
+        except (sqlite3.OperationalError, sqlite3.DatabaseError) as exc:
             self._rollback()
             raise unwritable(exc) from exc
         except BaseException:
@@ -312,20 +379,51 @@ class Store:
             raise unwritable(exc) from exc
 
 
+def _check_sidecars(path: Path) -> None:
+    for suffix in ("-wal", "-shm"):
+        side = path.with_name(path.name + suffix)
+        if side.exists() or side.is_symlink():
+            statedir.check_file(side)
+
+
+@overload
+def open_store(
+    *,
+    tolerate_newer: bool = ...,
+    migrations: Sequence[Migration] = ...,
+    state: statedir.StateDir | None = ...,
+    read_only: Literal[False] = ...,
+) -> Store: ...
+@overload
+def open_store(
+    *,
+    tolerate_newer: bool = ...,
+    migrations: Sequence[Migration] = ...,
+    state: statedir.StateDir | None = ...,
+    read_only: bool,
+) -> Store | None: ...
 def open_store(
     *,
     tolerate_newer: bool = False,
     migrations: Sequence[Migration] = MIGRATIONS,
     state: statedir.StateDir | None = None,
-) -> Store:
+    read_only: bool = False,
+) -> Store | None:
     """Check the state directory, open ``state.db`` and migrate it to the latest version.
 
     Exit 20 ``state_unsafe`` for an unsafe directory or file; exit 20 ``store_newer`` for a
     database written by a newer version, unless ``tolerate_newer`` (``validate``), which
     returns a read-only store with ``newer`` set and changes nothing; exit 12 ``store_unwritable``
     for any SQLite or OS failure.
+
+    ``read_only`` (``validate``) creates no directory or file, writes no pragma and never
+    migrates: it returns ``None`` when the state directory or ``state.db`` does not exist, still
+    runs the safety checks on what exists, and returns a store whose ``write()`` refuses (an
+    older database keeps its older ``version``).
     """
     _check_migrations(migrations)
+    if read_only:
+        return _open_read_only(tolerate_newer, migrations, state)
     state = state or statedir.ensure_state_dir()
     path = state.db_path
     try:
@@ -333,6 +431,7 @@ def open_store(
     except OSError as exc:
         raise unwritable(exc) from exc
     statedir.check_file(path)
+    _check_sidecars(path)  # before the first connect: a bad sidecar must not be written through
     try:
         conn = sqlite3.connect(
             str(path), timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None, check_same_thread=True
@@ -354,11 +453,50 @@ def open_store(
         conn.execute("PRAGMA synchronous = FULL")
         conn.execute("PRAGMA foreign_keys = ON")
         version = _migrate(conn, migrations)
-        for suffix in ("-wal", "-shm"):
-            side = path.with_name(path.name + suffix)
-            if side.exists() or side.is_symlink():
-                statedir.check_file(side)
+        _check_sidecars(path)
         return Store(conn, path, version, newer=False)
+    except sqlite3.Error as exc:
+        conn.close()
+        raise unwritable(exc) from exc
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _open_read_only(
+    tolerate_newer: bool, migrations: Sequence[Migration], state: statedir.StateDir | None
+) -> Store | None:
+    state = state or statedir.existing_state_dir()
+    if state is None:
+        return None
+    path = state.db_path
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise unwritable(exc) from exc
+    statedir.check_file(path)
+    _check_sidecars(path)
+    try:
+        conn = sqlite3.connect(
+            f"file:{quote(str(path))}?mode=ro",
+            uri=True,
+            timeout=BUSY_TIMEOUT_MS / 1000,
+            isolation_level=None,
+            check_same_thread=True,
+        )
+    except sqlite3.Error as exc:
+        raise unwritable(exc) from exc
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+        conn.execute("PRAGMA query_only = ON")
+        version = _read_version(conn)
+        newer = version > latest_version(migrations)
+        if newer and not tolerate_newer:
+            raise CliError("refused.store_newer")
+        _check_sidecars(path)
+        return Store(conn, path, version, newer=newer, read_only=True)
     except sqlite3.Error as exc:
         conn.close()
         raise unwritable(exc) from exc
@@ -385,55 +523,75 @@ def cas_proposal(
     expected: str | Sequence[str],
     values: Mapping[str, Any],
     lease_free: bool = False,
+    lease: Lease | None = None,
     now: datetime | None = None,
 ) -> None:
     """``UPDATE proposals SET ... WHERE id = ? AND state IN (expected)`` or raise exit 20.
 
     ``tx`` is the connection inside ``Store.write()``. ``values`` are the new column values
-    (column names are checked; values are bound parameters). With ``lease_free=True`` (a writer
-    that does not hold the proposal's lease: supersede, expiry, prune cleanup, ``reject``) the
-    condition also requires no ``applies`` row and no live lease on the proposal.
+    (every key must be a column of ``proposals`` other than ``id``; values are bound
+    parameters). With ``lease_free=True`` (a writer that does not hold the proposal's lease:
+    supersede, expiry, prune cleanup, ``reject``) the condition also requires no ``applies`` row
+    and no live lease on the proposal. With ``lease`` (the holder's token) the write is fenced:
+    the proposal's lease row must still carry that token and be live.
+
+    Liveness is the single rule of ``lease_is_live`` (shared with ``leases.acquire``), evaluated
+    inside this transaction: an expired or unparsable expiry is free; an expiry implausibly far
+    ahead counts only while its holder process exists.
 
     Zero rows updated raises ``CliError``: ``not_found`` (exit 10) when the proposal does not
-    exist; for a lease-free writer ``already_running`` when an ``applies`` row or a live lease
-    exists; otherwise ``not_ready`` with ``details.state`` (the current state) and
-    ``details.expected``. A lease still counts as live while its expiry is in the future, even
-    an implausibly far one (a clock set back): this errs toward refusing.
+    exist; ``already_running`` for a lease-free writer blocked by an ``applies`` row or a live
+    lease, or for a fenced writer that lost its lease; otherwise ``not_ready`` with
+    ``details.state`` (the current state) and ``details.expected``.
     """
     if not tx.in_transaction:
         raise RuntimeError("cas_proposal needs the transaction of Store.write()")
+    if lease_free and lease is not None:
+        raise ValueError("lease_free and lease are mutually exclusive")
     states = [expected] if isinstance(expected, str) else list(expected)
     if not states or not values:
         raise ValueError("expected states and values are required")
     _idents(list(values))
-    moment = format_ts(now or gateway.now())
+    columns = {r[1] for r in tx.execute("PRAGMA table_info(proposals)")}
+    for col in values:
+        if col == "id" or col not in columns:
+            raise ValueError(f"cannot set column {col!r} of proposals")
+    when = now or gateway.now()
+    lease_row = tx.execute(
+        "SELECT token, expires_at, holder_pid, holder_start FROM leases WHERE object_id = ?",
+        (proposal_id,),
+    ).fetchone()
+    live = False
+    token = None
+    if lease_row is not None:
+        token = lease_row[0]
+        live = lease_is_live(lease_row[1], lease_row[2], lease_row[3], when)
+    lease_blocked = lease_free and live
+    fenced_out = lease is not None and not (live and token == lease.token)
     sets = ", ".join(f"{col} = ?" for col in values)
     marks = ", ".join("?" for _ in states)
     sql = f"UPDATE proposals SET {sets} WHERE id = ? AND state IN ({marks})"
     params: list[Any] = [*values.values(), proposal_id, *states]
     if lease_free:
-        sql += (
-            " AND NOT EXISTS (SELECT 1 FROM applies WHERE proposal_id = proposals.id)"
-            " AND NOT EXISTS (SELECT 1 FROM leases WHERE object_id = proposals.id"
-            " AND expires_at > ?)"
-        )
-        params.append(moment)
-    try:
-        updated = tx.execute(sql, params).rowcount
-    except sqlite3.Error as exc:
-        raise unwritable(exc) from exc
+        sql += " AND NOT EXISTS (SELECT 1 FROM applies WHERE proposal_id = proposals.id)"
+    updated = 0
+    if not (lease_blocked or fenced_out):
+        try:
+            updated = tx.execute(sql, params).rowcount
+        except sqlite3.Error as exc:
+            raise unwritable(exc) from exc
     if updated == 1:
         return
     row = tx.execute("SELECT state FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
     if row is None:
         raise CliError("not_found")
+    if fenced_out or lease_blocked:
+        raise CliError("refused.already_running")
     if lease_free:
-        busy = tx.execute(
-            "SELECT EXISTS (SELECT 1 FROM applies WHERE proposal_id = ?) "
-            "OR EXISTS (SELECT 1 FROM leases WHERE object_id = ? AND expires_at > ?)",
-            (proposal_id, proposal_id, moment),
+        has_applies = tx.execute(
+            "SELECT EXISTS (SELECT 1 FROM applies WHERE proposal_id = ?)", (proposal_id,)
         ).fetchone()[0]
-        if busy:
+        if has_applies:
             raise CliError("refused.already_running")
     raise CliError(
         "refused.not_ready", state=row[0], expected=states[0] if len(states) == 1 else states

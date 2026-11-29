@@ -129,8 +129,9 @@ def test_clock_set_back_far_lease_dies_with_holder(
     monkeypatch.setattr(gateway, "process_start_token", lambda p: "s1")
     leases.acquire(db, "p1")
     clock.advance(-3600)  # the clock jumped back an hour: expiry is now ~1 h away
-    with pytest.raises(CliError):  # holder (pid 31337, "s1") still alive: still blocks
+    with pytest.raises(CliError) as exc:  # holder (pid 31337, "s1") still alive: still blocks
         leases.acquire(db, "p1")
+    assert reason(exc) == "already_running"
     monkeypatch.setattr(gateway, "process_start_token", lambda p: None)  # holder gone
     leases.acquire(db, "p1")
 
@@ -280,3 +281,9 @@ def test_target_lock_blocks_across_processes(isolated_environment: Path) -> None
         capture_output=True, text=True, timeout=60, check=False,
     )  # fmt: skip
     assert out.stdout.strip() == "locked"
+
+
+def test_acquire_rejects_empty_and_unencodable_object_ids(db: store.Store) -> None:
+    for bad in ("", "a\udc80b"):
+        with pytest.raises(ValueError):
+            leases.acquire(db, bad)

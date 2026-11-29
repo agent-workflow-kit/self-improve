@@ -12,7 +12,9 @@ Clocks: expiry is wall-clock UTC text, because the row is shared between process
 forward can expire a live lease early; its holder then finds ``renew`` returning ``None`` and
 must stop. A clock set back leaves a lease that expires "too far" ahead; a lease more than
 ``EXPIRY_SECONDS + SKEW_SECONDS`` ahead is impossible for a normal renewal, so it counts as live
-only while its holder process (pid and start token) still exists.
+only while its holder process (pid and start token) still exists. That rule is
+``store.lease_is_live``, shared by ``acquire``, ``is_live`` and ``store.cas_proposal``; an
+unparsable expiry counts as expired.
 
 Never hold a lease while waiting for a person.
 """
@@ -24,13 +26,14 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from . import gateway
+from . import gateway, store
 from .errors import CliError
-from .store import Store, format_ts, parse_ts
+from .store import Store, format_ts, lease_is_live
 
 RENEW_SECONDS = 30
-EXPIRY_SECONDS = 120
-SKEW_SECONDS = 5
+EXPIRY_SECONDS = store.EXPIRY_SECONDS
+SKEW_SECONDS = store.SKEW_SECONDS
+holder_alive = store.holder_alive
 
 
 @dataclass(frozen=True)
@@ -44,34 +47,13 @@ class Lease:
     expires_at: datetime
 
 
-def holder_alive(holder_pid: int, holder_start: str) -> bool:
-    """Whether the same process (pid and start token) still exists.
-
-    A holder whose start token could not be read when it took the lease (stored empty) counts
-    as alive while its pid exists, which is the conservative answer.
-    """
-    current = gateway.process_start_token(holder_pid)
-    if current is None:
-        return False
-    return holder_start == "" or holder_start == current
-
-
-def _is_live(expires_at: str, holder_pid: int, holder_start: str, now: datetime) -> bool:
-    expiry = parse_ts(expires_at)
-    if expiry <= now:
-        return False
-    if expiry - now > timedelta(seconds=EXPIRY_SECONDS + SKEW_SECONDS):
-        return holder_alive(holder_pid, holder_start)
-    return True
-
-
 def is_live(store: Store, object_id: str) -> bool:
     """Whether ``object_id`` has a live lease (a read; races with takeover are expected)."""
     row = store.conn.execute(
         "SELECT expires_at, holder_pid, holder_start FROM leases WHERE object_id = ?",
         (object_id,),
     ).fetchone()
-    return row is not None and _is_live(row[0], row[1], row[2], gateway.now())
+    return row is not None and lease_is_live(row[0], row[1], row[2], gateway.now())
 
 
 def acquire(store: Store, object_id: str) -> Lease:
@@ -80,6 +62,12 @@ def acquire(store: Store, object_id: str) -> Lease:
     Creates the row, or takes over an expired one by compare-and-set on its old token. A live
     lease blocks, including one held by this very process.
     """
+    if not object_id:
+        raise ValueError("object_id must not be empty")
+    try:
+        object_id.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("object_id must be valid text (no lone surrogates)") from None
     pid = gateway.getpid()
     start = gateway.process_start_token(pid) or ""
     token = secrets.token_hex(16)
@@ -100,7 +88,7 @@ def acquire(store: Store, object_id: str) -> Lease:
             except sqlite3.IntegrityError:
                 raise CliError("refused.already_running") from None
         else:
-            if _is_live(row[1], row[2], row[3], now):
+            if lease_is_live(row[1], row[2], row[3], now):
                 raise CliError("refused.already_running")
             taken = tx.execute(
                 "UPDATE leases SET token = ?, holder_pid = ?, holder_start = ?, started_at = ?,"
