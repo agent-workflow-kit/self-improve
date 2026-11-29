@@ -665,7 +665,8 @@ def test_promotion_supersedes_only_documented_rows(db: store.Store) -> None:
     for pid, state in (("sp-1aaaaaaa", "ready"), ("sp-2aaaaaaa", "no_change"),
                        ("sp-3aaaaaaa", "failed"), ("sp-4aaaaaaa", "stale")):  # fmt: skip
         raw(db, pid, state, target=A, created=T0 - timedelta(hours=1))
-    raw(db, "sp-5aaaaaaa", "unresolved")  # the candidate's unresolved row
+    # the candidate's unresolved row
+    raw(db, "sp-5aaaaaaa", "unresolved", created=T0 - timedelta(hours=1))
     raw(db, "sp-6aaaaaaa", "ready", target=B)  # other target: untouched
     raw(db, "sp-7aaaaaaa", "ready", target=A, retro="ra-bbbbbbbb")  # other retro: untouched
     raw(db, "sp-8aaaaaaa", "ready", target=A, cand="c2")  # other candidate: untouched
@@ -696,9 +697,10 @@ def test_promotion_supersedes_only_documented_rows(db: store.Store) -> None:
 
 
 def test_promotion_skips_live_lease_and_applies_rows(db: store.Store, clock: Clock) -> None:
-    raw(db, "sp-1aaaaaaa", "ready", target=A)
-    raw(db, "sp-2aaaaaaa", "ready", target=A)
-    raw(db, "sp-3aaaaaaa", "ready", target=A)
+    old = T0 - timedelta(hours=1)  # older than the promoted row (the clock is T0)
+    raw(db, "sp-1aaaaaaa", "ready", target=A, created=old)
+    raw(db, "sp-2aaaaaaa", "ready", target=A, created=old)
+    raw(db, "sp-3aaaaaaa", "ready", target=A, created=old)
     leases.acquire(db, "sp-1aaaaaaa")  # an edit run holds it
     with db.write() as tx:
         tx.execute(
@@ -1349,7 +1351,7 @@ def test_tampered_columns_are_a_corrupt_store(db: store.Store, column: str, valu
 
 
 def test_promotion_also_happens_when_an_again_row_reaches_ready_by_edit(db: store.Store) -> None:
-    raw(db, "sp-1aaaaaaa", "ready", target=A)
+    raw(db, "sp-1aaaaaaa", "ready", target=A, created=T0 - timedelta(hours=1))
     out = _again_draft(db)
     with db.write() as tx:
         res = proposals.transition(tx, out.proposal.id, "draft_no_change", lease=out.lease)
@@ -1395,3 +1397,36 @@ def test_insert_retries_only_a_primary_key_collision(
     with pytest.raises(sqlite3.IntegrityError):
         run_propose(db, candidate_id="c5")
     assert len(calls) == 1  # not retried
+
+
+def test_editing_an_older_again_row_ready_supersedes_nothing_newer(db: store.Store) -> None:
+    raw(db, "sp-1aaaaaaa", "ready", target=A, again=1)
+    with db.write() as tx:
+        tx.execute("UPDATE proposals SET state = 'no_change' WHERE id = 'sp-1aaaaaaa'")
+    raw(db, "sp-2aaaaaaa", "no_change", target=A, created=T0 + timedelta(minutes=5))
+    raw(db, "sp-3aaaaaaa", "failed", target=A, created=T0 + timedelta(minutes=6))
+    lease = leases.acquire(db, "sp-1aaaaaaa")
+    with db.write() as tx:
+        res = proposals.transition(tx, "sp-1aaaaaaa", "revise_ready", lease=lease)
+    assert res.superseded == ()
+    assert state_of(db, "sp-2aaaaaaa") == "no_change" and state_of(db, "sp-3aaaaaaa") == "failed"
+
+
+def test_promotion_ties_on_created_at_are_broken_by_id(db: store.Store) -> None:
+    raw(db, "sp-1aaaaaaa", "ready", target=A)
+    raw(db, "sp-3aaaaaaa", "ready", target=A)
+    raw(db, "sp-2aaaaaaa", "no_change", target=A, again=1)
+    lease = leases.acquire(db, "sp-2aaaaaaa")
+    with db.write() as tx:
+        res = proposals.transition(tx, "sp-2aaaaaaa", "revise_ready", lease=lease)
+    assert res.superseded == ("sp-1aaaaaaa",)
+    assert state_of(db, "sp-3aaaaaaa") == "ready"
+
+
+def test_accept_refused_forces_the_refused_tier(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "ready")
+    for fields in ({"refusal": REFUSAL}, {"tier": "ordinary", "refusal": REFUSAL}):
+        with pytest.raises(ValueError), db.write() as tx:
+            proposals.transition(tx, "sp-aaaaaaaa", "accept_refused", reason="refused_target",
+                                 fields=fields)  # fmt: skip
+    assert state_of(db, "sp-aaaaaaaa") == "ready"

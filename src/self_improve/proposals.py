@@ -254,7 +254,11 @@ RISKS = ("high", "medium")
 
 
 def _check_columns(given: Mapping[str, object]) -> None:
-    """Closed sets and shapes of the columns a caller may hand to a transition."""
+    """Closed sets and shapes of the columns a caller may hand to a transition.
+
+    Text that cannot be encoded (a lone surrogate) raises ``ValueError`` here; the caller must
+    validate model text before the transition.
+    """
     for key, value in given.items():
         if isinstance(value, str):
             _text(value, key)
@@ -531,7 +535,9 @@ def transition(
     ``fields`` are payload columns (``revision``, ``outcome``, ``post_sha256``, ...); the state,
     the reason, the timestamps and the dedupe key are set only here. Programmer errors (an
     unknown event, a wrong lease argument, a reason outside the event's closed set, a column
-    not allowed for the event) raise ``ValueError`` before anything is written.
+    not allowed for the event) raise ``ValueError`` before anything is written. Text columns
+    that cannot be encoded (a lone surrogate) are rejected the same way, so the caller must
+    validate model text first (as ``artifact_invalid``) before it calls this.
     """
     spec = EVENTS.get(event)
     if spec is None:
@@ -554,6 +560,8 @@ def transition(
     _check_columns(given)
     if spec.to != "ready" and given.get("plan_sha256") is not None:
         raise ValueError("plan_sha256 belongs to a ready proposal only")
+    if event == "accept_refused" and given.get("tier") != "refused":
+        raise ValueError("accept_refused sets tier to refused")
     if spec.to == "refused":
         given["refusal"] = check_refusal(given.get("refusal"))
     if spec.sets_target and (
@@ -603,21 +611,22 @@ def _promote(tx: sqlite3.Connection, proposal_id: str, when: datetime) -> tuple[
     """Promotion of an ``--again`` row to ``ready``, in the transaction of the state write.
 
     Runs when the row reaches ``ready`` by a draft or by an edit (``PROMOTING``). Supersedes the
-    same-key rows and the candidate's ``unresolved`` rows in an open or failed state, skipping
+    OLDER (``created_at``, then id, as in the newest tie-break) same-key rows and the candidate's
+    ``unresolved`` rows in an open or failed state, never a newer one, skipping
     any with a live lease or an ``applies`` row. (Reaching ``no_change`` never calls it.)
     """
     row = tx.execute(
-        "SELECT retro_id, candidate_id, target_path, again FROM proposals WHERE id = ?",
+        "SELECT retro_id, candidate_id, target_path, again, created_at FROM proposals WHERE id = ?",
         (proposal_id,),
     ).fetchone()
     if row is None or not row[3]:
         return ()
     keys = (dedupe_key(row[0], row[1], row[2]), dedupe_key(row[0], row[1], None))
     found = tx.execute(
-        "SELECT id FROM proposals WHERE id != ? AND dedupe_key IN (?, ?) AND state IN ("
+        "SELECT id FROM proposals WHERE dedupe_key IN (?, ?) AND state IN ("
         + _marks(len(_SUPERSEDABLE))
-        + ") ORDER BY id",
-        (proposal_id, *keys, *_SUPERSEDABLE),
+        + ") AND (created_at < ? OR (created_at = ? AND id < ?)) ORDER BY id",
+        (*keys, *_SUPERSEDABLE, row[4], row[4], proposal_id),
     ).fetchall()
     done = []
     for (qid,) in found:
