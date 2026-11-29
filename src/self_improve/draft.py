@@ -756,8 +756,8 @@ class _Placeholders:
             os.chmod(self.directory, 0o700)  # a restrictive umask may have removed owner bits
             for name in names:
                 path = os.path.join(self.directory, name)
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                os.close(fd)
+                if not gateway.create_private_file(Path(path)):
+                    raise FileExistsError(path)
                 self.files.append(path)
         except BaseException:
             self.close()
