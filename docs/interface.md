@@ -74,7 +74,7 @@ One table gives every condition, its exit, its `code`, its `details.reason` and 
 |---|---|---|---|---|
 | Malformed flag, id, `--candidate`, `--model`, path or `--context-file`; a `--skill` other than the bundled or the configured one (`field: --skill`); `--yes` without `--expect-plan` (`field: --expect-plan`); `--yes`, `--actor` or `--decision-id` on a command that does not take it; `--config` where it is not accepted (`field: --config`); a bad `--scan-every` or `--env-file`; `scan --limit` outside 1 to 100 | 2 | `usage` | none (`details.field`) | unchanged |
 | `--mode interactive` | 2 | `usage` | `mode_unsupported` | unchanged |
-| Invalid config, or a safety key out of range (`retention.backups` below 7d, a custom `draft.skill` without `draft.skill_marker`), a `draft.model` outside its pattern, `async: true` on a `pre-*` hook | 2 | `config_invalid` | `config_invalid` (`details.field`) | unchanged |
+| Invalid config, or a safety key out of range (`retention.backups` below 7d, a custom `draft.skill` without `draft.skill_marker`), a `draft.model` outside its pattern, an `async` key on a `pre-*` hook | 2 | `config_invalid` | `config_invalid` (`details.field`) | unchanged |
 | Retro, candidate or proposal not found; `propose` for a deleted retro | 10 | `not_found` | none | unchanged |
 | Already in that state: `reject` of `rejected`, `undo` of `undone`, `accept` of `applied` or `undone` | 10 | `not_found` | none (`details.state`) | unchanged |
 | A hook vetoed | 11 | `vetoed` | `hook_vetoed` | `pre-draft` on a first draft: `failed` (`hook_vetoed`); otherwise unchanged |

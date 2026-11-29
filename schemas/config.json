@@ -421,7 +421,7 @@
               "cmd"
             ],
             "additionalProperties": false,
-            "description": "A pre-* hook cannot be async."
+            "description": "A pre-* hook takes no async key, true or false."
           },
           "maxItems": 32,
           "default": []
@@ -446,7 +446,7 @@
               "cmd"
             ],
             "additionalProperties": false,
-            "description": "A pre-* hook cannot be async."
+            "description": "A pre-* hook takes no async key, true or false."
           },
           "maxItems": 32,
           "default": []
