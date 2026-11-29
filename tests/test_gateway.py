@@ -169,15 +169,15 @@ def test_a_group_kill_escalates_to_sigkill_when_sigterm_is_ignored() -> None:
 
 
 def test_the_escalation_works_without_os_waitid(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delattr(os, "waitid")
+    monkeypatch.delattr(os, "waitid", raising=False)
     r = gateway.run(py(ESCALATE), timeout=60, max_output=50_000, grace=0.2)
     assert r.truncated and r.returncode == -signal.SIGKILL
 
 
-def test_without_os_waitid_a_leader_that_dies_on_sigterm_is_not_signalled_again(
+def test_without_os_waitid_the_group_gets_sigterm_then_sigkill_even_if_the_leader_dies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delattr(os, "waitid")
+    monkeypatch.delattr(os, "waitid", raising=False)
     sent: list[int] = []
     real = gateway._signal_group
 
@@ -187,9 +187,10 @@ def test_without_os_waitid_a_leader_that_dies_on_sigterm_is_not_signalled_again(
 
     monkeypatch.setattr(gateway, "_signal_group", spy)
     code = "import sys\nwhile True:\n    sys.stdout.write('x' * 4096); sys.stdout.flush()"
-    r = gateway.run(py(code), timeout=60, max_output=10_000, grace=30)
+    r = gateway.run(py(code), timeout=60, max_output=10_000, grace=0.3)
     assert r.truncated and r.returncode == -signal.SIGTERM
-    assert sent == [signal.SIGTERM]  # reaped by the poll: no SIGKILL to a group id we lost
+    # the leader is never reaped before the final signal, so SIGKILL always follows the grace
+    assert sent == [signal.SIGTERM, signal.SIGKILL]
 
 
 def test_a_leader_reaped_elsewhere_is_not_signalled_again(
@@ -198,7 +199,7 @@ def test_a_leader_reaped_elsewhere_is_not_signalled_again(
     def gone(*_a: object, **_k: object) -> None:
         raise ChildProcessError
 
-    monkeypatch.setattr(os, "waitid", gone)
+    monkeypatch.setattr(os, "waitid", gone, raising=False)
     sent: list[int] = []
     monkeypatch.setattr(gateway, "_signal_group", lambda pgid, sig: sent.append(sig))
     proc = subprocess.Popen(py("import time; time.sleep(120)"), start_new_session=True)
@@ -229,6 +230,31 @@ def test_an_exception_after_spawn_kills_the_group_and_propagates(
             os.kill(seen[0], signal.SIGKILL)
 
 
+MEMBER = """
+import signal, subprocess, sys
+child = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"
+p = subprocess.Popen([sys.executable, "-c", child])
+print(p.pid, flush=True)
+while True:
+    sys.stdout.write('x' * 4096); sys.stdout.flush()
+"""
+
+
+def test_without_os_waitid_a_sigterm_ignoring_member_is_killed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delattr(os, "waitid", raising=False)
+    r = gateway.run(py(MEMBER), timeout=60, max_output=50_000, grace=0.3)
+    assert r.truncated
+    member = int(r.stdout.split()[0])
+    try:
+        assert pid_dead(member), "SIGTERM-ignoring member survived without waitid"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(member, signal.SIGKILL)
+
+
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="needs os.waitid")
 def test_a_child_that_exited_as_the_deadline_passed_is_not_a_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

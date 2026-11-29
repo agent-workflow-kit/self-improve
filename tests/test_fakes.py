@@ -346,6 +346,17 @@ def test_retro_list_echoes_the_configured_retros_and_honors_filters(
     assert none["retros"] == []
 
 
+def test_a_non_numeric_limit_is_a_usage_error_that_never_echoes_it(
+    fake_script: FakeScript, fakebin: Path
+) -> None:
+    r = call(fakebin, SA, ["retro", "list", "--json", "--limit", "SECRETabc"])
+    assert r.returncode == 2
+    assert doc_of(r)["error"]["code"] == "usage"
+    assert "SECRETabc" not in r.stdout + r.stderr
+    assert "Traceback" not in r.stderr
+    assert fake_script.calls(SA)[-1]["step"] == "rejected"
+
+
 def test_retro_show_of_an_unconfigured_id_is_not_found(
     fake_script: FakeScript, fakebin: Path
 ) -> None:

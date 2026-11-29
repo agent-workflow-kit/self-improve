@@ -145,7 +145,10 @@ def main(argv: list[str]) -> int:
                 {"--state", "--since", "--key", "--skill", "--session", "--limit"},
                 {"--json", "--quiet"},
             )
-            limit = int((given.get("--limit") or ["100"])[0])
+            try:
+                limit = int((given.get("--limit") or ["100"])[0])
+            except ValueError:
+                raise core.Usage("bad --limit") from None
             if pos != ["retro", "list"] or "--json" not in given or not 1 <= limit <= 1000:
                 raise core.Usage("bad retro list arguments")
             rows = [retro_row(i) for i in known_retros()]

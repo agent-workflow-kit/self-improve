@@ -226,23 +226,28 @@ def _pump(
 def _kill_group(proc: subprocess.Popen[bytes], grace: float) -> None:
     """SIGTERM the child's process group, wait up to ``grace`` for the leader, then SIGKILL.
 
-    The leader is not reaped until the group has been
-    signalled (where ``os.waitid`` exists), so the group id cannot have been reused: the only
-    pid ever signalled is the one this call started. Where it does not (macOS), the leader is
-    polled with ``Popen.poll``, which reaps it: the final SIGKILL is then sent only if the
-    leader is still running after the grace, and never once it has been reaped.
+    The leader is never reaped before the final signal, so the group id cannot have been
+    reused: the only pid ever signalled is the one this call started. Where ``os.waitid`` exists
+    the leader's exit ends the grace early (``WNOWAIT``). Where it does not (macOS) the leader
+    cannot be polled without reaping it, so the full grace is waited out and SIGKILL is always
+    sent (ESRCH ignored); the leader stays an unreaped zombie until the caller's ``wait``.
     """
     pgid = proc.pid
     if _leader_state(pgid, proc) == "reaped":
         return  # reaped elsewhere: the group id may belong to someone else now
     _signal_group(pgid, signal.SIGTERM)
     end = time.monotonic() + grace
-    state = _leader_state(pgid, proc)
-    while time.monotonic() < end and state == "running":
-        time.sleep(0.01)
+    if hasattr(os, "waitid"):
         state = _leader_state(pgid, proc)
-    if state != "reaped":
-        _signal_group(pgid, signal.SIGKILL)
+        while time.monotonic() < end and state == "running":
+            time.sleep(0.01)
+            state = _leader_state(pgid, proc)
+        if state == "reaped":
+            return
+    else:
+        while (left := end - time.monotonic()) > 0:
+            time.sleep(min(0.01, left))
+    _signal_group(pgid, signal.SIGKILL)
 
 
 def _signal_group(pgid: int, sig: signal.Signals) -> None:
@@ -253,7 +258,8 @@ def _signal_group(pgid: int, sig: signal.Signals) -> None:
 def _leader_state(pid: int, proc: subprocess.Popen[bytes] | None = None) -> str:
     """``running``, ``exited`` (not reaped) or ``reaped`` (gone: its group id is not ours).
 
-    Uses ``WNOWAIT`` so the leader stays unreaped; without ``os.waitid`` it polls ``proc``.
+    Uses ``WNOWAIT`` so the leader stays unreaped; without ``os.waitid`` it can only poll
+    ``proc`` (which reaps), so callers needing an unreaped leader must not call it there.
     """
     if hasattr(os, "waitid"):
         try:
