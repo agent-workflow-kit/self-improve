@@ -416,10 +416,12 @@ def open_store(
     returns a read-only store with ``newer`` set and changes nothing; exit 12 ``store_unwritable``
     for any SQLite or OS failure.
 
-    ``read_only`` (``validate``) creates no directory or file, writes no pragma and never
-    migrates: it returns ``None`` when the state directory or ``state.db`` does not exist, still
-    runs the safety checks on what exists, and returns a store whose ``write()`` refuses (an
-    older database keeps its older ``version``).
+    ``read_only`` (``validate``) creates no directory or database file, writes no pragma, never
+    migrates and never modifies ``state.db``; SQLite may create transient 0600 ``-wal``/``-shm``
+    sidecars next to an existing database (a ``mode=ro`` connection needs them for shared
+    memory), which are checked like any state file. It returns ``None`` when the state directory or
+    ``state.db`` does not exist, still runs the safety checks on what exists, and returns a
+    store whose ``write()`` refuses (an older database keeps its older ``version``).
     """
     _check_migrations(migrations)
     if read_only:
@@ -478,6 +480,9 @@ def _open_read_only(
         raise unwritable(exc) from exc
     statedir.check_file(path)
     _check_sidecars(path)
+    # No ``immutable=1``: it races with a concurrent writer. A mode=ro connection may create
+    # transient 0600 ``-wal``/``-shm`` sidecars next to an existing database; they are checked
+    # below like any state file. It never creates the database itself and never modifies it.
     try:
         conn = sqlite3.connect(
             f"file:{quote(str(path))}?mode=ro",

@@ -857,3 +857,29 @@ def test_read_only_open_does_not_migrate_an_older_db(state_root: Path) -> None:
     version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
     conn.close()
     assert "extras" not in names and version == "1"
+
+
+def test_read_only_open_of_existing_db_leaves_it_unchanged_and_sidecars_private(
+    state_root: Path,
+) -> None:
+    with store.open_store():
+        pass  # the last close checkpoints and removes the WAL sidecars
+    db_path = state_root / "state.db"
+    for suffix in ("-wal", "-shm"):
+        (state_root / f"state.db{suffix}").unlink(missing_ok=True)
+    before = db_path.read_bytes()
+    ro = store.open_store(read_only=True)
+    assert ro is not None
+    with ro as s:
+        assert s.version == 1 and not s.newer
+        for suffix in ("-wal", "-shm"):
+            side = state_root / f"state.db{suffix}"
+            if side.exists():  # SQLite may create these for a mode=ro connection
+                st = side.lstat()
+                assert stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                assert stat.S_IMODE(st.st_mode) == 0o600
+    assert db_path.read_bytes() == before
+    with store.open_store() as s:
+        assert s.version == 1
+        with s.write() as tx:
+            tx.execute("INSERT INTO draft_slots (day, source, count) VALUES ('d', 's', 1)")
