@@ -66,6 +66,10 @@ def stub_cron_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cmd_cron, "uninstall", stub)
 
 
+IMPLEMENTED = frozenset({"reject", "prune"})
+"""Commands with a real handler: parsed arguments reach it (any exit but 2), not the stub."""
+
+
 def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
     code = cli.main(list(argv))
     out = capsys.readouterr()
@@ -102,6 +106,9 @@ def test_every_command_parses_and_reaches_its_handler(
     capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     code, out, err = run(capsys, *MINIMAL[name])
+    if name in IMPLEMENTED:
+        assert code != 2
+        return
     # Handlers are not implemented yet: a parsed command fails as an internal error, not exit 2.
     assert code == 1
     assert out == ""
@@ -116,7 +123,7 @@ def test_gated_flags_are_accepted_only_where_documented(
     cmd = next(c for c in discover() if c.name == command)
     code, out, _ = run(capsys, *with_gated(command, key), "--json")
     if key in cmd.flags:
-        assert code == 1
+        assert code != 2 if command in IMPLEMENTED else code == 1
     else:
         assert code == 2
         err = error_of(out)

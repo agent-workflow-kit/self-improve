@@ -1,5 +1,6 @@
 """``reject`` and ``prune`` through the CLI, against a real store and an injected clock."""
 
+# ruff: noqa: F811
 from __future__ import annotations
 
 import json
@@ -285,7 +286,7 @@ def old(days: float) -> Any:
 def test_prune_closed_states_by_finished_at(
     db: store.Store, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for i, state in enumerate(("refused", "rejected", "failed", "stale", "undone")):
+    for state in ("refused", "rejected", "failed", "stale", "undone"):
         raw(db, f"sp-old{state[:4]}a"[:11].replace("old", "ol"), state, finished=old(91))
         raw(db, f"sp-new{state[:4]}a"[:11], state, finished=old(89))
     code, doc, _ = cli(capsys, "prune")
@@ -448,7 +449,8 @@ def test_prune_deletes_runs_with_the_row_and_is_one_transaction(
         raw(db, pid, "rejected", finished=old(200))
         with db.write() as tx:
             tx.execute(
-                "INSERT INTO runs (proposal_id, run_number, kind, state) VALUES (?, 1, 'draft', 'done')",
+                "INSERT INTO runs (proposal_id, run_number, kind, state)"
+                " VALUES (?, 1, 'draft', 'done')",
                 (pid,),
             )
     real = leases.is_live_in
