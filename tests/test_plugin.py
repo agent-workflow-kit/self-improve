@@ -143,13 +143,15 @@ def test_marker_matches_the_bundled_marker_shape() -> None:
     assert re.fullmatch(r"[a-z0-9-]{16,64}", marker)
 
 
-def _tracked_and_untracked_files() -> list[Path]:
-    """Every file git tracks or would add (not ignored), listed once at import time.
+@pytest.fixture(scope="session")
+def files_in_the_repo(tmp_path_factory: pytest.TempPathFactory) -> list[Path]:
+    """Every file git tracks or would add (not ignored), listed once per session.
 
-    Run at import (collection) time, before the per-test exec guard exists, with a private HOME
-    and no global or system git config.
+    Session-scoped, so it runs before the per-test exec guard exists (the guard is installed by
+    a function-scoped autouse fixture), with a private HOME and no global or system git config.
+    A failure (no git, not a work tree, dubious ownership) fails only the test that uses it.
     """
-    scratch = Path(os.environ.get("TMPDIR", "/tmp"))
+    scratch = tmp_path_factory.mktemp("git-home")
     env = {
         "PATH": os.environ["PATH"],
         "HOME": str(scratch),
@@ -165,9 +167,6 @@ def _tracked_and_untracked_files() -> list[Path]:
         capture_output=True,
     ).stdout
     return [ROOT / os.fsdecode(name) for name in out.split(b"\0") if name]
-
-
-FILES_IN_THE_REPO = _tracked_and_untracked_files()
 
 
 def _marker_variants(marker: str) -> list[bytes]:
@@ -196,11 +195,11 @@ def _files_carrying_marker(files: list[Path], root: Path, marker: str, skip: Pat
     return offenders
 
 
-def test_marker_has_no_second_source() -> None:
+def test_marker_has_no_second_source(files_in_the_repo: list[Path]) -> None:
     """The marker is read from the file; no other file git sees may carry its text."""
     marker = MARKER.read_text(encoding="utf-8").strip()
-    assert FILES_IN_THE_REPO
-    assert not _files_carrying_marker(FILES_IN_THE_REPO, ROOT, marker, MARKER)
+    assert files_in_the_repo
+    assert not _files_carrying_marker(files_in_the_repo, ROOT, marker, MARKER)
 
 
 @pytest.mark.parametrize("form", ["plain", "upper", "utf16"])

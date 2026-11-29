@@ -13,7 +13,12 @@ the copy was taken from and what was changed.
 - Relaxations: none. Every file is byte-identical to the tag.
 - Not pinned yet: `stop.json` (owned by #26) and `forget.json` (owned by #28). The fake's
   stop and forget documents follow the sibling's current schemas but are not validated here.
-- `permission-profiles.json` (a fragment, taken from tag v0.45.4): the `permission_profiles`
+
+### claude-session `permission-profiles.json` (fragment)
+
+- Source: tag v0.45.2, the same tag as above (the property body is identical in v0.45.4).
+- Not byte-identical: extracted fragment of `schemas/config.json` plus wrapper keys.
+- Content: the `permission_profiles`
   property of `schemas/config.json`, wrapped with a `$schema`, an `$id` and a `title`. The map
   value schema allows only `permissions` and `sandbox` (each an object), no other key. Its
   sandbox key allowlist exists only in prose, in the sibling's interface document, section
