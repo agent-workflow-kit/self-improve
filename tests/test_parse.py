@@ -186,7 +186,7 @@ def test_yaml_refuses_unsafe_and_malformed_text(text: str) -> None:
 def test_yaml_python_tag_never_executes(tmp_path: Path) -> None:
     marker = tmp_path / "pwned"
     with pytest.raises(ParseError):
-        load("yaml", f"!!python/object/apply:pathlib.Path.touch [!!python/object:pathlib.Path {marker}]\n")
+        load("yaml", f"!!python/object/apply:pathlib.Path.touch [{marker}]\n")
     assert not marker.exists()
 
 

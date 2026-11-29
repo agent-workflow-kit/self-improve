@@ -287,9 +287,7 @@ def check_structured(name: str, pre: str, post: str, *, max_bytes: int) -> Struc
     except ParseError as exc:
         return StructuredCheck(checked=True, rule="parse", detail=str(exc))
     if type(before) is not type(after):
-        detail = (
-            f"top-level type changed from {type(before).__name__} to {type(after).__name__}"
-        )
+        detail = f"top-level type changed from {type(before).__name__} to {type(after).__name__}"
         return StructuredCheck(checked=True, rule="parse", detail=detail)
     return StructuredCheck(checked=True, trust_key_changed=_trust_changed(before, after))
 
@@ -397,4 +395,5 @@ def zone_is_valid(lines: list[str], *, max_bytes: int = DEFAULT_MAX_BYTES) -> bo
 
 
 # TODO(#14): the edit engine calls check_structured at propose, edit and accept.
-# TODO(#16): the markdown line-form rule consumes frontmatter_zone, FENCE, FM_LINE and zone_is_valid.
+# TODO(#16): the markdown line-form rule consumes frontmatter_zone, FENCE, FM_LINE and
+# zone_is_valid.
