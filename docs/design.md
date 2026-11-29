@@ -54,6 +54,7 @@ By topic, against the choices first approved:
 - Scan reach: `scan` drafts only ordinary-tier targets and exits 12 `sandbox_lowered` unless the drafting sandbox is required; a person drafts other targets with `propose`.
 - Changed-line cap: the cap is the larger of 6 lines and 30% of the file's lines, so small files can be edited; the count is bounded and linear, with no whole-file diff.
 - Masked environment names: `KEY`, `KEYS`, `AUTH` and `AUTHORIZATION` match as whole words only, and a value that is wholly an absolute path is not masked (a prefix test would exempt secrets that start with `/`).
+- Secret screening details: shapes are session-audit's patterns copied verbatim as `secret_shapes.toml`; masked values are also matched NFC-normalized, with format characters and combining marks dropped, with whitespace removed (a value split over lines), per line of a multi-line value and in their JSON-escaped forms. A base64 or otherwise re-encoded value is a documented miss. Text over 1,048,576 characters is an error, never a pass.
 - Markdown trust rule: closed line forms instead of a parsed frontmatter key comparison; `name` is no longer editable.
 - Tiers: a `targets` entry never changes a tier; `sensitive_paths` does that job.
 - Dedupe: the key uses the retro id, its index is plain, and the lookup in the write transaction is the guard.
