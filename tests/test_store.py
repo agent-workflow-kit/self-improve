@@ -194,7 +194,7 @@ def test_reopen_is_idempotent(state_root: Path) -> None:
             tx.execute("INSERT INTO draft_slots (day, source, count) VALUES ('d', 's', 3)")
     with store.open_store() as s:
         assert s.conn.execute("SELECT count FROM draft_slots").fetchone()[0] == 3
-        assert s.conn.execute("SELECT value FROM meta").fetchone()[0] == "1"
+        assert s.conn.execute("SELECT value FROM meta").fetchone()[0] == str(store.latest_version())
 
 
 def _v2(conn: sqlite3.Connection) -> None:
@@ -202,7 +202,8 @@ def _v2(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE extras (id TEXT PRIMARY KEY)")
 
 
-V2 = (*store.MIGRATIONS, store.Migration(2, "extra", _v2))
+NEXT = store.latest_version() + 1
+V2 = (*store.MIGRATIONS, store.Migration(NEXT, "extra", _v2))
 
 
 def test_migration_from_previous_schema_keeps_rows(state_root: Path) -> None:
@@ -213,7 +214,7 @@ def test_migration_from_previous_schema_keeps_rows(state_root: Path) -> None:
                 " created_at, updated_at) VALUES ('p1', 'r', 'c', '{}', 'k', 'ready', 't', 't')"
             )
     with store.open_store(migrations=V2) as s:
-        assert s.version == 2
+        assert s.version == NEXT
         row = s.conn.execute("SELECT id, state, extra FROM proposals").fetchone()
         assert tuple(row) == ("p1", "ready", None)
         s.conn.execute("SELECT * FROM extras")
@@ -225,11 +226,11 @@ def test_non_additive_migration_is_rolled_back(state_root: Path) -> None:
 
     with store.open_store():
         pass
-    bad = (*store.MIGRATIONS, store.Migration(2, "drop", drop))
+    bad = (*store.MIGRATIONS, store.Migration(NEXT, "drop", drop))
     with pytest.raises(RuntimeError, match="not additive"):
         store.open_store(migrations=bad)
     with store.open_store() as s:
-        assert s.version == 1
+        assert s.version == store.latest_version()
         s.conn.execute("SELECT * FROM draft_slots")
 
 
@@ -241,10 +242,10 @@ def test_partial_migration_failure_rolls_back(state_root: Path) -> None:
     with store.open_store():
         pass
     with pytest.raises(RuntimeError):
-        store.open_store(migrations=(*store.MIGRATIONS, store.Migration(2, "half", half)))
+        store.open_store(migrations=(*store.MIGRATIONS, store.Migration(NEXT, "half", half)))
     with store.open_store() as s:
         names = {r[0] for r in s.conn.execute("SELECT name FROM sqlite_master")}
-        assert "half" not in names and s.version == 1
+        assert "half" not in names and s.version == store.latest_version()
 
 
 def test_gappy_migrations_are_a_programmer_error(state_root: Path) -> None:
@@ -264,7 +265,7 @@ def test_future_schema_validate_still_opens_read_only(state_root: Path) -> None:
     with store.open_store(migrations=V2):
         pass
     with store.open_store(tolerate_newer=True) as s:
-        assert s.newer and s.version == 2
+        assert s.newer and s.version == NEXT
         with pytest.raises(CliError) as exc:
             with s.write():
                 pass
@@ -708,7 +709,7 @@ def test_read_only_open_tolerates_newer_and_never_writes(state_root: Path) -> No
     s = store.open_store(read_only=True, tolerate_newer=True)
     assert s is not None
     with s:
-        assert s.version == 2
+        assert s.version == NEXT
         with pytest.raises(CliError):
             with s.write():
                 pass
@@ -848,7 +849,7 @@ def test_read_only_open_does_not_migrate_an_older_db(state_root: Path) -> None:
     s = store.open_store(read_only=True, migrations=V2)
     assert s is not None
     with s:
-        assert s.version == 1
+        assert s.version == store.latest_version()
         with pytest.raises(CliError):
             with s.write():
                 pass
@@ -856,7 +857,7 @@ def test_read_only_open_does_not_migrate_an_older_db(state_root: Path) -> None:
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
     version = conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
     conn.close()
-    assert "extras" not in names and version == "1"
+    assert "extras" not in names and version == str(store.latest_version())
 
 
 def test_read_only_open_of_existing_db_leaves_it_unchanged_and_sidecars_private(
@@ -871,7 +872,7 @@ def test_read_only_open_of_existing_db_leaves_it_unchanged_and_sidecars_private(
     ro = store.open_store(read_only=True)
     assert ro is not None
     with ro as s:
-        assert s.version == 1 and not s.newer
+        assert s.version == store.latest_version() and not s.newer
         for suffix in ("-wal", "-shm"):
             side = state_root / f"state.db{suffix}"
             if side.exists():  # SQLite may create these for a mode=ro connection
@@ -880,6 +881,24 @@ def test_read_only_open_of_existing_db_leaves_it_unchanged_and_sidecars_private(
                 assert stat.S_IMODE(st.st_mode) == 0o600
     assert db_path.read_bytes() == before
     with store.open_store() as s:
-        assert s.version == 1
+        assert s.version == store.latest_version()
         with s.write() as tx:
             tx.execute("INSERT INTO draft_slots (day, source, count) VALUES ('d', 's', 1)")
+
+
+def test_v1_database_with_a_row_migrates_to_the_real_latest_version(state_root: Path) -> None:
+    v1 = store.MIGRATIONS[:1]
+    with store.open_store(migrations=v1) as s:
+        assert s.version == 1
+        assert "again" not in {r[1] for r in s.conn.execute("PRAGMA table_info(proposals)")}
+        with s.write() as tx:
+            tx.execute(
+                "INSERT INTO proposals (id, retro_id, candidate_id, candidate, dedupe_key, state,"
+                " created_at, updated_at) VALUES ('p1', 'r', 'c', '{}', 'k', 'ready', 't', 't')"
+            )
+    for _ in range(2):  # the second open changes nothing
+        with store.open_store() as s:
+            assert s.version == store.latest_version() == 2
+            assert s.conn.execute("SELECT again FROM proposals").fetchone()[0] == 0
+            assert s.conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 1
+            assert s.conn.execute("SELECT value FROM meta").fetchone()[0] == "2"

@@ -49,11 +49,16 @@ class Lease:
 
 def is_live(store: Store, object_id: str) -> bool:
     """Whether ``object_id`` has a live lease (a read; races with takeover are expected)."""
-    row = store.conn.execute(
+    return is_live_in(store.conn, object_id, gateway.now())
+
+
+def is_live_in(conn: sqlite3.Connection, object_id: str, now: datetime) -> bool:
+    """``is_live`` on an open connection (inside ``Store.write()`` the answer cannot race)."""
+    row = conn.execute(
         "SELECT expires_at, holder_pid, holder_start FROM leases WHERE object_id = ?",
         (object_id,),
     ).fetchone()
-    return row is not None and lease_is_live(row[0], row[1], row[2], gateway.now())
+    return row is not None and lease_is_live(row[0], row[1], row[2], now)
 
 
 def acquire(store: Store, object_id: str) -> Lease:
@@ -62,41 +67,52 @@ def acquire(store: Store, object_id: str) -> Lease:
     Creates the row, or takes over an expired one by compare-and-set on its old token. A live
     lease blocks, including one held by this very process.
     """
+    with store.write() as tx:
+        return acquire_in(tx, object_id)
+
+
+def acquire_in(tx: sqlite3.Connection, object_id: str) -> Lease:
+    """``acquire`` inside a transaction the caller already holds (``Store.write()``).
+
+    Lets a row insert and its lease commit together, so a crash never leaves a ``drafting`` row
+    without a lease or a lease without its row.
+    """
     if not object_id:
         raise ValueError("object_id must not be empty")
     try:
         object_id.encode("utf-8")
     except UnicodeEncodeError:
         raise ValueError("object_id must be valid text (no lone surrogates)") from None
+    if not tx.in_transaction:
+        raise RuntimeError("acquire_in needs the transaction of Store.write()")
     pid = gateway.getpid()
     start = gateway.process_start_token(pid) or ""
     token = secrets.token_hex(16)
-    with store.write() as tx:
-        now = gateway.now()
-        expires = now + timedelta(seconds=EXPIRY_SECONDS)
-        row = tx.execute(
-            "SELECT token, expires_at, holder_pid, holder_start FROM leases WHERE object_id = ?",
-            (object_id,),
-        ).fetchone()
-        if row is None:
-            try:
-                tx.execute(
-                    "INSERT INTO leases (object_id, token, holder_pid, holder_start, started_at,"
-                    " expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-                    (object_id, token, pid, start, format_ts(now), format_ts(expires)),
-                )
-            except sqlite3.IntegrityError:
-                raise CliError("refused.already_running") from None
-        else:
-            if lease_is_live(row[1], row[2], row[3], now):
-                raise CliError("refused.already_running")
-            taken = tx.execute(
-                "UPDATE leases SET token = ?, holder_pid = ?, holder_start = ?, started_at = ?,"
-                " expires_at = ? WHERE object_id = ? AND token = ?",
-                (token, pid, start, format_ts(now), format_ts(expires), object_id, row[0]),
-            ).rowcount
-            if taken != 1:
-                raise CliError("refused.already_running")
+    now = gateway.now()
+    expires = now + timedelta(seconds=EXPIRY_SECONDS)
+    row = tx.execute(
+        "SELECT token, expires_at, holder_pid, holder_start FROM leases WHERE object_id = ?",
+        (object_id,),
+    ).fetchone()
+    if row is None:
+        try:
+            tx.execute(
+                "INSERT INTO leases (object_id, token, holder_pid, holder_start, started_at,"
+                " expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (object_id, token, pid, start, format_ts(now), format_ts(expires)),
+            )
+        except sqlite3.IntegrityError:
+            raise CliError("refused.already_running") from None
+    else:
+        if lease_is_live(row[1], row[2], row[3], now):
+            raise CliError("refused.already_running")
+        taken = tx.execute(
+            "UPDATE leases SET token = ?, holder_pid = ?, holder_start = ?, started_at = ?,"
+            " expires_at = ? WHERE object_id = ? AND token = ?",
+            (token, pid, start, format_ts(now), format_ts(expires), object_id, row[0]),
+        ).rowcount
+        if taken != 1:
+            raise CliError("refused.already_running")
     return Lease(object_id, token, pid, start, expires)
 
 

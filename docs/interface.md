@@ -290,7 +290,7 @@ Transitions (every one, including revisions):
 | `drafting` | Artifact validation step 8: target changed | `stale` |
 | `ready` | accept applied | `applied` |
 | `ready` | accept: target hash differs, missing, not regular, or an exchange-back happened | `stale` |
-| `ready` | accept: target now in the refused tier or fails a check | `refused` (`refused_target`) |
+| `ready` | accept: target now in the refused tier or fails a check | `refused` (`refused_target`; the `refusal` object is stored) |
 | `ready` | accept: stored pairs no longer pass the integrity rules, or the result hash differs from `post_sha256` | `failed` (`invalid_edit`) |
 | `ready` | accept: write error, target unchanged | `failed` (`write_failed`) |
 | `applied` | undo restored | `undone` |
@@ -300,7 +300,7 @@ Transitions (every one, including revisions):
 | `ready`, `no_change` | edit: target changed during the run | `stale` |
 | `ready`, `no_change` | resume exits 10 (session forgotten or transcript gone) | unchanged, exit 20 `session_gone` |
 | `unresolved`, `ready`, `no_change`, `failed`, `stale` | reject | `rejected` (`user`) |
-| `unresolved`, `ready`, `no_change`, `failed`, `stale` | a newer `--again` proposal with the same key reaches `ready` (rows with a live lease or an apply in progress are skipped) | `rejected` (`superseded`) |
+| `unresolved`, `ready`, `no_change`, `failed`, `stale` | a newer `--again` proposal with the same key reaches `ready`, by its draft or by a later edit (rows with a live lease or an apply in progress are skipped) | `rejected` (`superseded`) |
 | `unresolved`, `ready`, `no_change` | `retention.open` passed since `updated_at` | `rejected` (`expired`) |
 
 Closed `reason` values of a proposal: for `failed`, the stored `failed` reasons (see Exit codes); for `refused`, `refused_target` or `plugin_cache`; for `rejected`, `user`, `superseded` or `expired`; null otherwise. Recovery of an expired lease on a `ready` or `no_change` proposal with an open edit run collects the run by the stored `csession_id` and run number: if it finished `done`, the tool validates and applies the success rule, otherwise it sets `last_revision_error: runner_lost`.
@@ -331,7 +331,7 @@ resolve(U, T):                                            # also the `resolve` c
   P = newest(key (cand, T))
   if P: live(P) -> exit 20 already_running; else U := rejected(superseded); return P (exit 0)
   else: U moves to key (cand, T) in the same transaction and is drafted
-promotion of N (created with again) to ready, same transaction as the state write:
+promotion of N (created with again) to ready (by the draft or by an edit), same transaction as the state write:
   for Q in key (cand, N.target) or key (cand, null), Q != N, Q.state in {unresolved, ready, no_change, failed, stale},
       Q has no live lease and no applies row:   Q := rejected(superseded)
   (a no_change result supersedes nothing; skipped rows stay and can be rejected by hand)
@@ -559,7 +559,7 @@ An edit that fails a rule is not applied or shown as an acceptable proposal. `no
 `accept PROPOSAL_ID` and `undo PROPOSAL_ID` run these steps in order; one table gives both, with an undo column. Nothing is held during the human prompt. A dry run takes no lease and changes no state (steps 4 to 6 change no state under `--dry-run`).
 
 - All flag-combination checks are at step 1.
-- Every state write in this order and in Apply recovery is a compare-and-set on the expected source state (`UPDATE ... WHERE id = ? AND state = ?`); zero rows updated means another process won: exit 20 `not_ready` with `details.state`, nothing written. A write made before the lease is taken (steps 4 to 6 and `reject`, like every transition by a process that does not hold the lease) adds `AND NOT EXISTS (an applies row of P) AND P has no live lease` to the condition; zero rows then is exit 20 `already_running` when a lease or an `applies` row exists, else `not_ready`.
+- Every state write in this order and in Apply recovery is a compare-and-set on the expected source state (`UPDATE ... WHERE id = ? AND state = ?`); zero rows updated means another process won: exit 20 `not_ready` with `details.state`, nothing written. The outcomes of steps 4 to 6 (`stale`, `refused`, `failed` with `invalid_edit`) are written either before the lease is taken (lease-free) or, when step 12 re-runs them, with the lease (fenced on its token); `applied` and `undone` are written only by the lease holder. A write made before the lease is taken (steps 4 to 6 and `reject`, like every transition by a process that does not hold the lease) adds `AND NOT EXISTS (an applies row of P) AND P has no live lease` to the condition; zero rows then is exit 20 `already_running` when a lease or an `applies` row exists, else `not_ready`.
 - After the lease is taken, the row is re-read: state, `revision` and "no `applies` row" must equal step 3's values; then steps 4 to 6 run again with their own outcomes; only if all pass and the plan differs is the result `plan_mismatch`.
 - At `accept` only the integrity rules are re-run (pairs apply, characters, line endings, final newline, parse, secrets, markdown rule); the cap rules are checked at draft time only. The precheck of the pair and line counts is re-run too (`diff_too_long`; it bounds the work on stored pairs), and the rendered diff is still checked against the current `display.max_lines` (exit 20 `too_large`), so a reviewer never confirms a cut diff; the hunk-line limit (2000 bytes including the line terminator) is checked the same way.
 - `post_sha256` is stored when the proposal enters `ready` and compared with the recomputed value at step 6 (a mismatch is `failed (invalid_edit)`, rule `post_mismatch`). Disjoint pairs whose `old` and `new` differ always change the bytes, so `post_sha256` differs from `pre_sha256` and `decide` is never ambiguous; step 6 asserts the inequality again.
