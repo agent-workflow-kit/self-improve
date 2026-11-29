@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import ast
-import time
 from pathlib import Path
 
 import pytest
 
 from self_improve import parse
 from self_improve.parse import ParseError
+
+from .timing import assert_cpu_under
 
 MAX = 262144
 SRC = Path(__file__).resolve().parent.parent / "src" / "self_improve"
@@ -221,10 +222,12 @@ def test_yaml_alias_expansion_under_the_limit_is_accepted() -> None:
 def test_yaml_pathological_aliases_stop_at_the_node_limit_quickly() -> None:
     text = _billion_laughs(25, 9)
     assert len(text) < MAX
-    started = time.monotonic()
-    with pytest.raises(ParseError, match="nodes"):
-        load("yaml", text)
-    assert time.monotonic() - started < 5.0
+
+    def attempt() -> None:
+        with pytest.raises(ParseError, match="nodes"):
+            load("yaml", text)
+
+    assert_cpu_under(attempt)
 
 
 def test_yaml_self_referential_anchor_is_refused() -> None:
@@ -440,9 +443,8 @@ def test_trust_warning_is_not_set_for_list_roots_or_failed_parses() -> None:
 def test_trust_comparison_shared_dag_does_not_explode() -> None:
     base = _billion_laughs(5, 9)  # about 75k reaches per tree, under the node limit
     pre = "env:\n" + "".join(f"  {line}\n" for line in base.splitlines())
-    started = time.monotonic()
+    assert_cpu_under(lambda: check("a.yaml", pre, pre))
     result = check("a.yaml", pre, pre)
-    assert time.monotonic() - started < 5.0
     assert not result.trust_key_changed
 
 
@@ -532,10 +534,9 @@ def test_zone_reader_splits_on_lf_only() -> None:
 
 def test_zone_reader_on_hostile_sizes_is_linear() -> None:
     text = "---\n" + "a: b\n" * 50_000 + "---\n"
-    started = time.monotonic()
+    assert_cpu_under(lambda: parse.frontmatter_zone(text))
     z = parse.frontmatter_zone(text)
     assert len(z.zone) == 50_000
-    assert time.monotonic() - started < 5.0
     assert list(parse.frontmatter_zone("").zone) == []
     assert list(parse.frontmatter_zone("\n\n\n").zone) == []
 
@@ -623,10 +624,12 @@ def _merge_bomb(levels: int) -> str:
 
 
 def test_yaml_merge_key_bomb_is_refused_fast() -> None:
-    started = time.monotonic()
-    with pytest.raises(ParseError, match="merge"):
-        load("yaml", _merge_bomb(24))
-    assert time.monotonic() - started < 2.0
+
+    def attempt() -> None:
+        with pytest.raises(ParseError, match="merge"):
+            load("yaml", _merge_bomb(24))
+
+    assert_cpu_under(attempt)
 
 
 @pytest.mark.parametrize(
@@ -652,10 +655,12 @@ def _tag_shorthand_bomb(levels: int) -> str:
 
 
 def test_yaml_tag_shorthand_merge_key_is_refused_fast() -> None:
-    started = time.monotonic()
-    with pytest.raises(ParseError, match="merge"):
-        load("yaml", _tag_shorthand_bomb(24))
-    assert time.monotonic() - started < 2.0
+
+    def attempt() -> None:
+        with pytest.raises(ParseError, match="merge"):
+            load("yaml", _tag_shorthand_bomb(24))
+
+    assert_cpu_under(attempt)
 
 
 def test_yaml_tag_directive_is_refused() -> None:
