@@ -785,6 +785,8 @@ State under `~/.local/state/self-improve/` (directories 0700, files 0600), from 
 | `prompts/`, `inputs/`, `outcomes/`, `tmp/` | Per-run files, deleted when the run ends. |
 | `locks/` | Per-target lock files (never unlinked). |
 
+The logs have no rotation: `audit.jsonl` and `log.jsonl` only grow, and `prune` and `forget` never touch them (see Retention). The log files and the lock files in `locks/` are created with mode 0600 whatever the umask.
+
 Config under `~/.config/self-improve/`. The bundled plugin (`plugin/`) holds `.claude-plugin/plugin.json`, `skills/improve/SKILL.md`, `skills/improve/references/marker.txt` and `profiles/improve-draft.yaml`, plus `skills/improve/references/artifact.md`; the plugin tree and the wheel's `self_improve/plugin/` hold exactly these files, and the packaging test must prove the hidden `.claude-plugin` directory ships in the wheel. The manifest `version` is a fixed placeholder, not tied to the package version (the package version comes from package metadata); tests assert only its semver shape.
 
 ## Audit
