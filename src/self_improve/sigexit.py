@@ -12,6 +12,7 @@ import signal
 import threading
 from collections.abc import Iterator
 from types import FrameType
+from typing import Any
 
 SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 
@@ -36,9 +37,13 @@ def installed() -> Iterator[None]:
     if threading.current_thread() is not threading.main_thread():
         yield
         return
-    previous = {sig: signal.signal(sig, _handler) for sig in SIGNALS}
+    previous: list[tuple[signal.Signals, Any]] = []
     try:
+        for sig in SIGNALS:
+            # Record the old handler before replacing it, so a partial install is restored.
+            previous.append((sig, signal.getsignal(sig)))
+            signal.signal(sig, _handler)
         yield
     finally:
-        for sig, old in previous.items():
+        for sig, old in previous:
             signal.signal(sig, old)

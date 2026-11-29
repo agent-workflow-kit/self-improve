@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import signal
@@ -143,17 +142,87 @@ def test_flags_before_the_command_name_are_honored(capsys: pytest.CaptureFixture
     assert error_of(out)["details"]["field"] == "--state"
 
 
-def test_gated_flags_before_the_command_name_are_not_accepted(
-    capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize(
+    ("argv", "field"),
+    [
+        (["--actor", "human:x", "scan"], None),
+        (["--actor", "human:x", "list"], "--actor"),
+        (["--decision-id", "d1", "scan"], None),
+        (["--decision-id", "d1", "list"], "--decision-id"),
+        (["--config", "/x", "list"], None),
+        (["--config", "/x", "scan"], "--config"),
+        (["--yes", "accept", PROP, "--expect-plan", HASH], None),
+        (["--yes", "list"], "--yes"),
+        (["--dry-run", "scan"], None),
+        (["--dry-run", "list"], "--dry-run"),
+    ],
+)
+def test_gated_flags_before_the_command_name_are_placed_like_after_it(
+    capsys: pytest.CaptureFixture[str], argv: list[str], field: str | None
 ) -> None:
-    code, out, _ = run(capsys, "--json", "--yes", "list")
-    assert code == 2
-    assert error_of(out)["code"] == "usage"
+    code, out, _ = run(capsys, "--json", *argv)
+    if field is None:
+        assert code == 1  # reached the (unimplemented) handler
+    else:
+        assert code == 2
+        assert error_of(out)["details"]["field"] == field
+
+
+def test_a_gated_value_before_the_command_reaches_the_handler(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[Invocation] = []
+
+    def grab(inv: Invocation) -> int:
+        seen.append(inv)
+        return 0
+
+    monkeypatch.setattr(
+        cli, "_commands", lambda: {"stub": _stub("stub", grab, flags=STATE_CHANGING)}
+    )
+    assert run(capsys, "--actor", "auto:pre", "--dry-run", "stub")[0] == 0
+    assert seen[0].actor is not None
+    assert seen[0].actor.value == "auto:pre"
+    assert seen[0].dry_run is True
 
 
 def test_abbreviated_flags_are_refused(capsys: pytest.CaptureFixture[str]) -> None:
     code, _, _ = run(capsys, "list", "--att")
     assert code == 2
+
+
+@pytest.mark.parametrize("argv", [["list", "--bogus-aaaa-secret-text"], ["list", "--cand"]])
+def test_unrecognized_arguments_are_never_echoed(
+    capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    code, out, err = run(capsys, *argv, "--json")
+    assert code == 2
+    assert error_of(out)["details"]["field"] == "arguments"
+    assert "bogus-aaaa" not in out + err
+    assert "--cand" not in out + err
+    assert "unrecognized arguments" in err
+
+
+def test_a_bad_command_name_is_not_echoed_as_a_field(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code, out, _ = run(capsys, "--json", "nosuch-secret")
+    assert code == 2
+    assert error_of(out)["details"]["field"] == "command"
+    assert "nosuch-secret" not in out
+
+
+def test_the_command_guess_skips_flags_and_unknown_names(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``--json bogus propose``: the user's command was ``bogus``, so no propose result object."""
+    code, out, _ = run(capsys, "--json", "bogus", "propose")
+    assert code == 2
+    assert set(json.loads(out)) == {"error"}
+    # A value of a global flag is not taken for the command.
+    code, out, _ = run(capsys, "--json", "--config", "propose", "bogus")
+    assert code == 2
+    assert set(json.loads(out)) == {"error"}
 
 
 BAD_ARGV: list[tuple[list[str], str]] = [
@@ -206,7 +275,8 @@ BAD_ARGV: list[tuple[list[str], str]] = [
     (["cron", "install", "--env-file", "/x/a\nb"], "--env-file"),
     (["cron"], "arguments"),
     (["nosuchcommand"], "command"),
-    (["list", "--no-such-flag"], "--no-such-flag"),
+    (["list", "--no-such-flag"], "arguments"),
+    (["resolve"], "PROPOSAL_ID"),
 ]
 
 
@@ -386,9 +456,18 @@ def test_handler_receives_the_resolved_invocation(
     assert inv.decision_ids == ["a", "b"]
 
 
-def test_no_command_prints_help_and_exits_2(capsys: pytest.CaptureFixture[str]) -> None:
+def test_no_command_is_a_usage_error_with_field_command(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     code, out, err = run(capsys)
     assert (code, out) == (2, "")
+    assert "usage" in err
+
+
+def test_no_command_with_json_prints_the_envelope(capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, err = run(capsys, "--json")
+    assert code == 2
+    assert error_of(out)["details"]["field"] == "command"
     assert "usage" in err
 
 
@@ -486,10 +565,6 @@ def test_prefix_resolves_to_a_unique_id() -> None:
     assert idgrammar.resolve_proposal_ref("sp-aaaabbbb", KNOWN) == "sp-aaaabbbb"
 
 
-def test_an_exact_id_wins_over_longer_prefix_matches() -> None:
-    assert idgrammar.resolve_proposal_ref("sp-aaaaaaaa", [*KNOWN]) == "sp-aaaaaaaa"
-
-
 def test_ambiguous_prefix_exits_21_with_matches() -> None:
     with pytest.raises(CliError) as exc:
         idgrammar.resolve_proposal_ref("sp-aaaa", KNOWN)
@@ -579,6 +654,145 @@ def test_a_broad_except_in_a_handler_cannot_swallow_a_signal(
     assert run(capsys, "stub")[0] == 143
 
 
+class _Boom:
+    """A stream whose writes and flushes fail with text that must never be shown."""
+
+    def write(self, _text: str) -> int:
+        raise OSError("SECRET")
+
+    def flush(self) -> None:
+        raise OSError("SECRET")
+
+
+class _BrokenWrite(_Boom):
+    """Writes fail, flushing is harmless."""
+
+    def flush(self) -> None:
+        return None
+
+
+def _fail_with(code_name: str) -> Any:
+    def fail(_inv: Invocation) -> int:
+        raise CliError(code_name)
+
+    return fail
+
+
+@pytest.mark.parametrize(
+    ("handler", "code"),
+    [
+        (_fail_with("refused.declined"), 20),
+        (_fail_with("failed.store_unwritable"), 12),
+    ],
+)
+def test_a_failing_report_leaks_nothing_and_keeps_the_exit_code(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    handler: Any,
+    code: int,
+) -> None:
+    monkeypatch.setattr(cli, "_commands", lambda: {"stub": _stub("stub", handler)})
+
+    def broken(*_a: Any, **_k: Any) -> int:
+        raise OSError("SECRET")
+
+    monkeypatch.setattr(cli, "_report", broken)
+    got = cli.main(["stub", "--json"])
+    out = capsys.readouterr()
+    assert got == code
+    assert "SECRET" not in out.out + out.err
+
+
+def test_a_failing_report_on_an_internal_error_exits_1(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(_inv: Invocation) -> int:
+        raise RuntimeError("SECRET")
+
+    monkeypatch.setattr(cli, "_commands", lambda: {"stub": _stub("stub", boom)})
+    monkeypatch.setattr(cli, "_report", lambda *_a, **_k: (_ for _ in ()).throw(OSError("SECRET")))
+    got = cli.main(["stub", "--json"])
+    out = capsys.readouterr()
+    assert got == 1
+    assert "SECRET" not in out.out + out.err
+
+
+def test_unwritable_streams_during_a_report_do_not_leak(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        cli, "_commands", lambda: {"stub": _stub("stub", _fail_with("refused.declined"))}
+    )
+    monkeypatch.setattr("sys.stderr", _BrokenWrite())
+    monkeypatch.setattr("sys.stdout", _BrokenWrite())
+    assert cli.main(["stub", "--json"]) == 20
+    assert "SECRET" not in capsys.readouterr().out
+
+
+def test_a_signal_while_reporting_wins(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        cli, "_commands", lambda: {"stub": _stub("stub", _fail_with("refused.declined"))}
+    )
+
+    def signalled(*_a: Any, **_k: Any) -> int:
+        os.kill(os.getpid(), signal.SIGTERM)  # our own exact PID
+        return 20
+
+    monkeypatch.setattr(cli, "_report", signalled)
+    assert cli.main(["stub", "--json"]) == 143
+    assert capsys.readouterr() == ("", "")
+
+
+def test_a_signal_while_reporting_an_internal_error_wins(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(_inv: Invocation) -> int:
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(cli, "_commands", lambda: {"stub": _stub("stub", boom)})
+
+    def signalled(*_a: Any, **_k: Any) -> int:
+        os.kill(os.getpid(), signal.SIGHUP)
+        return 1
+
+    monkeypatch.setattr(cli, "_report", signalled)
+    assert cli.main(["stub"]) == 129
+
+
+def test_a_partial_handler_install_is_restored(monkeypatch: pytest.MonkeyPatch) -> None:
+    from self_improve import sigexit
+
+    before = {s: signal.getsignal(s) for s in sigexit.SIGNALS}
+    real = signal.signal
+    calls = 0
+
+    def flaky(sig: int, handler: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("install failed")
+        return real(sig, handler)
+
+    monkeypatch.setattr(signal, "signal", flaky)
+    with pytest.raises(RuntimeError), sigexit.installed():
+        pass
+    monkeypatch.undo()
+    assert {s: signal.getsignal(s) for s in before} == before
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_a_flush_failure_exits_1_without_text(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stream: str
+) -> None:
+    monkeypatch.setattr(cli, "_commands", lambda: {"stub": _stub("stub", lambda _i: 0)})
+    monkeypatch.setattr(f"sys.{stream}", _Boom())
+    assert cli.main(["stub"]) == 1
+    out = capsys.readouterr()
+    assert "SECRET" not in out.out + out.err
+
+
 def _stub(
     name: str,
     handler: Any,
@@ -597,10 +811,6 @@ def _stub(
 
         return Command(**{**stub.__dict__, "error_document": error_document})
     return stub
-
-
-def test_the_stub_helper_matches_the_real_namespace() -> None:
-    assert isinstance(argparse.Namespace(), argparse.Namespace)
 
 
 def test_each_command_module_exports_the_command_of_its_own_name() -> None:

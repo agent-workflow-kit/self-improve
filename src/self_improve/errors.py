@@ -220,7 +220,9 @@ class Condition:
     state: str
     message: str
     required: tuple[str, ...] = ()
-    """``details`` keys beyond ``reason`` that the schema requires for this row."""
+    """``details`` keys beyond ``reason`` that the interface requires for this row."""
+    nullable: tuple[str, ...] = ()
+    """Keys the caller must pass but may pass as ``None`` (then omitted from ``details``)."""
 
 
 def _build() -> dict[str, Condition]:
@@ -341,7 +343,16 @@ def _build() -> dict[str, Condition]:
             )
         )
     for reason, state in REFUSAL_STATES.items():
-        extra = ("state", "expected") if reason == "not_ready" else ()
+        extra: tuple[str, ...] = ()
+        nullable: tuple[str, ...] = ()
+        if reason == "not_ready":
+            extra = ("state", "expected")
+        elif reason == "refused_target":
+            extra = ("rule",)
+        elif reason == "plugin_cache":
+            # A path under a marketplace directory has no plugin or version (interface.md).
+            extra = ("source",)
+            nullable = ("plugin", "version")
         rows.append(
             Condition(
                 f"refused.{reason}",
@@ -351,6 +362,7 @@ def _build() -> dict[str, Condition]:
                 state,
                 _REFUSED_MESSAGES[reason],
                 extra,
+                nullable,
             )
         )
     for reason in NOTHING_TO_DO_REASONS:
@@ -385,6 +397,9 @@ class CliError(Exception):
         for key in condition.required:
             if details.get(key) is None:
                 raise ValueError(f"condition {name} requires details.{key}")
+        for key in condition.nullable:
+            if key not in details:
+                raise ValueError(f"condition {name} requires details.{key} (or None)")
         if condition.reason is not None:
             details = {"reason": condition.reason, **details}
         text = message if message is not None else condition.message

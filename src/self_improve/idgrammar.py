@@ -130,14 +130,12 @@ def prompt_file_arg(value: str) -> str:
 def resolve_proposal_ref(ref: str, known: Iterable[str]) -> str:
     """Map a full id or a prefix of at least 4 characters after ``sp-`` to one stored id.
 
-    Exact matches win. No match is exit 10; more than one is exit 21 with at most 20 ids.
+    No match is exit 10; more than one is exit 21 with at most 20 ids. (Ids are all 11
+    characters, so a full id can only match itself.)
     """
     if PROPOSAL_PREFIX_RE.fullmatch(ref) is None:
         raise usage("PROPOSAL_ID")
-    ids = set(known)
-    if ref in ids:
-        return ref
-    matches = sorted(i for i in ids if i.startswith(ref))
+    matches = sorted({i for i in known if i.startswith(ref)})
     if not matches:
         raise CliError("not_found", "No such proposal.")
     if len(matches) > 1:

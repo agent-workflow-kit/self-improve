@@ -316,3 +316,15 @@ def stdin_is_tty() -> bool:
         return os.isatty(0)
     except OSError:
         return False
+
+
+def point_at_devnull(fd: int) -> None:
+    """Make ``fd`` write to the null device, so a broken standard stream (a full disk) cannot fail
+    again when the interpreter flushes it at exit. Best effort.
+    """
+    with contextlib.suppress(OSError):
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, fd)
+        finally:
+            os.close(null)
