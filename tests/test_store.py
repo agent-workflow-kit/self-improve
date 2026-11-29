@@ -194,9 +194,7 @@ def test_reopen_is_idempotent(state_root: Path) -> None:
             tx.execute("INSERT INTO draft_slots (day, source, count) VALUES ('d', 's', 3)")
     with store.open_store() as s:
         assert s.conn.execute("SELECT count FROM draft_slots").fetchone()[0] == 3
-        assert s.conn.execute("SELECT value FROM meta").fetchone()[0] == str(
-            store.latest_version()
-        )
+        assert s.conn.execute("SELECT value FROM meta").fetchone()[0] == str(store.latest_version())
 
 
 def _v2(conn: sqlite3.Connection) -> None:
