@@ -30,6 +30,7 @@ dev = [
     "pymarkdownlnt>=0.9.41",
     "jsonschema>=4.26.0",
     "referencing>=0.35",
+    "hatchling>=1.33.0",
 ]
 
 [tool.ruff]
