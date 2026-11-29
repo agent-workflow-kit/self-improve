@@ -26,14 +26,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import stat
+import unicodedata
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from . import config, gateway, parse
 from .errors import CliError
@@ -57,7 +61,7 @@ MAX_PLUGIN_DEPTH = 16
 PLACEHOLDER_PROPOSAL = "sp-aaaaaaaa"
 """The proposal label of a plan check (no row, and so no id, exists yet)."""
 
-OPEN_ORIGIN_KEYS = ("model", "timeout", "max_turns")
+OPEN_ORIGIN_KEYS = ("model", "timeout", "interactive_timeout", "max_turns")
 """The only settings a claude-session config may change; every other origin must be fixed."""
 RESUME_CARRIED_KEYS = ("cwd", "repo")
 """The carry-over table's always-carried settings (claude-session interface, Flags at resume)."""
@@ -84,12 +88,9 @@ CREDENTIAL_PATHS = (
 """claude-session's credential paths for plugin directories (its ``pathrules.CREDENTIAL_PATHS``,
 tag v0.45.2). Its XDG variants are not mirrored: this tool never reads ``XDG_*``."""
 
-_VERSION_RE = re.compile(
-    r"claude-session (\d+)\.(\d+)\.(\d+)"
-    r"(?:(?:a|b|rc)\d{1,9})?(?:\.post\d{1,9})?(?:\.dev\d{1,9})?"
-    r"(?:\+[0-9A-Za-z]{1,32}(?:[._-][0-9A-Za-z]{1,32}){0,8})?\Z",
-    re.ASCII,
-)
+_VERSION_RE = re.compile(r"claude-session (\d+)\.(\d+)\.(\d+)\Z", re.ASCII)
+"""Release versions only: a pre-release, dev or local build (``0.45.2rc1``, ``.dev1``, ``+x``) is
+not the release the minimum names, so it is unparsable here (retro's own gate is untouched)."""
 _SKILL_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]{0,63}):([a-z0-9][a-z0-9-]{0,63})", re.ASCII)
 _LABEL_RE = re.compile(r"file:[0-9a-f]{12,64}", re.ASCII)
 _TOKEN_RE = re.compile(r"[a-z][a-z0-9_]{0,63}", re.ASCII)
@@ -185,15 +186,24 @@ def check_skill_flag(skill: str | None, cfg: config.Config) -> str:
     return skill
 
 
+def _key(path: str) -> str:
+    """A path as compared for the protected places: NFD-normalized and case-folded, always, so a
+    case-insensitive or normalizing file system cannot reach ``~/.SSH`` past the rule (stricter
+    than needed on a case-sensitive one, which fails closed)."""
+    return unicodedata.normalize("NFD", path).casefold()
+
+
 def _home_problem(path: str, home: str) -> str | None:
     """Why ``path`` may not be a plugin directory with respect to ``home`` (lexical), or ``None``.
 
     Not ``$HOME`` or an ancestor of it, and neither containing nor inside a credential path.
+    Compared as ``_key`` values.
     """
+    path, home = _key(path), _key(home)
     if path == "/" or home == path or home.startswith(path.rstrip("/") + "/"):
         return "home"
     for name in CREDENTIAL_PATHS:
-        credential = os.path.join(home, name)
+        credential = os.path.join(home, _key(name))
         if path == credential or path.startswith(credential + "/"):
             return "credential_path"
         if credential.startswith(path.rstrip("/") + "/"):
@@ -225,17 +235,20 @@ def _entries(root: str) -> Iterator[tuple[str, os.stat_result]]:
     Raises ``OSError`` for an unreadable entry and ``_TooBig`` past the entry or depth bounds.
     """
     stack = [(root, 0)]
-    count = 0
+    count = 1  # the root; every entry is counted as it is listed, so the bound bounds memory
     while stack:
         path, depth = stack.pop()
         info = os.lstat(path)
-        count += 1
-        if count > MAX_PLUGIN_ENTRIES or depth > MAX_PLUGIN_DEPTH:
+        if depth > MAX_PLUGIN_DEPTH:
             raise _TooBig
         yield path, info
         if stat.S_ISDIR(info.st_mode):
             with os.scandir(path) as listing:
-                stack.extend((entry.path, depth + 1) for entry in listing)
+                for entry in listing:
+                    count += 1
+                    if count > MAX_PLUGIN_ENTRIES:
+                        raise _TooBig
+                    stack.append((entry.path, depth + 1))
 
 
 class _TooBig(Exception):
@@ -328,7 +341,9 @@ def skill_preflight(cfg: config.Config, skill: str) -> Preflight:
     plugin, name = matched.groups()
     bundled = bundled_plugin_dir()
     directories = [bundled]
-    for configured in cfg.get("draft.plugin_dirs"):
+    # The same directory listed twice is allowed (interface.md): kept once, first position, so
+    # the flags carry it once. Different directories with one plugin name are refused below.
+    for configured in dict.fromkeys(cfg.get("draft.plugin_dirs")):
         check_plugin_dir(configured)
         directories.append(configured)
     names: dict[str, str] = {}
@@ -378,6 +393,171 @@ def _no_symlink_components(path: str) -> None:
             raise _bad_profile() from None
 
 
+# claude-session's YAML loader for a profile file (its ``config.parse_yaml``, tag v0.45.2),
+# re-implemented here so the tree, and so the hash, is the same one: no base-60 numbers
+# (``1:30`` is the string), duplicate keys, merge keys and non-JSON types (timestamps, binary,
+# sets) are refused, and the node, depth and finite-number limits hold.
+_INT, _FLOAT = "tag:yaml.org,2002:int", "tag:yaml.org,2002:float"
+_MERGE = "tag:yaml.org,2002:merge"
+_UNSUPPORTED = ("timestamp", "binary", "set", "omap", "pairs")
+_YAML_MAX_NODES = 100_000
+_YAML_MAX_DEPTH = 64
+
+
+class _Unsupported:
+    """A value of a YAML type with no JSON counterpart (nothing is built from it)."""
+
+
+class _Refused(yaml.YAMLError):
+    """A refusal with no text from the file."""
+
+
+class _ProfileLoader(yaml.CSafeLoader if yaml.__with_libyaml__ else yaml.SafeLoader):  # pyright: ignore[reportGeneralTypeIssues]
+    def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
+        try:
+            return super().construct_object(node, deep=deep)
+        except yaml.YAMLError:
+            raise
+        except Exception:  # e.g. a bad !!bool, an empty !!int, a 5000-digit integer
+            pass
+        raise _Refused("invalid value")
+
+    def flatten_mapping(self, node: yaml.MappingNode) -> None:
+        for key_node, _ in node.value:
+            if key_node.tag == _MERGE:
+                raise _Refused("merge keys are not supported")
+        super().flatten_mapping(node)
+
+    def construct_mapping(self, node: yaml.Node, deep: bool = False) -> dict[Any, Any]:
+        if isinstance(node, yaml.MappingNode):
+            self.flatten_mapping(node)
+            seen: set[tuple[type, Any]] = set()
+            for key_node, _ in node.value:
+                key = self.construct_object(key_node, deep=deep)
+                try:
+                    marker = (type(key), key)  # True and 1 are different keys
+                    duplicate = marker in seen
+                except TypeError:  # unhashable: the base constructor reports it
+                    continue
+                if duplicate:
+                    raise _Refused("duplicate key")
+                seen.add(marker)
+        return super().construct_mapping(node, deep=deep)
+
+    def construct_number(self, node: yaml.Node) -> Any:
+        if ":" in self.construct_scalar(node):  # type: ignore[arg-type]
+            raise _Refused("base-60 numbers are not supported")
+        if node.tag == _INT:
+            return self.construct_yaml_int(node)
+        return self.construct_yaml_float(node)
+
+
+_ProfileLoader.add_constructor(_INT, _ProfileLoader.construct_number)
+_ProfileLoader.add_constructor(_FLOAT, _ProfileLoader.construct_number)
+for _kind in _UNSUPPORTED:
+    _ProfileLoader.add_constructor(
+        f"tag:yaml.org,2002:{_kind}", lambda _loader, _node: _Unsupported()
+    )
+_ProfileLoader.yaml_implicit_resolvers = {
+    first: [(tag, regexp) for tag, regexp in resolvers if tag not in (_INT, _FLOAT)]
+    for first, resolvers in _ProfileLoader.yaml_implicit_resolvers.items()
+}
+# PyYAML's int and float resolvers without their base-60 alternatives.
+_ProfileLoader.add_implicit_resolver(
+    _FLOAT,
+    re.compile(
+        r"""^(?:[-+]?(?:[0-9][0-9_]*)\.[0-9_]*(?:[eE][-+][0-9]+)?
+        |\.[0-9][0-9_]*(?:[eE][-+][0-9]+)?
+        |[-+]?\.(?:inf|Inf|INF)
+        |\.(?:nan|NaN|NAN))$""",
+        re.X,
+    ),
+    list("-+0123456789."),
+)
+_ProfileLoader.add_implicit_resolver(
+    _INT,
+    re.compile(
+        r"""^(?:[-+]?0b[0-1_]+
+        |[-+]?0[0-7_]+
+        |[-+]?(?:0|[1-9][0-9_]*)
+        |[-+]?0x[0-9a-fA-F_]+)$""",
+        re.X,
+    ),
+    list("-+0123456789"),
+)
+
+
+def _yaml_nesting(text: str) -> None:
+    """Refuse nesting past the limit from the event stream, before composing (the composer
+    recurses once per level)."""
+    depth = 0
+    loader = _ProfileLoader(text)
+    try:
+        while loader.check_event():
+            event = loader.get_event()
+            if isinstance(event, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+                depth += 1
+                if depth > _YAML_MAX_DEPTH + 1:
+                    raise _Refused("nested too deep")
+            elif isinstance(event, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+                depth -= 1
+    finally:
+        loader.dispose()
+
+
+def _yaml_check_tree(data: dict[str, Any]) -> None:
+    """Node, depth, string-key, finite-number and JSON-type rules (shared nodes walked once)."""
+    seen: dict[int, tuple[int, int]] = {}
+
+    def walk(node: Any, depth: int) -> tuple[int, int]:
+        if depth > _YAML_MAX_DEPTH:
+            raise _Refused("nested too deep")
+        if not isinstance(node, (dict, list)):
+            if isinstance(node, float) and not math.isfinite(node):
+                raise _Refused("not a finite number")
+            if node is None or isinstance(node, (str, int, float)):
+                return 1, 0
+            raise _Refused("unsupported value type")
+        if id(node) in seen:
+            nodes, height = seen[id(node)]
+            if depth + height > _YAML_MAX_DEPTH:
+                raise _Refused("nested too deep")
+            return nodes, height
+        if isinstance(node, dict):
+            if not all(isinstance(key, str) for key in node):
+                raise _Refused("mapping keys must be strings")
+            children = list(node.values())
+        else:
+            children = node
+        nodes, height = 1, 0
+        for child in children:
+            child_nodes, child_height = walk(child, depth + 1)
+            nodes += child_nodes
+            height = max(height, child_height + 1)
+            if nodes > _YAML_MAX_NODES:
+                raise _Refused("too many nodes")
+        seen[id(node)] = (nodes, height)
+        return nodes, height
+
+    walk(data, 0)
+
+
+def load_profile_yaml(text: str) -> dict[str, Any]:
+    """The mapping claude-session's loader builds from a YAML profile; ``yaml.YAMLError`` or
+    ``ValueError`` when it refuses the file (an empty document, or any other top level, included).
+    """
+    _yaml_nesting(text)
+    loader = _ProfileLoader(text)  # a subclass of the safe loader
+    try:
+        data = loader.get_single_data()
+    finally:
+        loader.dispose()
+    if not isinstance(data, dict):
+        raise ValueError("not a mapping")
+    _yaml_check_tree(data)
+    return data
+
+
 def canonical_profile_bytes(path: str, data: bytes) -> bytes:
     """The bytes claude-session hashes: the canonical JSON of the parsed profile.
 
@@ -385,19 +565,23 @@ def canonical_profile_bytes(path: str, data: bytes) -> bytes:
     separators=(",", ":"), ensure_ascii=False, allow_nan=False)`` and labels it
     ``file:<first 16 hex of the SHA-256 of that text>`` (its ``permission_profiles.py``, tag
     v0.45.2: ``Profile.snapshot`` and ``_canonical``). It is NOT the hash of the file's bytes.
-    A ``.json`` file is read as JSON, anything else as YAML (both through this tool's bounded
-    parsers). A document that is not a mapping, or that cannot be canonicalized, is refused.
+    A ``.json`` file is read as JSON (this tool's bounded parser), anything else as YAML through
+    ``load_profile_yaml``, which builds the tree claude-session's own loader builds.
+    A document that is not a mapping, or that cannot be canonicalized, is refused.
     """
-    kind = "json" if path.endswith(".json") else "yaml"
     try:
-        document = parse.parse_text(kind, data.decode("utf-8"), max_bytes=PROFILE_MAX_BYTES)
+        text = data.decode("utf-8")
+        if path.endswith(".json"):
+            document = parse.parse_text("json", text, max_bytes=PROFILE_MAX_BYTES)
+        else:
+            document = load_profile_yaml(text)
         if not isinstance(document, dict):
             raise ValueError("not a mapping")
         text = json.dumps(
             document, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
         )
         return text.encode("utf-8")
-    except (parse.ParseError, UnicodeError, ValueError, TypeError, RecursionError):
+    except (parse.ParseError, UnicodeError, ValueError, TypeError, RecursionError, yaml.YAMLError):
         raise _bad_profile("The permission profile does not parse.") from None
 
 
@@ -415,14 +599,23 @@ def profile_path(cfg: config.Config, pre: Preflight) -> str:
 def read_profile(path: str, *, bundled: str | None = None) -> Profile:
     """Read the profile once through a no-follow descriptor and hash what claude-session hashes.
 
-    A symlink in any component is refused. For the bundled profile (``bundled`` names the
-    bundled plugin directory, already resolved) only the components below it are checked: the
-    package's own location is trusted. The same ``path`` must then be passed to
-    ``--permission-profile``; a file swapped after this read gives another label in the dry run
-    and fails the plan check.
+    A symlink in any component is refused, except that the home itself may be a symlink (only
+    the components below its resolved path are checked) and, for the bundled profile (``bundled``
+    names the bundled plugin directory, already resolved), the package's own location is
+    trusted. Any other profile must be a regular file owned by this user and not group- or
+    other-writable (the bundled one is exempt: it is the package's own). The same ``path`` must
+    then be passed to ``--permission-profile``; a file swapped after this read gives another label
+    in the dry run and fails the plan check.
     """
-    if bundled is not None and path.startswith(bundled + "/"):
+    is_bundled = bundled is not None and path.startswith(bundled + "/")
+    home = gateway.home_dir()
+    if is_bundled:
+        assert bundled is not None
         for part_end in _below(bundled, path):
+            _no_symlink_components(part_end)
+    elif path.startswith(home.rstrip("/") + "/"):
+        real_home = os.path.realpath(home)
+        for part_end in _below(real_home, real_home + path[len(home.rstrip("/")) :]):
             _no_symlink_components(part_end)
     else:
         _no_symlink_components(path)
@@ -432,6 +625,10 @@ def read_profile(path: str, *, bundled: str | None = None) -> Profile:
         raise _bad_profile() from None
     if not read.regular or read.truncated:
         raise _bad_profile()
+    if not is_bundled and (read.uid != gateway.current_uid() or read.mode & 0o022):
+        raise _bad_profile(
+            "The permission profile must be owned by you and not writable by others."
+        )
     digest = hashlib.sha256(canonical_profile_bytes(path, read.data)).hexdigest()
     return Profile(path, digest)
 
@@ -525,6 +722,9 @@ def launch_flags(
     flags += ["--timeout", _duration(launch.timeout), "--max-turns", str(launch.max_turns)]
     if launch.model is not None:
         flags += ["--model", launch.model]
+    elif resume:
+        # a stale model of the previous run must not be carried (claude-session's --reset)
+        flags += ["--reset", "model"]
     if not resume:
         flags += ["--label", "owner=self-improve", "--label", f"proposal={proposal_id}"]
         for label in labels:
@@ -669,6 +869,9 @@ def settings_ok(
     if resume and csession_dir is None:
         raise ValueError("a resume check needs csession_dir")
     return (
+        # todo(#8): config validation must refuse draft.tools names the permission profile denies
+        # (Agent, Task, WebFetch, NotebookEdit, MultiEdit...) because plan.tools is post-denial:
+        # claude-session drops denied bare names and aliases, so such a name never matches here.
         sorted(plan.tools or []) == sorted(launch.tools)
         and plan.implicit_done is False
         and plan.mode == "headless"

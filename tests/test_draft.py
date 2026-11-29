@@ -46,6 +46,21 @@ def make_plugin(base: Path, name: str, skill: str = "improve", manifest: bool = 
     return root
 
 
+def profile_file(path: Path, text: str, mode: int = 0o644) -> Path:
+    """A profile file this user owns and others cannot write (the umask may be looser)."""
+    path.write_text(text)
+    path.chmod(mode)
+    return path
+
+
+def tidy(root: Path) -> None:
+    """Make ``root`` and everything below it pass the tree rules (so only a path rule can
+    refuse it)."""
+    for path in [root, *root.rglob("*")]:
+        if not path.is_symlink():
+            path.chmod(0o755 if path.is_dir() else 0o644)
+
+
 @pytest.fixture
 def plugins(isolated_environment: Path) -> Path:
     base = isolated_environment / "plugins"
@@ -125,16 +140,23 @@ def test_skill_file_must_be_a_regular_file(plugins: Path) -> None:
     )
 
 
+def path_rule(directory: Path) -> str:
+    """The rule that refuses ``directory`` (it must be ``unsafe_plugin_dir``, exit 12), read from
+    the message ``unsafe_plugin_dir`` carries: ``(<rule>)``."""
+    with pytest.raises(CliError) as exc:
+        preflight(plugin_dirs=[str(directory)])
+    assert reason(exc) == (12, "unsafe_plugin_dir")
+    return exc.value.message.split("(", 1)[1].split(")", 1)[0]
+
+
 def test_home_itself_is_refused(isolated_environment: Path) -> None:
-    isolated_environment.chmod(0o755)
-    assert raises_preflight(plugin_dirs=[str(isolated_environment)]) == (12, "unsafe_plugin_dir")
+    tidy(isolated_environment)
+    assert path_rule(isolated_environment) == "home"
 
 
 def test_an_ancestor_of_home_is_refused(isolated_environment: Path) -> None:
-    assert raises_preflight(plugin_dirs=[str(isolated_environment.parent)]) == (
-        12,
-        "unsafe_plugin_dir",
-    )
+    tidy(isolated_environment.parent)
+    assert path_rule(isolated_environment.parent) == "home"
     assert raises_preflight(plugin_dirs=["/"]) == (12, "unsafe_plugin_dir")
 
 
@@ -144,24 +166,55 @@ def test_an_ancestor_of_home_is_refused(isolated_environment: Path) -> None:
 def test_inside_a_credential_path_is_refused(isolated_environment: Path, sub: str) -> None:
     target = isolated_environment / sub
     target.mkdir(parents=True, exist_ok=True)
-    assert raises_preflight(plugin_dirs=[str(target)]) == (12, "unsafe_plugin_dir")
+    tidy(target)
+    assert path_rule(target) == "credential_path"
 
 
 def test_containing_a_credential_path_is_refused(isolated_environment: Path) -> None:
-    (isolated_environment / ".local").mkdir(exist_ok=True)
-    assert raises_preflight(plugin_dirs=[str(isolated_environment / ".local")]) == (
-        12,
-        "unsafe_plugin_dir",
-    )
+    tidy(isolated_environment / ".local")
+    assert path_rule(isolated_environment / ".local") == "credential_path"
 
 
-def test_a_symlink_into_a_credential_path_is_refused(
+def test_a_symlinked_parent_into_a_credential_path_is_refused_by_the_realpath_rule(
     isolated_environment: Path, plugins: Path
 ) -> None:
-    (isolated_environment / ".claude").mkdir()
-    link = plugins / "link"
-    link.symlink_to(isolated_environment / ".claude")
-    assert raises_preflight(plugin_dirs=[str(link)]) == (12, "unsafe_plugin_dir")
+    inner = isolated_environment / ".claude" / "inner"
+    inner.mkdir(parents=True)
+    tidy(isolated_environment / ".claude")
+    (plugins / "link").symlink_to(isolated_environment / ".claude")
+    # the path as written has no protected prefix and no component of the plugin is a symlink
+    # (the link is its parent), so only the realpath rule can refuse it
+    assert path_rule(plugins / "link" / "inner") == "credential_path"
+
+
+def test_dotdot_into_a_credential_path_is_refused_by_the_realpath_rule(
+    isolated_environment: Path, plugins: Path
+) -> None:
+    (isolated_environment / ".ssh" / "p").mkdir(parents=True)
+    tidy(isolated_environment / ".ssh")
+    assert path_rule(plugins / ".." / ".ssh" / "p") == "credential_path"
+
+
+def test_a_symlinked_home_does_not_hide_a_credential_path(
+    isolated_environment: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (isolated_environment / ".ssh" / "p").mkdir(parents=True)
+    tidy(isolated_environment / ".ssh")
+    alias = tmp_path / "homelink"
+    alias.symlink_to(isolated_environment)
+    monkeypatch.setattr(gateway, "home_dir", lambda: str(alias))
+    assert path_rule(isolated_environment / ".ssh" / "p") == "credential_path"
+
+
+def test_protected_places_are_compared_case_and_unicode_insensitively(
+    isolated_environment: Path,
+) -> None:
+    target = isolated_environment / ".SSH" / "plug"
+    target.mkdir(parents=True)
+    tidy(isolated_environment / ".SSH")
+    assert path_rule(target) == "credential_path"
+    assert path_rule(Path(str(isolated_environment).upper())) == "home"
+    assert draft._key("é") == draft._key("e\u0301")  # NFC and NFD spell one key
 
 
 def test_other_directories_under_home_are_allowed(plugins: Path) -> None:
@@ -215,6 +268,56 @@ def test_fifo_inside_the_plugin_is_refused(plugins: Path) -> None:
     assert raises_preflight(plugin_dirs=[str(root)]) == (12, "unsafe_plugin_dir")
 
 
+def nest(root: Path, levels: int) -> None:
+    here = root
+    for index in range(levels):
+        here = here / f"d{index}"
+        here.mkdir()
+        here.chmod(0o755)
+
+
+def test_tree_depth_bound_is_sixteen_levels(plugins: Path) -> None:
+    ok = make_plugin(plugins, "deep", "x")
+    nest(ok, draft.MAX_PLUGIN_DEPTH)
+    assert preflight(plugin_dirs=[str(ok)])
+    too = make_plugin(plugins, "deeper", "x")
+    nest(too, draft.MAX_PLUGIN_DEPTH + 1)
+    with pytest.raises(CliError) as exc:
+        preflight(plugin_dirs=[str(too)])
+    assert "(too_large)" in exc.value.message
+
+
+def test_the_entry_bound_stops_a_listing_early(
+    plugins: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = make_plugin(plugins, "acme", "rewrite")
+    monkeypatch.setattr(draft, "MAX_PLUGIN_ENTRIES", 10)
+    listed = 0
+    real = os.scandir
+
+    class Endless:
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def __iter__(self) -> Any:
+            nonlocal listed
+            while True:
+                listed += 1
+                yield type("E", (), {"path": f"/nowhere/{listed}"})()
+
+    def scandir(path: Any) -> Any:
+        return Endless() if str(path) == str(root) else real(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", scandir)
+        with pytest.raises(draft._TooBig):
+            list(draft._entries(str(root)))
+    assert listed <= 10  # counted as listed, not after the whole directory is in memory
+
+
 def test_oversize_tree_is_refused(plugins: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = make_plugin(plugins, "acme", "rewrite")
     monkeypatch.setattr(draft, "MAX_PLUGIN_ENTRIES", 3)
@@ -233,11 +336,25 @@ def test_manifest_name_decides_not_the_directory_name(plugins: Path) -> None:
 
 
 def test_two_configured_plugins_with_one_name_are_refused(plugins: Path) -> None:
-    one = make_plugin(plugins / ".." / "plugins", "acme", "a")
+    one = make_plugin(plugins, "acme", "a")
     other_base = plugins / "other"
     other_base.mkdir()
     two = make_plugin(other_base, "acme", "b")
-    assert raises_preflight(plugin_dirs=[str(one), str(two)]) == (12, "unsafe_plugin_dir")
+    with pytest.raises(CliError) as exc:
+        preflight(plugin_dirs=[str(one), str(two)])
+    assert reason(exc) == (12, "unsafe_plugin_dir")
+    assert "(duplicate_plugin_name)" in exc.value.message
+
+
+def test_the_same_directory_listed_twice_is_kept_once(plugins: Path) -> None:
+    root = make_plugin(plugins, "acme", "rewrite")
+    pre = preflight(skill="acme:rewrite", skill_marker="m", plugin_dirs=[str(root), str(root)])
+    assert pre.plugin_dirs == (draft.bundled_plugin_dir(), str(root))
+    other = make_plugin(plugins, "beta", "x")
+    pre = preflight(
+        skill="acme:rewrite", skill_marker="m", plugin_dirs=[str(root), str(other), str(root)]
+    )
+    assert pre.plugin_dirs == (draft.bundled_plugin_dir(), str(root), str(other))
 
 
 @pytest.mark.parametrize("text", ["{", "[]", '{"name": 5}', '{"name": "a:b"}', '{"x": 1}'])
@@ -267,7 +384,20 @@ def test_version_too_old(fake_script: FakeScript) -> None:
     assert reason(exc) == (12, "claude_session_too_old")
 
 
-@pytest.mark.parametrize("raw", ["", "nonsense", "session-audit 0.45.2", "claude-session 1.x"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "nonsense",
+        "session-audit 0.45.2",
+        "claude-session 1.x",
+        "claude-session 0.45.2rc1",
+        "claude-session 0.45.2.dev1",
+        "claude-session 0.45.2+local",
+        "claude-session 0.45.2.post1",
+        "claude-session 0.45",
+    ],
+)
 def test_version_unparseable_is_claude_session_error(fake_script: FakeScript, raw: str) -> None:
     fake_script.script("claude-session", "version", {"raw": raw})
     with pytest.raises(CliError) as exc:
@@ -319,17 +449,15 @@ def test_bundled_profile_hash_is_the_canonical_json_hash() -> None:
 
 
 def test_profile_hash_ignores_key_order_and_layout(tmp_path: Path) -> None:
-    a = tmp_path / "a.yaml"
-    b = tmp_path / "b.json"
-    a.write_text("sandbox: {x: 1}\npermissions:\n  deny: [A]\n")
-    b.write_text('{"permissions": {"deny": ["A"]}, "sandbox": {"x": 1}}')
+    a = profile_file(tmp_path / "a.yaml", "sandbox: {x: 1}\npermissions:\n  deny: [A]\n")
+    b = profile_file(tmp_path / "b.json", '{"permissions": {"deny": ["A"]}, "sandbox": {"x": 1}}')
     assert draft.read_profile(str(a)).sha256 == draft.read_profile(str(b)).sha256
 
 
 def test_profile_symlink_in_any_component_is_refused(tmp_path: Path) -> None:
     real = tmp_path / "real"
     real.mkdir()
-    (real / "p.yaml").write_text("permissions: {}\n")
+    profile_file(real / "p.yaml", "permissions: {}\n")
     (tmp_path / "linkdir").symlink_to(real)
     (real / "link.yaml").symlink_to(real / "p.yaml")
     for path in (tmp_path / "linkdir" / "p.yaml", real / "link.yaml"):
@@ -342,8 +470,7 @@ def test_profile_symlink_in_any_component_is_refused(tmp_path: Path) -> None:
     "text", ["- a\n- b\n", "", "{", "a: !!python/object:os.system x\n", "d: 2026-01-01\n"]
 )
 def test_profile_that_does_not_parse_to_a_mapping_is_refused(tmp_path: Path, text: str) -> None:
-    path = tmp_path / "p.yaml"
-    path.write_text(text)
+    path = profile_file(tmp_path / "p.yaml", text)
     with pytest.raises(CliError) as exc:
         draft.read_profile(str(path))
     assert reason(exc) == (12, "launch_settings_mismatch")
@@ -353,10 +480,121 @@ def test_profile_directory_missing_and_oversize_are_refused(tmp_path: Path) -> N
     for path in (tmp_path, tmp_path / "missing.yaml"):
         with pytest.raises(CliError):
             draft.read_profile(str(path))
-    big = tmp_path / "big.yaml"
-    big.write_text("a: " + "x" * (draft.PROFILE_MAX_BYTES + 10))
+    big = profile_file(tmp_path / "big.yaml", "a: " + "x" * (draft.PROFILE_MAX_BYTES + 10))
     with pytest.raises(CliError):
         draft.read_profile(str(big))
+
+
+def test_profile_that_is_not_a_regular_file_is_refused(tmp_path: Path) -> None:
+    fifo = tmp_path / "p.yaml"
+    os.mkfifo(fifo, 0o644)
+    with pytest.raises(CliError) as exc:
+        draft.read_profile(str(fifo))
+    assert reason(exc) == (12, "launch_settings_mismatch")
+
+
+def test_profile_of_another_owner_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = profile_file(tmp_path / "p.yaml", "a: 1\n")
+    assert draft.read_profile(str(path))
+    monkeypatch.setattr(gateway, "current_uid", lambda: os.geteuid() + 1)
+    with pytest.raises(CliError) as exc:
+        draft.read_profile(str(path))
+    assert reason(exc) == (12, "launch_settings_mismatch")
+
+
+@pytest.mark.parametrize("mode", [0o664, 0o646, 0o666, 0o622])
+def test_profile_writable_by_others_is_refused(tmp_path: Path, mode: int) -> None:
+    path = profile_file(tmp_path / "p.yaml", "a: 1\n", mode)
+    with pytest.raises(CliError) as exc:
+        draft.read_profile(str(path))
+    assert reason(exc) == (12, "launch_settings_mismatch")
+
+
+def test_profile_modes_without_write_for_others_pass(tmp_path: Path) -> None:
+    for mode in (0o600, 0o644, 0o640, 0o444):
+        assert draft.read_profile(str(profile_file(tmp_path / f"p{mode}.yaml", "a: 1\n", mode)))
+
+
+def test_bundled_profile_is_exempt_from_the_owner_and_mode_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundled = draft.bundled_plugin_dir()
+    path = os.path.join(bundled, draft.BUNDLED_PROFILE)
+    monkeypatch.setattr(gateway, "current_uid", lambda: os.geteuid() + 1)
+    assert draft.read_profile(path, bundled=bundled)
+    with pytest.raises(CliError):  # the same file is not exempt when not named as bundled
+        draft.read_profile(path)
+
+
+def test_a_symlinked_home_does_not_block_a_home_profile(
+    isolated_environment: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    profile_file(isolated_environment / "p.yaml", "a: 1\n")
+    alias = tmp_path / "homelink"
+    alias.symlink_to(isolated_environment)
+    monkeypatch.setattr(gateway, "home_dir", lambda: str(alias))
+    cfg = make_cfg(permission_profile="~/p.yaml")
+    pre = draft.skill_preflight(cfg, "self-improve:improve")
+    path = draft.profile_path(cfg, pre)
+    assert path == str(alias / "p.yaml")
+    assert draft.read_profile(path).path == path
+
+
+def test_a_symlink_below_a_symlinked_home_is_still_refused(
+    isolated_environment: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    profile_file(elsewhere / "p.yaml", "a: 1\n")
+    (isolated_environment / "sub").symlink_to(elsewhere)
+    alias = tmp_path / "homelink"
+    alias.symlink_to(isolated_environment)
+    monkeypatch.setattr(gateway, "home_dir", lambda: str(alias))
+    with pytest.raises(CliError) as exc:
+        draft.read_profile(str(alias / "sub" / "p.yaml"))
+    assert reason(exc) == (12, "launch_settings_mismatch")
+
+
+def canonical(text: str) -> str:
+    return draft.canonical_profile_bytes("p.yaml", text.encode()).decode()
+
+
+def test_profile_yaml_builds_the_tree_claude_session_builds() -> None:
+    assert canonical("a: 1:30\n") == '{"a":"1:30"}'  # no base-60 numbers
+    assert canonical("a: yes\nb: off\nd: 010\ne: 1_000\ng: .5\n") == (
+        '{"a":true,"b":false,"d":8,"e":1000,"g":0.5}'
+    )
+    assert canonical('a: "Bash(x <<: y)"\n') == '{"a":"Bash(x <<: y)"}'
+    assert canonical("# note <<: foo\na: 1\n") == '{"a":1}'
+    assert canonical("a: &x [1, 2]\nb: *x\n") == '{"a":[1,2],"b":[1,2]}'
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a: 1\na: 2\n",  # duplicate key
+        "a: 1\n'a': 2\n",
+        "a: !!int 1:30\n",  # a tagged base-60 number
+        "a: !!float 1:30.5\n",
+        "a: &x {b: 1}\nc:\n  <<: *x\n",  # a real merge key
+        "<<: {a: 1}\n",
+        "d: 2026-01-01\n",  # timestamps
+        "d: !!binary aGk=\n",
+        "d: !!set {a, b}\n",
+        "1: a\n",  # non-string key
+        "a: .inf\n",
+        "a: .nan\n",
+        "a: " + "[" * 70 + "]" * 70 + "\n",  # nested too deep
+        "",
+        "- a\n",
+    ],
+)
+def test_profile_yaml_refusals_match_claude_session(text: str) -> None:
+    with pytest.raises(CliError) as exc:
+        draft.canonical_profile_bytes("p.yaml", text.encode())
+    assert reason(exc) == (12, "launch_settings_mismatch")
 
 
 def test_configured_profile_path_expands_home(isolated_environment: Path) -> None:
@@ -415,14 +653,25 @@ def test_resume_flags_drop_cwd_and_labels_only() -> None:
     expected = list(start)
     for item in removed:
         expected.remove(item)
-    assert resume == expected
+    assert resume == [*expected, "--reset", "model"]  # no model: a stale one is reset
     assert "--kind" in resume and "--reads-third-party" in resume
+
+
+def test_resume_resets_the_model_only_when_there_is_none() -> None:
+    flags = draft.launch_flags(
+        make_launch(model="m1"), prompt_file="/p", input_files=[], proposal_id="x", resume=True
+    )
+    assert "--reset" not in flags and flags[flags.index("--model") + 1] == "m1"
+    start = draft.launch_flags(make_launch(), prompt_file="/p", input_files=[], proposal_id="x")
+    assert "--reset" not in start and "--model" not in start
 
 
 def test_subsecond_timeout_is_milliseconds() -> None:
     cfg = make_cfg(timeout="1.5s")
     pre = draft.skill_preflight(cfg, "self-improve:improve")
-    launch = draft.launch_of(cfg, pre, draft.read_profile(draft.profile_path(cfg, pre)))
+    launch = draft.launch_of(
+        cfg, pre, draft.read_profile(draft.profile_path(cfg, pre), bundled=pre.bundled)
+    )
     flags = draft.launch_flags(launch, prompt_file="/p", input_files=[], proposal_id="x")
     assert flags[flags.index("--timeout") + 1] == "1500ms"
 
@@ -445,7 +694,11 @@ def good_doc(launch: draft.Launch, **over: Any) -> dict[str, Any]:
 
 
 def plan_document(over: dict[str, Any]) -> dict[str, Any]:
-    """The fake's default dry-run plan with ``over`` merged in (as the fake prints it)."""
+    """The fake's default start dry-run plan with ``over`` merged in (as the fake prints it)."""
+    return _merge(fake_module().dry_run(new=True), over)
+
+
+def fake_module() -> Any:
     path = Path(__file__).resolve().parent / "fakebin" / "claude-session"
     sys.path.insert(0, str(path.parent))
     try:
@@ -456,7 +709,7 @@ def plan_document(over: dict[str, Any]) -> dict[str, Any]:
         loader.exec_module(module)
     finally:
         sys.path.remove(str(path.parent))
-    return _merge(module.dry_run(), over)
+    return module
 
 
 def _merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
@@ -494,8 +747,41 @@ def test_good_plan_passes_and_validates_against_the_pinned_schema(
     fake_script: FakeScript, gate_parts: tuple[draft.Launch, statedir.StateDir]
 ) -> None:
     launch, _ = gate_parts
-    assert run_gate(fake_script, gate_parts).cwd == "/fake/cwd"
+    assert run_gate(fake_script, gate_parts).cwd == "/fake/state/sessions/cs-aaaaaaaa/work"
     assert schemacheck.errors(plan_document(good_doc(launch)), PLAN_SCHEMA) == []
+
+
+def test_the_fakes_start_plan_is_what_a_real_start_prints() -> None:
+    doc = plan_document({})
+    assert doc["csession_id"] is None and doc["taints"] is True
+    assert doc["profile"]["builtin"] is True and doc["cwd"].endswith("/sessions/cs-aaaaaaaa/work")
+    assert len(doc["origins"]) >= 24
+    for key in (
+        "env.allow",
+        "env_allowlist_only",
+        "permission_profile_file",
+        "interactive_timeout",
+    ):
+        assert key in doc["origins"]
+
+
+@pytest.mark.parametrize("step", ["start_dry_run", "resume_dry_run", "exec_dry_run"])
+@pytest.mark.parametrize("code", [0, 12, 20])
+def test_every_document_the_fake_prints_validates_against_the_pinned_schema(
+    step: str, code: int
+) -> None:
+    fake = fake_module()
+    run = 2 if step == "resume_dry_run" else 1
+    if code == 0:
+        doc = fake.dry_run(run, new=step == "start_dry_run")
+    else:
+        doc = fake.failure_doc(step, [], run, code)
+    assert schemacheck.errors(doc, PLAN_SCHEMA) == []
+    assert (doc["would_fail"], doc["would_refuse"]) == {
+        0: (None, None),
+        12: ("claude_not_found", None),
+        20: (None, "live"),
+    }[code]
 
 
 # One failing field each: every clause of ``ok`` refuses.
@@ -530,6 +816,7 @@ CLAUSES = {
     "origin_repo": {"origins": {"tools": "repo"}},
     "origin_derived": {"origins": {"cwd": "derived"}},
     "origin_previous_run_on_start": {"origins": {"cwd": "previous_run"}},
+    "origin_repo_previous_run_on_start": {"origins": {"repo": "previous_run"}},
     "origin_unknown_key": {"origins": {"new_setting": "config"}},
 }
 
@@ -549,7 +836,12 @@ def test_open_origin_keys_may_come_from_config(
     run_gate(
         fake_script,
         gate_parts,
-        origins={"model": "config", "timeout": "repo", "max_turns": "config"},
+        origins={
+            "model": "config",
+            "timeout": "repo",
+            "interactive_timeout": "config",
+            "max_turns": "config",
+        },
     )
 
 
@@ -643,8 +935,6 @@ def test_bad_output_or_exit_is_claude_session_error(
         {"implicit_done": "no"},
         {"cwd": None},
         {"origins": {"tools": 5}},
-        {"would_fail": "Bad Token!"},
-        {"would_refuse": "bogus"},
         {"profile": {"env": {"allow": "PATH"}}},
         {"sandbox": {"mode": 3}},
     ],
@@ -654,6 +944,50 @@ def test_schema_mismatch_is_claude_session_error(
 ) -> None:
     exc = mismatch(fake_script, gate_parts, **over)
     assert reason(exc) == (12, "claude_session_error")
+
+
+@pytest.mark.parametrize(
+    ("over", "code"),
+    [
+        ({"would_fail": "Bad Token!"}, 12),
+        ({"would_fail": "a" * 65}, 12),
+        ({"would_fail": "caf\u00e9"}, 12),
+        ({"would_fail": "1abc"}, 12),
+        ({"would_fail": ""}, 12),
+        ({"would_refuse": "bogus"}, 20),
+        ({"would_refuse": "LIVE"}, 20),
+    ],
+)
+def test_a_bad_would_fail_or_would_refuse_token_is_claude_session_error(
+    fake_script: FakeScript,
+    gate_parts: tuple[draft.Launch, statedir.StateDir],
+    over: dict[str, Any],
+    code: int,
+) -> None:
+    """Each document carries the exit code its field needs, so the token check is what refuses
+    it (not the exit/document consistency check)."""
+    launch, state = gate_parts
+    fake_script.script(
+        "claude-session", "start_dry_run", {"exit": code, "doc": good_doc(launch, **over)}
+    )
+    with pytest.raises(CliError) as exc:
+        draft.LaunchGate(launch, state).start_plan()
+    assert reason(exc) == (12, "claude_session_error")
+    assert "end_reason" not in exc.value.details
+
+
+def test_the_longest_valid_would_fail_token_is_kept(
+    fake_script: FakeScript, gate_parts: tuple[draft.Launch, statedir.StateDir]
+) -> None:
+    launch, state = gate_parts
+    token = "a" + "b" * 63
+    fake_script.script(
+        "claude-session", "start_dry_run", {"exit": 12, "doc": good_doc(launch, would_fail=token)}
+    )
+    with pytest.raises(CliError) as exc:
+        draft.LaunchGate(launch, state).start_plan()
+    assert reason(exc) == (12, "launch_settings_mismatch")
+    assert exc.value.details["end_reason"] == token
 
 
 def test_missing_field_is_claude_session_error(
@@ -726,8 +1060,7 @@ def test_missing_binary_in_the_plan_check(
 def test_swapped_profile_file_changes_the_label_and_fails(
     fake_script: FakeScript, tmp_path: Path
 ) -> None:
-    profile = tmp_path / "p.yaml"
-    profile.write_text("permissions:\n  deny: [A]\n")
+    profile = profile_file(tmp_path / "p.yaml", "permissions:\n  deny: [A]\n")
     cfg = make_cfg(permission_profile=str(profile))
     pre = draft.skill_preflight(cfg, cfg.get("draft.skill"))
     launch = draft.launch_of(cfg, pre, draft.read_profile(str(profile)))
@@ -743,24 +1076,23 @@ def test_swapped_profile_file_changes_the_label_and_fails(
 
 
 def _write(path: Path, text: str) -> Path:
-    path.write_text(text)
-    return path
+    return profile_file(path, text)
 
 
-def test_plugin_dir_swapped_after_preflight_is_caught_by_the_flags(
-    fake_script: FakeScript, plugins: Path
-) -> None:
+def test_flags_carry_exactly_the_preflight_dirs(fake_script: FakeScript, plugins: Path) -> None:
     root = make_plugin(plugins, "acme", "rewrite")
     cfg = make_cfg(skill="acme:rewrite", skill_marker="m", plugin_dirs=[str(root)])
     pre = draft.skill_preflight(cfg, cfg.get("draft.skill"))
-    launch = draft.launch_of(cfg, pre, draft.read_profile(draft.profile_path(cfg, pre)))
+    launch = draft.launch_of(
+        cfg, pre, draft.read_profile(draft.profile_path(cfg, pre), bundled=pre.bundled)
+    )
     state = statedir.ensure_state_dir()
-    draft.LaunchGate(launch, state)
     fake_script.script("claude-session", "start_dry_run", {"doc": good_doc(launch)})
     draft.LaunchGate(launch, state).start_plan()
     argv = fake_script.calls("claude-session")[-1]["argv"]
     dirs = [argv[i + 1] for i, a in enumerate(argv) if a == "--plugin-dir"]
     assert dirs == [draft.bundled_plugin_dir(), str(root)]  # exactly what preflight settled
+    assert dirs == list(pre.plugin_dirs)
 
 
 def test_start_dry_run_runs_once_whatever_the_candidate_count(
@@ -973,5 +1305,8 @@ def test_permission_label_ok() -> None:
     assert not draft.permission_label_ok("file:" + "c" * 16, sha)
     assert not draft.permission_label_ok("file:" + sha[:16] + "\n", sha)
     assert not draft.permission_label_ok("FILE:" + sha[:16], sha)
+    assert not draft.permission_label_ok("x file:" + sha[:16], sha)  # contains, not starts with
+    assert not draft.permission_label_ok("xfile:" + sha[:16], sha)
+    assert not draft.permission_label_ok("file:" + sha[:16] + " file:" + sha[:16], sha)
     assert not draft.permission_label_ok("name", sha)
     assert not draft.permission_label_ok(None, sha)
