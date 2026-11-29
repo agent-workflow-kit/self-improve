@@ -18,6 +18,7 @@ import os
 import pwd
 import selectors
 import signal
+import stat
 import subprocess
 import time
 from dataclasses import dataclass
@@ -328,3 +329,53 @@ def point_at_devnull(fd: int) -> None:
             os.dup2(null, fd)
         finally:
             os.close(null)
+
+
+def uid() -> int:
+    """The real user id whose password-database home holds the config this tool trusts."""
+    return os.getuid()
+
+
+@dataclass(frozen=True)
+class FileRead:
+    """What ``read_nofollow`` saw on one open descriptor, so a check and the read cannot diverge.
+
+    ``regular`` is false for a FIFO, a directory or a device (``data`` is then empty and nothing
+    was read). ``truncated`` means the file is longer than ``max_bytes`` (``data`` holds exactly
+    ``max_bytes`` bytes).
+    """
+
+    data: bytes
+    mode: int
+    uid: int
+    regular: bool
+    truncated: bool
+
+
+def read_nofollow(path: str, max_bytes: int) -> FileRead:
+    """Read at most ``max_bytes`` bytes of a regular file without following a symlink.
+
+    A symlink as the last component raises ``OSError`` with ``ELOOP`` (``O_NOFOLLOW``), a missing
+    file ``FileNotFoundError``. The file is opened non-blocking so a FIFO never hangs the open,
+    and ``fstat`` on the same descriptor must show a regular file before the first read. The
+    mode and owner come from that descriptor, never from a separate ``stat`` of the path.
+    """
+    if max_bytes < 0:
+        raise ValueError("max_bytes must not be negative")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return FileRead(b"", info.st_mode, info.st_uid, False, False)
+        chunks: list[bytes] = []
+        left = max_bytes + 1
+        while left > 0:
+            chunk = os.read(fd, min(left, _CHUNK))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            left -= len(chunk)
+        data = b"".join(chunks)
+        return FileRead(data[:max_bytes], info.st_mode, info.st_uid, True, len(data) > max_bytes)
+    finally:
+        os.close(fd)
