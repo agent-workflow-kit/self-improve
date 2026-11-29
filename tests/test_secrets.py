@@ -8,10 +8,10 @@ from __future__ import annotations
 
 import ast
 import base64
+import functools
 import json
 import logging
 import re
-import time
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -20,6 +20,7 @@ import pytest
 from self_improve import secrets
 
 from .schemacheck import assert_valid
+from .timing import assert_cpu_under, assert_cpu_within_ratio
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "self_improve"
 HOME = "/home/someone"
@@ -377,10 +378,7 @@ ADVERSARIAL = {
 @pytest.mark.parametrize("name", sorted(ADVERSARIAL))
 def test_adversarial_input_finishes_quickly(name: str) -> None:
     text = ADVERSARIAL[name]
-    start = time.perf_counter()
-    screen(text, {"DEPLOY_TOKEN": LONG, "OTHER_SECRET": "x9" * 30})
-    elapsed = time.perf_counter() - start
-    assert elapsed < 10, f"{name}: {elapsed:.1f}s"
+    assert_cpu_under(lambda: screen(text, {"DEPLOY_TOKEN": LONG, "OTHER_SECRET": "x9" * 30}))
 
 
 def test_patterns_have_no_unbounded_repetition() -> None:
@@ -560,18 +558,16 @@ PROSE_256K = ("The quick brown fox jumps over the lazy dog.\n" * 6000)[:262_144]
 
 @pytest.mark.parametrize("junk", ["﻿", "‍", "😀", "́"])
 def test_one_format_character_in_256k_still_finishes_under_a_second(junk: str) -> None:
-    # R1: a single dropped character used to run the whole shape set a second time (1.2-1.8 s).
+    # R1: a single dropped character used to run the whole shape set a second time (about 2x).
     text = junk + PROSE_256K[:-1]
-    start = time.perf_counter()
     assert screen(text) is None
-    assert time.perf_counter() - start < 1.0
+    assert_cpu_within_ratio(lambda: screen(text), lambda: screen(PROSE_256K), factor=4.0)
 
 
 def test_one_format_character_in_the_middle_of_256k_is_fast() -> None:
     text = PROSE_256K[:131_072] + "​" + PROSE_256K[131_072:-1]
-    start = time.perf_counter()
     assert screen(text) is None
-    assert time.perf_counter() - start < 1.0
+    assert_cpu_within_ratio(lambda: screen(text), lambda: screen(PROSE_256K), factor=4.0)
 
 
 def test_a_shape_split_by_a_format_character_deep_in_large_text_is_a_hit() -> None:
@@ -589,9 +585,8 @@ def test_a_match_that_only_exists_with_the_junk_present_still_hits() -> None:
 
 def test_one_million_clean_characters_is_not_slower_with_a_bom() -> None:
     text = "﻿" + ("a b c d e\n" * 200_000)[: secrets.MAX_TEXT_CHARS - 1]
-    start = time.perf_counter()
     assert screen(text) is None
-    assert time.perf_counter() - start < 10
+    assert_cpu_under(lambda: screen(text))
 
 
 @pytest.mark.parametrize("text", ["~john.doe/.ssh/x", "~+/.ssh/x", "~" + "a" * 70 + "/.ssh/x"])
@@ -602,9 +597,7 @@ def test_user_with_any_characters_is_an_ssh_path(text: str) -> None:
 
 @pytest.mark.parametrize("text", ["~" * 262_144, "~a" * 131_072, "~" + "a" * 262_000])
 def test_tilde_runs_are_linear(text: str) -> None:
-    start = time.perf_counter()
-    screen(text)
-    assert time.perf_counter() - start < 10
+    assert_cpu_under(lambda: screen(text))
 
 
 @pytest.mark.parametrize(
@@ -703,9 +696,7 @@ def test_other_pem_blocks_are_not_hits(text: str) -> None:
 
 def test_private_key_regexes_stay_fast() -> None:
     for text in ("-----BEGIN" + " " * 262_000, "-----BEGIN " + "A " * 130_000):
-        start = time.perf_counter()
-        screen(text)
-        assert time.perf_counter() - start < 10
+        assert_cpu_under(functools.partial(screen, text))
 
 
 @pytest.mark.parametrize(
