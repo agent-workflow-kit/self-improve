@@ -120,7 +120,7 @@ From architecture §20 and the seed: *what is audited, when, output, how improve
 | `edit.py` | Pair rules, character rules, apply to bytes, result checks, the bounded changed-line count and hunks, the markdown line-form rule. |
 | `apply.py` | The write sequence, pre-image copies, `undo`, apply recovery by one hash decision. |
 | `render.py` | The review view, diff, injective escape. |
-| `audit.py`, `log.py` | `audit.jsonl` and `log.jsonl` writers. |
+| `audit.py`, `log.py`, `appendlog.py` | `audit.jsonl` (`prepare`, then `attempted`, then `finish`; `recover` for a crashed attempt) and `log.jsonl` (one function per record kind, fields checked against closed patterns so no text enters). `appendlog.py` is the shared appender: lock, no-follow descriptor, torn-line healing, `fsync` before return, cut-back on failure. |
 | `hooks.py` | Hook runner, payload builders. |
 | `cron.py` | Block build, install, uninstall. |
 | `gateway.py` | The only place that runs subprocesses (claude-session, session-audit, crontab, hooks). |
