@@ -105,7 +105,12 @@ def test_no_config_gives_the_documented_defaults(home: Path) -> None:
     assert d["scan"]["risk"] == ["high", "medium"] and len(d["scan"]["classes"]) == 5
     assert d["redaction"] == {"mask_env": []}
     assert d["retention"] == {"proposals": 90 * 86400, "backups": 90 * 86400, "open": 60 * 86400}
-    assert d["hooks"] == {"pre-draft": [], "pre-accept": [], "post-accept": [], "post-attention": []}
+    assert d["hooks"] == {
+        "pre-draft": [],
+        "pre-accept": [],
+        "post-accept": [],
+        "post-attention": [],
+    }
     assert c.get("limits.max_pairs") == 20
 
 
@@ -151,7 +156,8 @@ def test_group_and_other_readable_files_are_fine(home: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("mode", "reason"), [(0o620, "group_writable"), (0o602, "other_writable"), (0o666, "group_writable")]
+    ("mode", "reason"),
+    [(0o620, "group_writable"), (0o602, "other_writable"), (0o666, "group_writable")],
 )
 def test_writable_config_file_is_unsafe(home: Path, mode: int, reason: str) -> None:
     path = write(home, "config.yaml", "draft: {model: evil}\n", mode)
@@ -394,7 +400,12 @@ def test_dropin_order_is_lexical_by_name_and_only_yaml_names_count(home: Path) -
         write(home, f"config.d/{name}", f"draft: {{model: {model}}}\n")
     c = load()
     assert c.data["draft"]["model"] == "lower"  # 10-a, 2-b, B, a: the last is a.yaml
-    assert [s for s in c.sources] == ["config.d/10-a.yaml", "config.d/2-b.yaml", "config.d/B.yaml", "config.d/a.yaml"]
+    assert [s for s in c.sources] == [
+        "config.d/10-a.yaml",
+        "config.d/2-b.yaml",
+        "config.d/B.yaml",
+        "config.d/a.yaml",
+    ]
 
 
 def test_scalar_in_a_later_file_replaces_a_mapping_and_is_then_invalid(home: Path) -> None:
@@ -476,8 +487,8 @@ def test_huge_dropin_names_the_file(home: Path) -> None:
         "a: &a [x, x, x, x, x, x, x, x, x]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\n"
         "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]\nd: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]\n"
         "e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]\nf: [*e, *e, *e, *e, *e, *e, *e, *e, *e]\n",
-        "a: \"\\0\"\n",
-        "draft: {model: \"a\\0\"}\n",
+        'a: "\\0"\n',
+        'draft: {model: "a\\0"}\n',
     ],
 )
 def test_hostile_yaml_is_config_invalid(home: Path, text: str) -> None:
@@ -753,7 +764,8 @@ def test_timeouts_are_normalized_to_seconds(home: Path) -> None:
         home,
         "config.yaml",
         "draft: {timeout: 2m}\nretention: {proposals: 2d, open: 3h}\n"
-        "hooks: {post-accept: [{cmd: a, timeout: 500ms}, {cmd: b}, {cmd: c, timeout: 1m, async: true}]}\n",
+        "hooks: {post-accept: [{cmd: a, timeout: 500ms}, {cmd: b},\n"
+        "  {cmd: c, timeout: 1m, async: true}]}\n",
     )
     d = load().data
     assert d["draft"]["timeout"] == 120
@@ -789,7 +801,17 @@ def test_marker_may_come_from_another_file_than_the_skill(home: Path) -> None:
 
 @pytest.mark.parametrize(
     "pattern",
-    ["**/SKILL.md", "~/x/**", "/abs/*.md", "*.pem", ".env", "id_*", "~", "/a/b?c", "**/skills/**/*.md"],
+    [
+        "**/SKILL.md",
+        "~/x/**",
+        "/abs/*.md",
+        "*.pem",
+        ".env",
+        "id_*",
+        "~",
+        "/a/b?c",
+        "**/skills/**/*.md",
+    ],
 )
 def test_valid_glob_patterns(home: Path, pattern: str) -> None:
     assert config.glob_pattern_error(pattern) is None
