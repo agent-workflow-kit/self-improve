@@ -128,7 +128,8 @@
         "no_timestamps",
         "old_rules",
         "project_from_dir",
-        "cost_invalid"
+        "cost_invalid",
+        "rolled_up"
       ]
     },
     "category": {
@@ -164,6 +165,7 @@
         "runner_lost",
         "session_not_started",
         "claude_session_error",
+        "agent_spawn_error",
         "session_failed",
         "no_artifact",
         "artifact_invalid",
@@ -900,6 +902,23 @@
       "additionalProperties": true,
       "description": "Per session: items that existed, items kept and how many were dropped by which cap."
     },
+    "item_kind": {
+      "enum": [
+        "prompt",
+        "assistant",
+        "tool_call",
+        "tool_error",
+        "denial",
+        "interruption",
+        "rejection",
+        "compaction",
+        "subagent",
+        "turn",
+        "outcome",
+        "agent_error"
+      ],
+      "description": "A digest item kind (interface.md Digest, Items). turn, outcome and agent_error exist from DIGEST_FORMAT 4."
+    },
     "evidence": {
       "type": "object",
       "properties": {
@@ -1459,6 +1478,29 @@
             "$ref": "session-audit-defs.json#/$defs/stored_candidate"
           },
           "maxItems": 20
+        },
+        "superseded": {
+          "type": "boolean",
+          "description": "Optional. True when a later done retro with the same key exists (the retro list row's meaning). Printed by retro show and export retros."
+        },
+        "mode": {
+          "enum": [
+            "headless",
+            "interactive"
+          ],
+          "description": "How the retro was launched; always printed, absent in older documents (headless)."
+        },
+        "agent_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^ag-[a-z2-7]{8}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The agent-spawn agent of an interactive retro (null for headless or before 16a recorded it); always printed, absent in older documents."
         }
       },
       "required": [
@@ -1560,6 +1602,7 @@
                   "runner_lost",
                   "session_not_started",
                   "claude_session_error",
+                  "agent_spawn_error",
                   "session_failed",
                   "no_artifact",
                   "artifact_invalid",
@@ -1671,6 +1714,13 @@
         },
         "superseded": {
           "type": "boolean"
+        },
+        "mode": {
+          "enum": [
+            "headless",
+            "interactive"
+          ],
+          "description": "How the retro was launched; always printed, absent in older documents (headless)."
         }
       },
       "required": [
@@ -1749,6 +1799,7 @@
                   "runner_lost",
                   "session_not_started",
                   "claude_session_error",
+                  "agent_spawn_error",
                   "session_failed",
                   "no_artifact",
                   "artifact_invalid",
@@ -1806,6 +1857,439 @@
           }
         }
       ]
+    },
+    "publication_id": {
+      "type": "string",
+      "minLength": 11,
+      "maxLength": 11,
+      "pattern": "^pb-[a-z2-7]{8}(?![\\s\\S])",
+      "description": "A retro publication id (pb- and 8 base32 characters)."
+    },
+    "publish_target_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32,
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}(?![\\s\\S])",
+      "description": "A key of publish.targets."
+    },
+    "publication_state": {
+      "enum": [
+        "sending",
+        "published",
+        "failed",
+        "unknown",
+        "canceled"
+      ],
+      "description": "sending (claimed, holds a lease), published, failed (definitely not delivered), unknown (may have been delivered), canceled (never sent)."
+    },
+    "publication_reason": {
+      "enum": [
+        "not_sent",
+        "spawn_failed",
+        "write_failed",
+        "target_exists",
+        "link_unsupported",
+        "runner_lost",
+        "command_failed",
+        "command_timeout",
+        "command_signaled",
+        "output_limit",
+        "stdin_incomplete",
+        "interrupted",
+        "hook_vetoed",
+        "hook_escalated",
+        "audit_failed",
+        "target_unsafe",
+        "lease_lost"
+      ],
+      "description": "Why a publication is failed, unknown or canceled (interface, Retro publish, Idempotency); a published row has none."
+    },
+    "publish_pipeline": {
+      "type": "object",
+      "properties": {
+        "redacted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mentions": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "html": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "images": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "links": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "slash_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "markers": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "redacted",
+        "mentions",
+        "html",
+        "images",
+        "links",
+        "slash_lines",
+        "markers"
+      ],
+      "additionalProperties": true,
+      "description": "How many times each step of the publish text pipeline changed model text (interface, Retro publish, Text pipeline): redacted (markers written), mentions (@ and its references), html (<), images (![), links (://, ]( and www.), slash_lines (a leading space added) and markers (<U+XXXX> written by the sanitizer)."
+    },
+    "publication": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "session-audit-defs.json#/$defs/publication_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retro_id": {
+          "$ref": "session-audit-defs.json#/$defs/retro_id"
+        },
+        "target": {
+          "$ref": "session-audit-defs.json#/$defs/publish_target_name"
+        },
+        "target_type": {
+          "enum": [
+            "command",
+            "file"
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "session-audit-defs.json#/$defs/publication_state"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "$ref": "session-audit-defs.json#/$defs/publication_reason"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "payload_sha256": {
+          "$ref": "session-audit-defs.json#/$defs/sha256"
+        },
+        "payload_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1048576
+        },
+        "payload_format": {
+          "const": 1
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "summary",
+              "findings",
+              "candidates"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true
+        },
+        "again_of": {
+          "anyOf": [
+            {
+              "$ref": "session-audit-defs.json#/$defs/publication_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actor": {
+          "anyOf": [
+            {
+              "$ref": "session-audit-defs.json#/$defs/actor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "confirmed": {
+          "enum": [
+            "prompt",
+            "yes"
+          ]
+        },
+        "ref": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "pattern": "^[A-Za-z0-9._~:/?#@!$&'()*+,;=%\\[\\]-]{1,512}(?![\\s\\S])",
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "anyOf": [
+            {
+              "$ref": "session-audit-defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finished_at": {
+          "anyOf": [
+            {
+              "$ref": "session-audit-defs.json#/$defs/timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "retro_id",
+        "target",
+        "target_type",
+        "state",
+        "reason",
+        "payload_sha256",
+        "payload_bytes",
+        "payload_format",
+        "include",
+        "again_of",
+        "actor",
+        "confirmed",
+        "ref",
+        "created_at",
+        "finished_at"
+      ],
+      "additionalProperties": true,
+      "description": "A publication (the retro_publications row without its lease and hashes of the target). For a dry run id, state, created_at and finished_at are null and actor and confirmed are what a run would record; ref is the command's own text (grammar-checked, untrusted)."
+    },
+    "publish_payload": {
+      "type": "object",
+      "properties": {
+        "format": {
+          "const": "session-audit.publish/1"
+        },
+        "retro_id": {
+          "$ref": "session-audit-defs.json#/$defs/retro_id"
+        },
+        "key": {
+          "$ref": "session-audit-defs.json#/$defs/sha256"
+        },
+        "digest_sha256": {
+          "$ref": "session-audit-defs.json#/$defs/sha256"
+        },
+        "created_at": {
+          "$ref": "session-audit-defs.json#/$defs/timestamp"
+        },
+        "finished_at": {
+          "$ref": "session-audit-defs.json#/$defs/timestamp"
+        },
+        "sessions": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 500
+        },
+        "include": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "summary",
+              "findings",
+              "candidates"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true
+        },
+        "summary": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 0,
+              "maxLength": 1048576,
+              "x-untrusted": true
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "findings": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "$ref": "session-audit-defs.json#/$defs/finding_id"
+                  },
+                  "category": {
+                    "$ref": "session-audit-defs.json#/$defs/category"
+                  },
+                  "severity": {
+                    "enum": [
+                      "low",
+                      "medium",
+                      "high"
+                    ]
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "detail": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "evidence": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "session-audit-defs.json#/$defs/evidence"
+                    },
+                    "minItems": 1,
+                    "maxItems": 8
+                  }
+                },
+                "required": [
+                  "id",
+                  "category",
+                  "severity",
+                  "title",
+                  "detail",
+                  "evidence"
+                ],
+                "additionalProperties": true
+              },
+              "maxItems": 50
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "candidates": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "$ref": "session-audit-defs.json#/$defs/candidate_id"
+                  },
+                  "target_class": {
+                    "$ref": "session-audit-defs.json#/$defs/target_class"
+                  },
+                  "risk": {
+                    "enum": [
+                      "high",
+                      "medium"
+                    ]
+                  },
+                  "target_hint": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "proposal": {
+                    "type": "string",
+                    "minLength": 0,
+                    "maxLength": 1048576,
+                    "x-untrusted": true
+                  },
+                  "findings": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "session-audit-defs.json#/$defs/finding_id"
+                    },
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "uniqueItems": true
+                  }
+                },
+                "required": [
+                  "id",
+                  "target_class",
+                  "risk",
+                  "target_hint",
+                  "proposal",
+                  "findings"
+                ],
+                "additionalProperties": true
+              },
+              "maxItems": 20
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "body": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1048576,
+          "x-untrusted": true
+        }
+      },
+      "required": [
+        "format",
+        "retro_id",
+        "key",
+        "digest_sha256",
+        "created_at",
+        "finished_at",
+        "sessions",
+        "include",
+        "summary",
+        "findings",
+        "candidates",
+        "body"
+      ],
+      "additionalProperties": true,
+      "description": "The payload of a command target, format 1 (interface, Retro publish, Payload): what the command reads on stdin. summary, title, detail, target_hint, proposal and body are untrusted model text, already redacted and neutralized; body is also fenced, the other fields are not."
     },
     "ingest_files": {
       "type": "object",
@@ -1952,6 +2436,15 @@
         "pruned_sessions": {
           "type": "integer",
           "minimum": 0
+        },
+        "retro_agents": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rollups": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Rolled-up rows of pruned sessions (printed from the release that adds rollup; a reader treats a missing key as 0)."
         }
       },
       "required": [
@@ -2007,8 +2500,19 @@
                 "already_running",
                 "in_use",
                 "cron_block_malformed",
+                "publish_disabled",
+                "unattended_disabled",
+                "target_unsafe",
+                "not_publishable",
+                "payload_too_large",
+                "payload_changed",
+                "previous_unknown",
+                "publish_limit",
                 "claude_session_missing",
                 "claude_session_too_old",
+                "agent_spawn_missing",
+                "agent_spawn_too_old",
+                "agent_spawn_error",
                 "store_unwritable",
                 "no_readable_roots",
                 "skill_not_found",
@@ -2017,6 +2521,9 @@
                 "session_not_started",
                 "claude_session_error",
                 "crontab_unavailable",
+                "ingest_busy",
+                "publish_failed",
+                "publish_unknown",
                 "no_artifact",
                 "artifact_invalid",
                 "identity_mismatch",
@@ -2059,6 +2566,15 @@
               "maxItems": 20,
               "uniqueItems": true
             },
+            "deleted": {
+              "type": "array",
+              "items": {
+                "$ref": "session-audit-defs.json#/$defs/retro_id"
+              },
+              "maxItems": 1000,
+              "uniqueItems": true,
+              "description": "retro delete: the retros that were deleted when a later step failed."
+            },
             "field": {
               "type": "string",
               "minLength": 1,
@@ -2070,7 +2586,9 @@
               "enum": [
                 "pre-retro",
                 "post-retro",
-                "post-attention"
+                "post-attention",
+                "pre-publish",
+                "post-publish"
               ]
             },
             "outcome": {
@@ -2082,6 +2600,9 @@
               "maxLength": 64,
               "pattern": "^[a-z][a-z0-9_]{0,63}(?![\\s\\S])",
               "description": "A claude-session token."
+            },
+            "publication_id": {
+              "$ref": "session-audit-defs.json#/$defs/publication_id"
             }
           },
           "required": [],
@@ -2125,7 +2646,15 @@
                       "store_newer",
                       "already_running",
                       "in_use",
-                      "cron_block_malformed"
+                      "cron_block_malformed",
+                      "publish_disabled",
+                      "unattended_disabled",
+                      "target_unsafe",
+                      "not_publishable",
+                      "payload_too_large",
+                      "payload_changed",
+                      "previous_unknown",
+                      "publish_limit"
                     ]
                   }
                 }
@@ -2156,6 +2685,9 @@
                     "enum": [
                       "claude_session_missing",
                       "claude_session_too_old",
+                      "agent_spawn_missing",
+                      "agent_spawn_too_old",
+                      "agent_spawn_error",
                       "store_unwritable",
                       "no_readable_roots",
                       "skill_not_found",
@@ -2163,7 +2695,10 @@
                       "launch_settings_mismatch",
                       "session_not_started",
                       "claude_session_error",
-                      "crontab_unavailable"
+                      "crontab_unavailable",
+                      "ingest_busy",
+                      "publish_failed",
+                      "publish_unknown"
                     ]
                   }
                 }
@@ -2325,6 +2860,96 @@
           }
         }
       ]
+    },
+    "rollup_counts": {
+      "type": "object",
+      "properties": {
+        "complete": {
+          "type": "boolean",
+          "description": "False when the budget stopped the pass (the next pass resumes) or the ingest lease was busy."
+        },
+        "sessions": {
+          "type": "object",
+          "properties": {
+            "rolled": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "remaining": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "rolled",
+            "remaining"
+          ],
+          "additionalProperties": true,
+          "description": "rolled: sessions the pass finished; remaining: candidates the budget left for later."
+        },
+        "waiting": {
+          "type": "object",
+          "properties": {
+            "present": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "first_seen_gone": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "no_clean_ingest": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "rereading": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "present",
+            "first_seen_gone",
+            "no_clean_ingest",
+            "rereading"
+          ],
+          "additionalProperties": true,
+          "description": "Candidates the gate held back, by the first reason that applied (interface, Counting rules 9): present (also a transcript root that lists no project directory), first_seen_gone, no_clean_ingest (no clean full ingest has finished since a file was first seen absent), rereading."
+        },
+        "events": {
+          "type": "object",
+          "properties": {
+            "rolled": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "kept": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "rolled",
+            "kept"
+          ],
+          "additionalProperties": true,
+          "description": "rolled: event rows replaced by totals; kept: counted events of finished sessions that stay events."
+        },
+        "rows": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Rolled-up rows written (or, in a dry run, that would be written)."
+        }
+      },
+      "required": [
+        "complete",
+        "sessions",
+        "waiting",
+        "events",
+        "rows"
+      ],
+      "additionalProperties": true,
+      "description": "What one rollup pass did (or, in a dry run, would do now)."
     }
   }
 }

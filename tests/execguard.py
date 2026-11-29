@@ -1,0 +1,106 @@
+"""Refuse to exec any real external binary during tests.
+
+Deny by default: only the running interpreter and the two fakes in ``tests/fakebin`` may be
+executed, by name or by path. A bare name is resolved like ``execvp`` does, with the ``PATH`` of
+the ``env`` given to the call (an empty ``env`` means an empty environment, not "unset") and
+relative ``PATH`` entries and relative paths resolved against the call's ``cwd``. A bare name
+that resolves to nothing is let through (the caller gets the ordinary "not found" error,
+which is harmless); a name containing a separator that resolves to nothing fails closed.
+Installed by an autouse fixture.
+
+Out of scope, and not caught: code that captured an exec function before installation (for
+example ``from os import posix_spawn`` at import time), ``os.fork`` followed by an exec,
+``ctypes`` calls into libc, and ``_posixsubprocess.fork_exec``. The boundary test
+(``tests/test_boundary.py``) keeps product code away from all of those.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+FAKEBIN = Path(__file__).resolve().parent / "fakebin"
+ALLOWED_FAKES = ("claude-session", "session-audit")
+
+
+class RealExecRefused(AssertionError):
+    """A test tried to run a real external program."""
+
+
+def allowed_paths() -> set[str]:
+    paths = {os.path.realpath(sys.executable)}
+    paths.update(os.path.realpath(FAKEBIN / name) for name in ALLOWED_FAKES)
+    return paths
+
+
+def _resolve(name: str, env: Any, cwd: Any) -> str | None:
+    """The file ``name`` would exec, or ``None`` when it resolves to nothing."""
+    base = os.fsdecode(cwd) if cwd is not None else None
+
+    def anchored(path: str) -> str:
+        return path if base is None or os.path.isabs(path) else os.path.join(base, path)
+
+    if os.sep in name:
+        candidate = anchored(name)
+        return candidate if os.path.exists(candidate) else None
+    for entry in os.get_exec_path(env):
+        candidate = anchored(os.path.join(os.fsdecode(entry) or ".", name))
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def check(file: object, env: Any = None, cwd: Any = None) -> None:
+    """Raise ``RealExecRefused`` unless ``file`` is an allowed executable."""
+    name = os.fsdecode(file)  # type: ignore[arg-type]
+    resolved = _resolve(name, env, cwd)
+    if resolved is None:
+        if os.sep in name:
+            raise RealExecRefused(f"tests may not exec {name!r}: it resolves to nothing")
+        return
+    if os.path.realpath(resolved) not in allowed_paths():
+        raise RealExecRefused(f"tests may not exec real binary {name!r} ({resolved})")
+
+
+def install(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_popen = subprocess.Popen
+
+    class GuardedPopen(real_popen):  # type: ignore[type-arg, misc]
+        def __init__(self, args: Any, *pargs: Any, **kwargs: Any) -> None:
+            if kwargs.get("shell"):
+                raise RealExecRefused("tests may not use a shell")
+            argv0 = kwargs.get("executable") or (
+                args if isinstance(args, (str, bytes)) else args[0]
+            )
+            check(argv0, kwargs.get("env"), kwargs.get("cwd"))
+            super().__init__(args, *pargs, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", GuardedPopen)
+
+    def refuse_system(*_a: Any, **_k: Any) -> int:
+        raise RealExecRefused("tests may not call os.system")
+
+    monkeypatch.setattr(os, "system", refuse_system)
+
+    def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def guarded(file: Any, *a: Any, **k: Any) -> Any:
+            # spawn*/exec* take (mode, path) or (path); posix_spawn takes (path, ...).
+            target = a[0] if isinstance(file, int) and a else file
+            check(target)
+            return fn(file, *a, **k)
+
+        return guarded
+
+    for name in (
+        "execv", "execve", "execvp", "execvpe", "execl", "execle", "execlp", "execlpe",
+        "spawnv", "spawnve", "spawnvp", "spawnvpe", "spawnl", "spawnle", "spawnlp",
+        "spawnlpe", "posix_spawn", "posix_spawnp",
+    ):  # fmt: skip
+        if hasattr(os, name):
+            monkeypatch.setattr(os, name, wrap(getattr(os, name)))

@@ -1,28 +1,302 @@
-"""Gateway for self-improve: the single boundary for subprocess and HTTP calls.
+"""Gateway for self-improve: the single boundary to the outside world.
 
-Every call to an external program (sibling awkit tools, git, gh, glab, claude, ...) or an HTTP
-endpoint goes through this module, so tests can substitute fakes (e.g. via tests/fakebin/).
-Commands are always passed as argv lists, never through a shell. Untrusted or agent-generated
-text must go through ``stdin`` or files, never through argv or env.
+Every subprocess, the password-database home directory, the clock and the controlling terminal
+are reached through this module and nowhere else (``tests/test_boundary.py`` enforces it), so
+tests substitute fakes by patching the functions here. Callers must use attribute access
+(``gateway.now()``), never ``from .gateway import now``, so a patch is seen everywhere.
+
+Commands are always argv lists, never shell strings. Untrusted or agent-generated text must go
+through ``stdin`` or files, never through argv or env.
 """
 
 from __future__ import annotations
 
+import contextlib
+import errno
+import math
+import os
+import pwd
+import selectors
+import signal
 import subprocess
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import TextIO
+
+DEFAULT_MAX_OUTPUT = 8 * 1024 * 1024
+"""Per-stream cap in bytes for stdout and for stderr."""
+DEFAULT_GRACE = 2.0
+"""Seconds between the group SIGTERM and the group SIGKILL."""
+DRAIN_SECONDS = 1.0
+"""Time allowed to collect what a killed child had already written."""
+TTY_PATH = "/dev/tty"
+
+_CHUNK = 65536
+
+
+class GatewayError(Exception):
+    """An environment lookup that the gateway could not answer."""
+
+
+class NoTerminalError(GatewayError):
+    """There is no controlling terminal to open."""
+
+
+@dataclass(frozen=True)
+class CallResult:
+    """The outcome of one external call; a call that did not finish cleanly is not ``ok``.
+
+    ``returncode`` is the child's (negative: killed by that signal) or ``None`` when it never
+    started. ``timed_out`` and ``truncated`` mean the process group was killed by the gateway.
+    """
+
+    argv: tuple[str, ...]
+    returncode: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool = False
+    truncated: bool = False
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0 and not self.timed_out and not self.truncated
+
+
+MAX_TIMEOUT = 86400.0
+"""Upper bound in seconds for ``timeout`` and ``grace`` (one day); larger is a programmer error."""
+
+
+def _check_seconds(name: str, value: float) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a number of seconds")
+    if not math.isfinite(value) or value > MAX_TIMEOUT:
+        raise ValueError(f"{name} must be finite and at most {MAX_TIMEOUT:.0f} seconds")
 
 
 def run(
     argv: list[str],
     *,
+    timeout: float,
     stdin: str | None = None,
-    timeout: float | None = None,
-) -> subprocess.CompletedProcess[str]:
-    """Run ``argv`` without a shell and capture its text output."""
-    return subprocess.run(
-        argv,
-        input=stdin,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
+    max_output: int = DEFAULT_MAX_OUTPUT,
+    grace: float = DEFAULT_GRACE,
+    cwd: str | None = None,
+    env: dict[str, str] | None = None,
+) -> CallResult:
+    """Run ``argv`` without a shell, in its own process group, and capture bounded output.
+
+    Past ``timeout`` seconds, or once either output stream exceeds ``max_output`` bytes, the
+    child's process group gets SIGTERM, then SIGKILL after ``grace`` seconds, and the call is
+    reported as failed (``timed_out`` or ``truncated``) with the output read so far. A child
+    that has already exited when the deadline passes is not a timeout.
+
+    Contract:
+
+    - ``timeout`` and ``grace`` are validated before anything starts: a non-finite value or one
+      above ``MAX_TIMEOUT`` raises ``ValueError`` (a programmer error). Zero or negative means an
+      immediate timeout.
+    - A call that cannot be started returns a failed result (``returncode`` ``None`` and an
+      ``error``) instead of raising: a missing executable, a NUL byte in an argument, the
+      executable or an environment value, or text that cannot be encoded (lone surrogates in
+      argv, env or ``stdin``). The error never repeats the argument text.
+    - Any exception after the child has started (``KeyboardInterrupt`` included) first kills and
+      reaps the child's process group, then propagates.
+    - A clean exit is final: background descendants that outlive a clean call are not killed
+      (only a timeout, the output cap or an exception kill the group). ``env=None`` inherits
+      this process's environment, so callers pass an explicit minimal ``env``.
+    """
+    if not argv or not all(isinstance(a, str) for a in argv):
+        raise ValueError("argv must be a non-empty list of strings")
+    _check_seconds("timeout", timeout)
+    _check_seconds("grace", grace)
+    try:
+        stdin_bytes = None if stdin is None else stdin.encode("utf-8")
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL if stdin_bytes is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return _not_started(argv, f"{type(exc).__name__}: {exc.strerror or 'OS error'}")
+    except (ValueError, UnicodeError) as exc:
+        reason = "an argument, the environment or stdin cannot be passed to a process"
+        return _not_started(argv, f"{type(exc).__name__}: {reason}")
+    out: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+    deadline = time.monotonic() + timeout
+    try:
+        state = _pump(proc, stdin_bytes, out, max_output, deadline)
+        if state == "done":
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                state = "timeout"
+        if state == "timeout" and _leader_state(proc.pid, proc) != "running":
+            state = "done"  # the child exited as the deadline passed: not a timeout
+            _pump(proc, None, out, max_output, time.monotonic() + DRAIN_SECONDS)
+        elif state != "done":
+            _kill_group(proc, grace)
+            _pump(proc, None, out, max_output, time.monotonic() + DRAIN_SECONDS)
+        proc.wait()
+    except BaseException:
+        _kill_group(proc, grace)
+        with contextlib.suppress(Exception):
+            proc.wait()
+        raise
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+    return CallResult(
+        tuple(argv),
+        proc.returncode,
+        bytes(out["stdout"][:max_output]).decode("utf-8", "replace"),
+        bytes(out["stderr"][:max_output]).decode("utf-8", "replace"),
+        timed_out=state == "timeout",
+        truncated=state == "truncated",
     )
+
+
+def _not_started(argv: list[str], error: str) -> CallResult:
+    return CallResult(tuple(argv), None, "", "", error=error)
+
+
+def _pump(
+    proc: subprocess.Popen[bytes],
+    stdin_bytes: bytes | None,
+    out: dict[str, bytearray],
+    max_output: int,
+    deadline: float,
+) -> str:
+    """Feed stdin and read both streams until EOF; return done, timeout or truncated."""
+    sel = selectors.DefaultSelector()
+    pending = memoryview(stdin_bytes or b"")
+    if proc.stdin is not None:
+        if pending:
+            os.set_blocking(proc.stdin.fileno(), False)
+            sel.register(proc.stdin, selectors.EVENT_WRITE, "stdin")
+        else:
+            proc.stdin.close()
+    for name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+        if stream is not None and not stream.closed:
+            os.set_blocking(stream.fileno(), False)
+            sel.register(stream, selectors.EVENT_READ, name)
+    try:
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return "timeout"
+            for key, _ in sel.select(remaining):
+                if key.data == "stdin":
+                    try:
+                        sent = os.write(key.fd, pending[:_CHUNK])
+                        pending = pending[sent:]
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno != errno.EPIPE:
+                            raise
+                        pending = pending[len(pending) :]
+                    if not pending:
+                        sel.unregister(key.fileobj)
+                        key.fileobj.close()  # type: ignore[union-attr]
+                    continue
+                try:
+                    data = os.read(key.fd, _CHUNK)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    sel.unregister(key.fileobj)
+                    continue
+                buf = out[key.data]
+                buf.extend(data)
+                if len(buf) > max_output:
+                    return "truncated"
+        return "done"
+    finally:
+        sel.close()
+
+
+def _kill_group(proc: subprocess.Popen[bytes], grace: float) -> None:
+    """SIGTERM the child's process group, wait up to ``grace`` for the leader, then SIGKILL.
+
+    The leader is never reaped before the final signal, so the group id cannot have been
+    reused: the only pid ever signalled is the one this call started. Where ``os.waitid`` exists
+    the leader's exit ends the grace early (``WNOWAIT``). Where it does not (macOS) the leader
+    cannot be polled without reaping it, so the full grace is waited out and SIGKILL is always
+    sent (ESRCH ignored); the leader stays an unreaped zombie until the caller's ``wait``.
+    """
+    pgid = proc.pid
+    if _leader_state(pgid, proc) == "reaped":
+        return  # reaped elsewhere: the group id may belong to someone else now
+    _signal_group(pgid, signal.SIGTERM)
+    end = time.monotonic() + grace
+    if hasattr(os, "waitid"):
+        state = _leader_state(pgid, proc)
+        while time.monotonic() < end and state == "running":
+            time.sleep(0.01)
+            state = _leader_state(pgid, proc)
+        if state == "reaped":
+            return
+    else:
+        while (left := end - time.monotonic()) > 0:
+            time.sleep(min(0.01, left))
+    _signal_group(pgid, signal.SIGKILL)
+
+
+def _signal_group(pgid: int, sig: signal.Signals) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, sig)
+
+
+def _leader_state(pid: int, proc: subprocess.Popen[bytes] | None = None) -> str:
+    """``running``, ``exited`` (not reaped) or ``reaped`` (gone: its group id is not ours).
+
+    Uses ``WNOWAIT`` so the leader stays unreaped; without ``os.waitid`` it can only poll
+    ``proc`` (which reaps), so callers needing an unreaped leader must not call it there.
+    """
+    if hasattr(os, "waitid"):
+        try:
+            done = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            return "reaped"
+        return "running" if done is None else "exited"
+    if proc is None:
+        return "running"
+    return "running" if proc.poll() is None else "reaped"
+
+
+def home_dir() -> str:
+    """The user's home directory from the password database, never from ``$HOME``."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError as exc:
+        raise GatewayError("no password-database entry for the current user") from exc
+
+
+def now() -> datetime:
+    """The current time, timezone-aware UTC."""
+    return datetime.now(UTC)
+
+
+def monotonic() -> float:
+    """A monotonic clock in seconds, for deadlines."""
+    return time.monotonic()
+
+
+def open_tty() -> TextIO:
+    """Open the controlling terminal for reading and writing.
+
+    TODO(#33): the human confirmation adds the foreground-process-group check on top of this.
+    """
+    try:
+        fd = os.open(TTY_PATH, os.O_RDWR | os.O_NOCTTY)
+    except OSError as exc:
+        raise NoTerminalError(f"cannot open {TTY_PATH}: {exc.strerror or exc}") from exc
+    return os.fdopen(fd, "r+")

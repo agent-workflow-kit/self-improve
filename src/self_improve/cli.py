@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import sys
-
-from . import __version__
 
 PROG = "self-improve"
 DESCRIPTION = (
@@ -20,7 +19,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog=PROG,
         description=DESCRIPTION,
     )
-    parser.add_argument("--version", action="version", version=f"{PROG} {__version__}")
+    parser.add_argument(
+        "--version", action="version", version=f"{PROG} {importlib.metadata.version(PROG)}"
+    )
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON output")
     parser.add_subparsers(dest="command", metavar="<command>")
     return parser
