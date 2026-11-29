@@ -419,7 +419,7 @@ def name_collision(entries: Sequence[Mapping[str, Any]]) -> tuple[str, str] | No
 
 
 def normalize_target(raw: str, *, home: str, cwd: str, field: str = "--target") -> str:
-    """``normalize_path`` with a ``PathError`` mapped to the usage error (exit 2) naming ``field``."""
+    """``normalize_path`` with a ``PathError`` mapped to the usage error (exit 2) for ``field``."""
     try:
         return normalize_path(raw, home=home, cwd=cwd)
     except PathError:
