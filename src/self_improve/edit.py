@@ -192,11 +192,6 @@ def _refused(ch: str) -> bool:
 
 
 def _check_new_chars(new: str, index: int) -> None:
-    if new.isascii():
-        for offset, ch in enumerate(new):
-            if _refused(ch):
-                raise InvalidEdit("refused_char", f"U+{ord(ch):04X} at offset {offset}", index)
-        return
     for offset, ch in enumerate(new):
         if _refused(ch):
             raise InvalidEdit("refused_char", f"U+{ord(ch):04X} at offset {offset}", index)
@@ -238,15 +233,20 @@ def _check_pairs(pairs: Sequence[Pair], limits: EditLimits, mode: Mode) -> None:
         seen.add(old)
 
 
+def _too_long_to_screen(text: str) -> bool:
+    """The screen's own length bounds (``MAX_TEXT_CHARS``, and twice that after NFKC)."""
+    if len(text) > secrets.MAX_TEXT_CHARS:
+        return True
+    return len(unicodedata.normalize("NFKC", text)) > 2 * secrets.MAX_TEXT_CHARS
+
+
 def _screen(
     pairs: Sequence[Pair], env: Mapping[str, str], mask_env: Sequence[str], home: str
 ) -> None:
     for index, pair in enumerate(pairs):
-        try:
-            hit = secrets.screen(pair.new, env=env, mask_env=mask_env, home=home)
-        except ValueError:
-            # text too long to screen: refused, never passed unscreened
-            raise InvalidEdit("too_large", "new text is too long to screen", index) from None
+        if _too_long_to_screen(pair.new):  # refused, never passed unscreened
+            raise InvalidEdit("too_large", "new text is too long to screen", index)
+        hit = secrets.screen(pair.new, env=env, mask_env=mask_env, home=home)
         if hit is not None:
             raise InvalidEdit(secrets.RULE, f"new matches a secret rule ({hit.kind})", index)
 

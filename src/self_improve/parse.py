@@ -124,7 +124,7 @@ def _json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise ParseError(f"JSON has a duplicate key {key[:60]!r}")
+            raise ParseError("JSON has a duplicate key")
         result[key] = value
     return result
 
@@ -267,7 +267,8 @@ class ParseBudget:
         raw = text.encode("utf-8", "surrogatepass")
         key = (kind, hashlib.sha256(raw).hexdigest(), max_bytes)
         if key in self._cache:
-            hit = self._cache[key]
+            hit = self._cache.pop(key)
+            self._cache[key] = hit  # a hit makes the entry the newest (LRU)
             if isinstance(hit, ParseError):
                 raise hit
             return hit
@@ -486,7 +487,9 @@ def zone_is_valid(lines: list[str], *, max_bytes: int = DEFAULT_MAX_BYTES) -> bo
     return tree is None or isinstance(tree, dict)
 
 
-# TODO(#14): wiring: propose, edit and accept (draft.py, accept path) each create one ParseBudget
-# per command and pass it through edit.apply_pairs; the call sites land with those issues.
+# TODO(#20): wiring: propose creates one ParseBudget per command and passes it through
+# edit.apply_pairs.
+# TODO(#31): wiring: edit creates one ParseBudget per command, as propose does.
+# TODO(#33): wiring: accept creates one ParseBudget per command, as propose does.
 # TODO(#16): the markdown line-form rule consumes frontmatter_zone, FENCE, FM_LINE and
 # zone_is_valid.

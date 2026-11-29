@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import random
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -140,8 +141,7 @@ FAIL_ROWS: list[tuple[str, list[tuple[str, str]], str]] = [
 FAIL_ROWS += [("a\nb\n", [("a", f"x{chr(c)}")], "refused_char") for c in range(0xFE00, 0xFE10)]
 FAIL_ROWS += [("a\nb\n", [("a", f"x{chr(c)}")], "refused_char") for c in (*range(0, 9), 11, 12)]
 FAIL_ROWS += [("a\nb\n", [("a", f"x{chr(c)}")], "refused_char") for c in range(0x0E, 0x20)]
-FAIL_ROWS += [("a\nb\n", [("a", f"x{chr(c)}")], "refused_char") for c in range(0x80, 0xA0)
-              if c != 0x85 or True]  # fmt: skip
+FAIL_ROWS += [("a\nb\n", [("a", f"x{chr(c)}")], "refused_char") for c in range(0x80, 0xA0)]
 
 _MORE = [*range(0xFDD0, 0xFDF0), 0xFFFE, 0xFFFF, *range(0x200B, 0x2010), *range(0x202A, 0x202F)]
 _MORE += [*range(0x2060, 0x2065), 0x2066, 0x2069, 0xE0001, 0xE0020]
@@ -168,8 +168,6 @@ def _generated_rows() -> list[tuple[str, list[tuple[str, str]], str]]:
             body = ending.join(["alpha", "beta", "gamma", "delta"]) + (ending if final else "")
             for old, new in [("beta", "BETA"), ("alpha", "a" + ending + "b"), ("delta", "")]:
                 post = body.replace(old, new, 1)
-                if old == "delta" and not final:
-                    post = body.replace(old, new, 1)
                 rows.append((body, [(old, new)], post))
             rows.append(
                 (
@@ -194,11 +192,41 @@ def test_corpus_has_at_least_200_cases() -> None:
 # --- rule names, one negative each ----------------------------------------------------------
 
 
+def _final_newline_rule() -> str:
+    with pytest.raises(InvalidEdit) as info:
+        edit._check_final_newline("a\nb\n", "a\nb", [edit.Span(0, 1, "x")])
+    return info.value.rule
+
+
+_TINY = EditLimits(new_text_max_bytes=10)
+_OK_HASH = hashlib.sha256(b"b\n").hexdigest()
+_MANY = "".join(f"line{i:03d}\n" for i in range(30))
+NEGATIVE_CASES: dict[str, Callable[[], str]] = {
+    "old_not_unique": lambda: rule_of("aXa\n", [("a", "b")]),
+    "old_not_found": lambda: rule_of("a\n", [("zz", "b")]),
+    "old_equals_new": lambda: rule_of("a\n", [("a", "a")]),
+    "overlap": lambda: rule_of("abcd\n", [("abc", "x"), ("bcd", "y")]),
+    "too_many_pairs": lambda: rule_of(_MANY, [(f"line{i:03d}", f"L{i:03d}") for i in range(21)]),
+    "refused_char": lambda: rule_of("a\n", [("a", "x\u200b")]),
+    "line_ending": lambda: rule_of("a\n", [("a", "b\rc")]),
+    "final_newline": _final_newline_rule,  # unreachable through apply_pairs, see below
+    "too_large": lambda: rule_of("a\n", [("a", "x" * 11)], limits=_TINY),
+    "post_mismatch": lambda: rule_of(
+        "a\n", [("a", "c")], mode="accept", expected_post_sha256=_OK_HASH
+    ),
+    "contains_secret": lambda: rule_of("a\n", [("a", MASKED)], env={"API_TOKEN": MASKED}),
+    "parse": lambda: rule_of('{"a": 1}\n', [("1", ",")], name="x.json"),
+}
+
+
+@pytest.mark.parametrize("rule", sorted(NEGATIVE_CASES))
+def test_negative_case_produces_exact_rule_name(rule: str) -> None:
+    assert NEGATIVE_CASES[rule]() == rule
+
+
 def test_every_rule_has_a_negative_case_with_exact_name() -> None:
-    produced = {rule for _, _, rule in FAIL_ROWS}
-    produced |= {"too_many_pairs", "too_large", "post_mismatch", "contains_secret", "parse"}
-    produced |= {"final_newline"}  # direct helper test below
-    assert set(edit.RULES) <= produced
+    # #15 (ratio, diff_too_long) and #16 (frontmatter_key, exec_or_import_line) add their own
+    assert set(edit.RULES) == set(NEGATIVE_CASES)
 
 
 def test_too_many_pairs() -> None:
@@ -236,6 +264,24 @@ def test_huge_new_is_refused_cheaply() -> None:
     assert rule_of("a\n", [("a", "x" * 5_000_000)]) == "too_large"
 
 
+def test_too_long_to_screen_is_too_large() -> None:
+    from self_improve import secrets
+
+    big = "x" * (secrets.MAX_TEXT_CHARS + 1)
+    limits = EditLimits(new_text_max_bytes=2 * secrets.MAX_TEXT_CHARS)
+    with pytest.raises(InvalidEdit) as info:
+        run("a\n", [("a", big)], limits=limits, mode="accept")
+    assert (info.value.rule, info.value.pair) == ("too_large", 0)
+
+
+def test_other_value_errors_from_the_screen_propagate() -> None:
+    with pytest.raises(ValueError) as info:
+        edit.apply_pairs(
+            b"a\n", [("a", "b")], name="n.txt", limits=LIMITS, env={}, home="relative/home"
+        )
+    assert not isinstance(info.value, InvalidEdit)
+
+
 def test_target_over_cap_is_refused() -> None:
     with pytest.raises(TargetRefused) as info:
         run("a" * 30, [("a" * 30, "b")], limits=EditLimits(target_max_bytes=20))
@@ -243,6 +289,12 @@ def test_target_over_cap_is_refused() -> None:
 
 
 def test_final_newline_helper() -> None:
+    """The rule is deliberately unreachable through ``apply_pairs``.
+
+    The spec exempts spans that cover the end of the target, and with disjoint non-empty spans
+    only such a span can change the last character. The check stays as a safety net for the
+    splice logic and for later extensions, so it is tested on the helper directly.
+    """
     spans = [edit.Span(0, 1, "x")]
     with pytest.raises(InvalidEdit) as info:
         edit._check_final_newline("a\nb\n", "a\nb", spans)
@@ -442,6 +494,16 @@ def test_json_edit_must_still_parse() -> None:
     assert rule_of(pre, [('{"a"', '["a"')], name="x.json") == "parse"
 
 
+def test_duplicate_key_detail_does_not_echo_new_text() -> None:
+    pre = '{"a": 1}\n'
+    pairs = [("1", '2, "zzSECRETISH": 3, "zzSECRETISH": 4')]
+    with pytest.raises(InvalidEdit) as info:
+        run(pre, pairs, name="x.json")
+    assert info.value.rule == "parse"
+    assert "zzSECRETISH" not in info.value.detail
+    assert "zzSECRETISH" not in str(info.value)
+
+
 def test_json_top_level_type_change_is_parse() -> None:
     assert rule_of("[1]\n", [("[1]", '{"a": 1}')], name="x.json") == "parse"
 
@@ -497,6 +559,27 @@ def test_budget_charges_per_distinct_text_once() -> None:
     assert budget.remaining == left  # failures are cached too
 
 
+def test_budget_keeps_the_pre_image_cached_across_many_post_images(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pre = "[" + "1," * 98 + "10]"
+    assert len(pre) == 200
+    calls: list[str] = []
+    real = parse.parse_text
+
+    def counting(kind: str, text: str, *, max_bytes: int) -> object:
+        calls.append(text)
+        return real(kind, text, max_bytes=max_bytes)
+
+    monkeypatch.setattr(parse, "parse_text", counting)
+    budget = parse.ParseBudget(10_000)
+    for i in range(6):
+        budget.parse("json", pre, max_bytes=1000)
+        budget.parse("json", pre.replace("[1", f"[{i + 2}", 1), max_bytes=1000)
+    assert calls.count(pre) == 1
+    assert budget.remaining == 10_000 - 7 * len(pre)
+
+
 def test_budget_rejects_negative() -> None:
     with pytest.raises(ValueError):
         parse.ParseBudget(-1)
@@ -545,6 +628,43 @@ def _count(text: str, old: str) -> int:
     return count
 
 
+def test_property_refusals_match_a_brute_force_oracle() -> None:
+    rng = random.Random(1406)
+    seen: set[str] = set()
+    for _ in range(600):
+        pre = "".join(rng.choice("ab") for _ in range(rng.randint(1, 10)))
+        pairs = [
+            ("".join(rng.choice("ab") for _ in range(rng.randint(1, 3))), "Z")
+            for _ in range(rng.randint(1, 3))
+        ]
+        olds = [old for old, _ in pairs]
+        # oracle: the first failing pair, in pair order, then overlap between chosen places
+        expected = None
+        if len(set(olds)) < len(olds):
+            expected = "old_not_unique"
+        else:
+            places = []
+            for old in olds:
+                starts = [i for i in range(len(pre)) if pre.startswith(old, i)]
+                if not starts:
+                    expected = "old_not_found"
+                    break
+                if len(starts) > 1:
+                    expected = "old_not_unique"
+                    break
+                places.append((starts[0], starts[0] + len(old)))
+            if expected is None:
+                places.sort()
+                if any(a[1] > b[0] for a, b in zip(places, places[1:], strict=False)):
+                    expected = "overlap"
+        if expected is None:
+            run(pre, pairs)  # must apply
+            continue
+        assert rule_of(pre, pairs) == expected, (pre, pairs)
+        seen.add(expected)
+    assert seen == {"old_not_unique", "old_not_found", "overlap"}
+
+
 def test_property_any_refused_char_in_new_is_refused_and_unchanged_ones_are_not() -> None:
     import unicodedata
 
@@ -560,14 +680,10 @@ def test_property_any_refused_char_in_new_is_refused_and_unchanged_ones_are_not(
             # in an unchanged region it never matters
             assert run("p" + ch + "\nq\n", [("q", "r")]).post
             seen_refused += 1
-        elif not _secret_shaped(ch):
+        else:
             assert run("a\n", [("a", "x" + ch)]).post == ("x" + ch + "\n").encode()
             seen_ok += 1
     assert seen_refused > 100 and seen_ok > 100
-
-
-def _secret_shaped(ch: str) -> bool:
-    return False
 
 
 def test_property_ascii_controls() -> None:
@@ -599,23 +715,45 @@ def test_property_result_of_apply_never_changes_unspanned_bytes() -> None:
 
 # --- purity ---------------------------------------------------------------------------------
 
-BANNED_IMPORTS = {"subprocess", "shlex", "pty", "pexpect", "multiprocessing", "ctypes", "difflib"}
+PROCESS_IMPORTS = {"subprocess", "shlex", "pty", "pexpect", "multiprocessing", "ctypes", "difflib"}
+IO_IMPORTS = {"shutil", "pathlib", "socket", "tempfile"}
+EDIT_BANNED = PROCESS_IMPORTS | IO_IMPORTS | {"os", "gateway", "time", "random", "datetime", "io"}
+PARSE_BANNED = PROCESS_IMPORTS | IO_IMPORTS
 BANNED_NAMES = {"open", "system", "popen", "Popen", "run", "check_output", "git", "patch"}
 
 
-def test_edit_module_imports_no_process_or_io_machinery() -> None:
-    tree = ast.parse((SRC / "edit.py").read_text(encoding="utf-8"))
+def _imported(source: str) -> set[str]:
     imported: set[str] = set()
-    for node in ast.walk(tree):
+    for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             imported.update(a.name.split(".")[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             imported.add(node.module.split(".")[0])
-    assert not imported & BANNED_IMPORTS
-    assert not imported & {"os", "pathlib", "gateway", "shutil", "tempfile", "socket", "time"}
-    calls = {
+    return imported
+
+
+def _called(source: str) -> set[str]:
+    return {
         n.func.id if isinstance(n.func, ast.Name) else getattr(n.func, "attr", "")
-        for n in ast.walk(tree)
+        for n in ast.walk(ast.parse(source))
         if isinstance(n, ast.Call)
     }
-    assert not calls & BANNED_NAMES
+
+
+def test_edit_module_imports_no_process_or_io_machinery() -> None:
+    source = (SRC / "edit.py").read_text(encoding="utf-8")
+    assert not _imported(source) & EDIT_BANNED
+    assert not _called(source) & BANNED_NAMES
+
+
+def test_parse_module_imports_no_process_or_io_machinery() -> None:
+    source = (SRC / "parse.py").read_text(encoding="utf-8")
+    assert not _imported(source) & PARSE_BANNED
+
+
+def test_purity_lint_detects_a_banned_import() -> None:
+    source = "import subprocess\nfrom os import path\nimport a.b"
+    assert _imported(source) == {"subprocess", "os", "a"}
+    assert _imported("import shutil") & EDIT_BANNED == {"shutil"}
+    assert _imported("from pathlib import Path") & PARSE_BANNED == {"pathlib"}
+    assert not _imported("import re") & EDIT_BANNED
