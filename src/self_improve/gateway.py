@@ -456,3 +456,104 @@ def file_lock(path: Path, *, timeout: float) -> Iterator[None]:
         yield
     finally:
         os.close(fd)
+
+
+# --- Append-only log files (issue #7) ----------------------------------------------------------
+# ``audit.jsonl`` and ``log.jsonl`` are opened and read only here, so the no-follow, regular-file,
+# owner, link-count and mode checks live in one place and apply to the opened descriptor.
+
+LOG_FILE_MODE = 0o600
+
+
+def _check_log_descriptor(fd: int) -> os.stat_result:
+    info = os.fstat(fd)
+    if (
+        not stat_module.S_ISREG(info.st_mode)
+        or info.st_uid != current_uid()
+        or info.st_nlink != 1
+        or stat_module.S_IMODE(info.st_mode) != LOG_FILE_MODE
+    ):
+        raise GatewayError("log file is not a 0600 regular file owned by the user with one link")
+    return info
+
+
+def _fsync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | _CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def open_log_append(path: Path) -> int:
+    """Open ``path`` for reading and appending (``O_APPEND``), creating it 0600; return the fd.
+
+    Never follows a symlink (``GatewayError``), never blocks on a FIFO, and refuses anything that
+    is not a regular file with one link, mode 0600 and the current owner (``GatewayError``). A
+    file created here has its directory entry synced. The caller closes the descriptor.
+    """
+    flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
+    created = False
+    try:
+        fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, LOG_FILE_MODE)
+        created = True
+    except FileExistsError:
+        try:
+            fd = os.open(path, flags)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+                raise GatewayError("log file is a symlink, a directory or a FIFO") from exc
+            raise
+    try:
+        if created:
+            os.fchmod(fd, LOG_FILE_MODE)  # a restrictive umask may have removed owner bits
+            _fsync_directory(path.parent)
+        _check_log_descriptor(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_log_from(path: Path, offset: int = 0) -> bytes | None:
+    """The bytes of ``path`` from ``offset`` to the end; ``None`` when the file does not exist.
+
+    Same checks as ``open_log_append``; read-only, so nothing is created.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+            raise GatewayError("log file is a symlink, a directory or a FIFO") from exc
+        raise
+    try:
+        size = _check_log_descriptor(fd).st_size
+        chunks: list[bytes] = []
+        position = max(offset, 0)
+        while position < size:
+            chunk = os.pread(fd, min(_CHUNK * 16, size - position), position)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            position += len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def log_size(path: Path) -> int:
+    """Size in bytes of the log ``path`` (same checks as ``read_log_from``); 0 when absent."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC)
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EISDIR, errno.ENXIO):
+            raise GatewayError("log file is a symlink, a directory or a FIFO") from exc
+        raise
+    try:
+        return _check_log_descriptor(fd).st_size
+    finally:
+        os.close(fd)
