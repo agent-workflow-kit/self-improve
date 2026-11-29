@@ -530,6 +530,14 @@ def file_lock(path: Path, *, timeout: float) -> Iterator[None]:
         os.close(fd)
 
 
+def cwd() -> str:
+    """The process's working directory (absolute)."""
+    try:
+        return os.getcwd()
+    except OSError as exc:
+        raise GatewayError("the working directory is not available") from exc
+
+
 # --- Append-only log files (issue #7) ----------------------------------------------------------
 # ``audit.jsonl`` and ``log.jsonl`` are opened and read only here, so the no-follow, regular-file,
 # owner, link-count and mode checks live in one place and apply to the opened descriptor.

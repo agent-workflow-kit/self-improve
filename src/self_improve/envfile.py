@@ -12,12 +12,11 @@ a fixed reason token.
 from __future__ import annotations
 
 import errno
-import posixpath
 import re
 import unicodedata
 from pathlib import Path
 
-from . import config, gateway
+from . import config, gateway, targets
 from .errors import CliError
 
 MAX_BYTES = 64 * 1024
@@ -48,16 +47,9 @@ def _bad_char(ch: str) -> bool:
 
 
 def lexical_ok(path: str) -> bool:
-    """Absolute, normalized (no ``.``, ``..`` or empty component, no trailing slash), and free
-    of ``%``, control characters and lone surrogates."""
-    return (
-        path.startswith("/")
-        and path != "/"
-        and posixpath.normpath(path) == path
-        and not path.startswith("//")
-        and "%" not in path
-        and not any(_bad_char(ch) or ch == "\t" for ch in path)
-    )
+    """Absolute and lexically normal (``targets.path_error``: no empty, ``.`` or ``..`` segment,
+    no trailing slash, no control, format or surrogate character) and free of ``%``."""
+    return path.startswith("/") and "%" not in path and targets.path_error(path) is None
 
 
 def content_ok(data: bytes) -> bool:
