@@ -14,6 +14,12 @@ the copy was taken from and what was changed.
 - Not pinned yet: `stop.json` (owned by #26) and `forget.json` (owned by #28). The fake's
   stop and forget documents follow the sibling's current schemas but are not validated here.
 
+## session-audit redaction patterns
+
+- Commit: 4749ba1 of session-audit, `src/session_audit/redact_patterns.toml`.
+- File: `src/self_improve/secret_shapes.toml`, verbatim except that its header comment is prefixed with this tool's note (the pattern table itself is unchanged).
+- Drift: `tests/test_secrets.py::test_shape_table_matches_the_pinned_hash` holds a SHA-256 of the canonical table. Refresh the hash only when you re-pin on purpose.
+
 ## session-audit
 
 - Tag: v0.39.0 (the newest tag that ships these schemas). The fake `session-audit --version`

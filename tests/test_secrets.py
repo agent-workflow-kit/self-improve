@@ -551,3 +551,188 @@ def test_no_other_module_screens_for_secrets() -> None:
 def test_the_module_reads_no_environment_and_no_home() -> None:
     text = (SRC / "secrets.py").read_text(encoding="utf-8")
     assert "os.environ" not in text and "getenv" not in text and "expanduser" not in text
+
+
+# ---- round 1 review fixes ----------------------------------------------------------------------
+
+PROSE_256K = ("The quick brown fox jumps over the lazy dog.\n" * 6000)[:262_144]
+
+
+@pytest.mark.parametrize("junk", ["﻿", "‍", "😀", "́"])
+def test_one_format_character_in_256k_still_finishes_under_a_second(junk: str) -> None:
+    # R1: a single dropped character used to run the whole shape set a second time (1.2-1.8 s).
+    text = junk + PROSE_256K[:-1]
+    start = time.perf_counter()
+    assert screen(text) is None
+    assert time.perf_counter() - start < 1.0
+
+
+def test_one_format_character_in_the_middle_of_256k_is_fast() -> None:
+    text = PROSE_256K[:131_072] + "​" + PROSE_256K[131_072:-1]
+    start = time.perf_counter()
+    assert screen(text) is None
+    assert time.perf_counter() - start < 1.0
+
+
+def test_a_shape_split_by_a_format_character_deep_in_large_text_is_a_hit() -> None:
+    token = CORPUS["github_token"]
+    text = PROSE_256K + token[:10] + "​" + token[10:] + PROSE_256K
+    hit = screen(text)
+    assert hit is not None and hit.kind == "github_token"
+
+
+def test_a_match_that_only_exists_with_the_junk_present_still_hits() -> None:
+    # 16 value characters including one combining mark: the squashed form is one shorter.
+    text = "api_token = " + "Zq7Lm9xZq7Lm9x" + "́" + "Zq"
+    assert screen(text) is not None
+
+
+def test_one_million_clean_characters_is_not_slower_with_a_bom() -> None:
+    text = "﻿" + ("a b c d e\n" * 200_000)[: secrets.MAX_TEXT_CHARS - 1]
+    start = time.perf_counter()
+    assert screen(text) is None
+    assert time.perf_counter() - start < 10
+
+
+@pytest.mark.parametrize("text", ["~john.doe/.ssh/x", "~+/.ssh/x", "~" + "a" * 70 + "/.ssh/x"])
+def test_user_with_any_characters_is_an_ssh_path(text: str) -> None:
+    hit = screen(text)
+    assert hit is not None and hit.kind == "ssh_path"
+
+
+@pytest.mark.parametrize("text", ["~" * 262_144, "~a" * 131_072, "~" + "a" * 262_000])
+def test_tilde_runs_are_linear(text: str) -> None:
+    start = time.perf_counter()
+    screen(text)
+    assert time.perf_counter() - start < 10
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"$HOME"/.ssh/id',
+        '"${HOME}"/.ssh/id',
+        '"~"/.ssh/id',
+        "'$HOME'/.ssh/id",
+        "'~'/.ssh/id",
+        '"' + HOME + '"/.ssh/id',
+    ],
+)
+def test_quoted_home_before_ssh_is_a_hit(text: str) -> None:
+    hit = screen(text)
+    assert hit is not None and hit.kind == "ssh_path"
+
+
+def test_dotdot_segments_are_a_documented_miss() -> None:
+    # R6: text is screened, never resolved; pinned so a change is deliberate.
+    assert screen("~/x/../.ssh/id") is None
+
+
+@pytest.mark.parametrize("bad", ["FOO", b"FOO"])
+def test_mask_env_as_a_bare_string_is_an_error(bad: object) -> None:
+    with pytest.raises(ValueError, match="mask_env"):
+        secrets.screen("x", env={"FOO": LONG}, mask_env=bad, home=HOME)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("home", [None, Path("/home/x"), b"/home/x", 7])
+def test_home_must_be_a_string(home: object) -> None:
+    with pytest.raises(TypeError, match="home"):
+        secrets.screen("x", env={}, mask_env=(), home=home)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("home", ["", "relative/dir", "~", "./x"])
+def test_home_must_be_absolute(home: str) -> None:
+    with pytest.raises(ValueError, match="home"):
+        secrets.screen("x", env={}, mask_env=(), home=home)
+
+
+@pytest.mark.parametrize("env", [None, [("A", "b")], "A=b"])
+def test_env_must_be_a_mapping(env: object) -> None:
+    with pytest.raises(TypeError, match="env"):
+        secrets.screen("x", env=env, mask_env=(), home=HOME)  # type: ignore[arg-type]
+
+
+def _wide(text: str) -> str:
+    return "".join(chr(ord(c) + 0xFEE0) if "!" <= c <= "~" else c for c in text)
+
+
+def test_fullwidth_token_is_a_hit() -> None:
+    assert screen(_wide(CORPUS["github_token"])) is not None
+    assert screen(_wide(CORPUS["aws_access_key_id"])) is not None
+
+
+def test_fullwidth_ssh_path_is_a_hit() -> None:
+    hit = screen(_wide("~/.ssh/id"))
+    assert hit is not None and hit.kind == "ssh_path"
+
+
+def test_fullwidth_json_key_is_a_hit() -> None:
+    assert screen(_wide('{"password": "') + LONG + '"}') is not None
+
+
+def test_fullwidth_env_value_is_masked_both_ways() -> None:
+    assert screen("x " + _wide(LONG), {"DEPLOY_TOKEN": LONG}) is not None
+    assert screen("x " + LONG, {"DEPLOY_TOKEN": _wide(LONG)}) is not None
+
+
+def test_normalization_that_explodes_the_text_is_an_error_not_a_pass() -> None:
+    with pytest.raises(ValueError, match="too long"):
+        screen("ﷺ" * 200_000)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "-----begin rsa private key-----\nAAAA",
+        "-----BEGIN\tPRIVATE KEY-----\nAAAA",
+        "-----Begin  OpenSSH   Private   Key-----",
+        "AAAA\n-----end\tprivate\nkey-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+    ],
+)
+def test_private_key_lines_are_case_and_whitespace_tolerant(text: str) -> None:
+    hit = screen(text)
+    assert hit is not None and hit.kind == "private_key"
+
+
+@pytest.mark.parametrize("text", ["-----BEGIN CERTIFICATE-----", "-----BEGIN PRIVATE-----"])
+def test_other_pem_blocks_are_not_hits(text: str) -> None:
+    assert screen(text) is None
+
+
+def test_private_key_regexes_stay_fast() -> None:
+    for text in ("-----BEGIN" + " " * 262_000, "-----BEGIN " + "A " * 130_000):
+        start = time.perf_counter()
+        screen(text)
+        assert time.perf_counter() - start < 10
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Authorization: Bearer <token>",
+        "auth: required",
+        "password: example",
+    ],
+)
+def test_prose_that_looks_like_a_shape_is_a_documented_over_refusal(text: str) -> None:
+    # R3: shapes are verbatim and fail closed; pinned so a change is deliberate.
+    assert screen(text) is not None
+
+
+def test_shape_table_matches_the_pinned_hash() -> None:
+    import hashlib
+    import tomllib
+
+    path = SRC / "secret_shapes.toml"
+    table = tomllib.loads(path.read_text(encoding="utf-8"))["pattern"]
+    canon = json.dumps(sorted(table, key=lambda e: e["name"]), sort_keys=True)
+    digest = hashlib.sha256(canon.encode()).hexdigest()
+    assert digest == PINNED_SHAPES_SHA256, (
+        "secret_shapes.toml changed. It is a verbatim copy of the pinned session-audit table "
+        "(schemas/pinned/PINNED.md). Refresh PINNED_SHAPES_SHA256 only when you re-pin on purpose."
+    )
+
+
+PINNED_SHAPES_SHA256 = "a387e583af769351e3345a34b6fd2a516e7c64313121b3059cf175741fe35931"

@@ -31,7 +31,7 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
-from importlib import resources
+from importlib import import_module, resources
 
 __all__ = [
     "MAX_TEXT_CHARS",
@@ -51,13 +51,14 @@ _MAX_LINES_PER_VALUE = 256
 _ANYWHERE = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "PASSPHRASE", "CREDENTIAL")
 _WHOLE_WORDS = frozenset({"KEY", "KEYS", "AUTH", "AUTHORIZATION"})
 _ABSOLUTE_PATH = re.compile(r"(?:/[A-Za-z0-9._-]+)+/?")
-_PK_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
-_PK_END = re.compile(r"-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----")
-_SSH_SUFFIX = r"/+(?:\./+)*\.ssh(?![A-Za-z0-9_-])"
-_SSH_FIXED = re.compile(
-    rf"(?:~[A-Za-z0-9_-]{{0,64}}|\$HOME|\$\{{HOME\}}){_SSH_SUFFIX}", re.IGNORECASE
-)
+_PK_BODY = r"\s{1,16}(?:[A-Z0-9]{1,40}\s{1,16}){0,5}PRIVATE\s{1,16}KEY(?:\s{1,16}BLOCK)?-----"
+_PK_HEADER = re.compile("-----BEGIN" + _PK_BODY, re.IGNORECASE)
+_PK_END = re.compile("-----END" + _PK_BODY, re.IGNORECASE)
+_SSH_SUFFIX = r"[\"']?/+(?:\./+)*\.ssh(?![A-Za-z0-9_-])"
+# ``~user``: any user characters except ``/``, whitespace and ``~`` (a run of ``~`` stays linear).
+_SSH_FIXED = re.compile(rf"(?:~[^/\s~]{{0,256}}|\$HOME|\$\{{HOME\}}){_SSH_SUFFIX}", re.IGNORECASE)
 _DROPPED = frozenset({"Cf", "Mn", "Me"})
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
 
 
 @dataclass(frozen=True)
@@ -121,11 +122,78 @@ def _ssh_literal(home: str) -> re.Pattern[str] | None:
 
 def _squash(text: str) -> str:
     """Drop format characters and combining marks (they hide a secret from a literal match)."""
+    if text.isascii():
+        return text
     return "".join(c for c in text if unicodedata.category(c) not in _DROPPED)
 
 
-def _nfc(text: str) -> str:
-    return unicodedata.normalize("NFC", text)
+def _squash_junctions(text: str) -> tuple[str, list[int], list[int]]:
+    """``_squash`` plus where characters were dropped.
+
+    Returns the squashed text, the sorted indexes in it where a drop happened and the sorted
+    indexes in ``text`` of each dropped character.
+    """
+    kept: list[str] = []
+    junctions: list[int] = []
+    dropped: list[int] = []
+    size = 0
+    pos = 0
+    for run in _NON_ASCII.finditer(text):
+        ascii_part = text[pos : run.start()]
+        kept.append(ascii_part)
+        size += len(ascii_part)
+        for offset, c in enumerate(run.group(), run.start()):
+            if unicodedata.category(c) in _DROPPED:
+                dropped.append(offset)
+                if not junctions or junctions[-1] != size:
+                    junctions.append(size)
+            else:
+                kept.append(c)
+                size += 1
+        pos = run.end()
+    kept.append(text[pos:])
+    return "".join(kept), junctions, dropped
+
+
+def _windows(junctions: list[int], radius: int, size: int) -> list[tuple[int, int]]:
+    """Merged ``(start, end)`` spans of ``radius`` characters on both sides of each junction."""
+    spans: list[tuple[int, int]] = []
+    for j in junctions:
+        lo, hi = max(0, j - radius), min(size, j + radius)
+        if spans and lo <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(hi, spans[-1][1]))
+        else:
+            spans.append((lo, hi))
+    return spans
+
+
+@cache
+def _shape_widths() -> tuple[int, ...]:
+    """The longest possible match of each shape (plus slack for look-arounds)."""
+    return tuple(
+        import_module("re._parser").parse(rx.pattern, rx.flags).getwidth()[1] + 4
+        for _, rx in _shapes()
+    )
+
+
+def _shape_hit_around(text: str, junctions: list[int]) -> str | None:
+    """A shape that matches ``text`` across one of the ``junctions`` (indexes into ``text``).
+
+    ``screen`` scans one variant of the text in full and this variant only around the places
+    where the two differ: a match elsewhere is identical in both, so it is found by the full scan.
+    """
+    size = len(text)
+    for (name, rx), width in zip(_shapes(), _shape_widths(), strict=True):
+        for lo, hi in _windows(junctions, width, size):
+            for m in rx.finditer(text, lo, hi):
+                # A match touching the window end may be cut short; confirm it on the whole text.
+                if m.end() < hi or hi == size or rx.match(text, m.start()):
+                    return name
+    return None
+
+
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFKC", text)
 
 
 def _json_forms(value: str) -> Iterable[str]:
@@ -135,7 +203,15 @@ def _json_forms(value: str) -> Iterable[str]:
             yield form
 
 
-def _check_env(env: Mapping[str, str], mask_env: Sequence[str]) -> None:
+def _check_args(env: Mapping[str, str], mask_env: Sequence[str], home: str) -> None:
+    if not isinstance(env, Mapping):
+        raise TypeError("env must be a mapping")
+    if isinstance(mask_env, str | bytes):
+        raise ValueError("mask_env must be a sequence of names, not a single string")
+    if not isinstance(home, str):
+        raise TypeError("home must be a string")
+    if not home.startswith("/"):
+        raise ValueError("home must be an absolute path")
     for name in mask_env:
         if not isinstance(name, str):
             raise ValueError("mask_env entries must be strings")
@@ -157,10 +233,10 @@ def _masked_values(env: Mapping[str, str], mask_env: Sequence[str]) -> list[str]
 
 
 def _candidates(values: Iterable[str]) -> set[str]:
-    """Literal strings to look for: the NFC value, its stripped form, each line, JSON forms."""
+    """Literal strings to look for: the NFKC value, its stripped form, each line, JSON forms."""
     found: set[str] = set()
     for raw in values:
-        value = _nfc(raw)
+        value = _fold(raw)
         stripped = value.strip()
         if len(stripped) < MIN_MASK_LENGTH:
             continue
@@ -188,19 +264,27 @@ def screen(
 
     ``env`` is the environment whose masked values count (the caller's own; ``accept`` passes its
     own process environment), ``mask_env`` the configured extra names and ``home`` the user's
-    home directory. Raises ``ValueError`` for text over ``MAX_TEXT_CHARS`` or a malformed
-    environment, ``TypeError`` for non-string text; the messages never hold any of the input.
+    home directory (an absolute path string). Raises ``ValueError`` for text over
+    ``MAX_TEXT_CHARS`` (also when its NFKC form is over ``2 * MAX_TEXT_CHARS``), a malformed
+    environment, a ``mask_env`` that is a bare string or a relative ``home``, and ``TypeError``
+    for non-string text or ``home`` or an ``env`` that is not a mapping; the messages never hold
+    any of the input.
     """
     if not isinstance(text, str):
         raise TypeError("text must be a string")
     if len(text) > MAX_TEXT_CHARS:
         raise ValueError("text is too long to screen")
-    _check_env(env, mask_env)
+    _check_args(env, mask_env, home)
 
-    plain = _nfc(text)
-    squashed = _squash(plain)
+    plain = _fold(text)
+    if len(plain) > 2 * MAX_TEXT_CHARS:
+        raise ValueError("text is too long to screen")
+    if plain.isascii():
+        squashed, dropped = plain, []
+    else:
+        squashed, _, dropped = _squash_junctions(plain)
     flat = "".join(squashed.split())
-    variants = [plain] if squashed == plain else [plain, squashed]
+    variants = [plain] if not dropped else [plain, squashed]
     ssh_literal = _ssh_literal(home)
 
     for variant in variants:
@@ -209,9 +293,13 @@ def screen(
     for variant in variants:
         if _PK_HEADER.search(variant) or _PK_END.search(variant):
             return Hit("private_key")
-        for name, rx in _shapes():
-            if rx.search(variant):
-                return Hit(name)
+    for name, rx in _shapes():
+        if rx.search(squashed):
+            return Hit(name)
+    if dropped:
+        name = _shape_hit_around(plain, dropped)
+        if name:
+            return Hit(name)
 
     needles = _candidates(_masked_values(env, mask_env))
     if needles:
