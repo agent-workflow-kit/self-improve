@@ -68,6 +68,10 @@ class ParseError(Exception):
     """The text does not parse within the bounds; the message says which bound or failure."""
 
 
+class MergeKeyRefused(ParseError):
+    """YAML text refused before loading because of a merge key or a ``%TAG`` directive."""
+
+
 def classify(name: str) -> Kind | None:
     """The structured kind of a target by its last extension, or ``None`` (not structured)."""
     dot = name.rfind(".")
@@ -155,7 +159,9 @@ parse") instead of crashing."""
 _YAML_INDICATORS = "[{-?:"
 
 
-_YAML_MERGE = re.compile(r"<<\s*:|!!merge|tag:yaml\.org,2002:merge")
+_YAML_MERGE = re.compile(r"<<\s*:|!!merge|tag:yaml\.org,2002:merge|(?m:^%TAG)")
+"""A merge key in any spelling; a ``%TAG`` directive can rename the merge tag to a shorthand
+(``!m!merge``), so any directive of that kind is refused too."""
 
 
 def _yaml_load(text: str) -> Any:
@@ -165,7 +171,7 @@ def _yaml_load(text: str) -> Any:
     # pick the cap). Deferred: outside #13 scope, no behavior change here.
     if _YAML_MERGE.search(text):
         # merge keys expand exponentially inside the loader, before any tree walk can stop them
-        raise ParseError("yaml holds a merge key (<<)")
+        raise MergeKeyRefused("yaml holds a merge key (<< or a %TAG directive)")
     if yaml.__with_libyaml__ and (
         sum(text.count(c) for c in _YAML_INDICATORS) <= YAML_C_LOADER_MAX_INDICATORS
     ):
@@ -293,6 +299,9 @@ def check_structured(name: str, pre: str, post: str, *, max_bytes: int) -> Struc
         return StructuredCheck(checked=False)
     try:
         before = parse_text(kind, pre, max_bytes=max_bytes)
+    except MergeKeyRefused:
+        # the structure cannot be checked, so warn whenever the text changed
+        return StructuredCheck(checked=False, trust_key_changed=pre != post)
     except ParseError:
         return StructuredCheck(checked=False)  # JSONC and other pre-existing breakage
     try:

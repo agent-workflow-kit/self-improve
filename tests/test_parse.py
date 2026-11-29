@@ -644,6 +644,56 @@ def test_yaml_merge_keys_are_refused(text: str) -> None:
         load("yaml", text)
 
 
+def _tag_shorthand_bomb(levels: int) -> str:
+    lines = ["%TAG !m! tag:yaml.org,2002:", "---", "l0: &l0 {a: 1}"]
+    for i in range(1, levels + 1):
+        lines.append(f"l{i}: &l{i} {{!m!merge x: [*l{i - 1}, *l{i - 1}], c: 1}}")
+    return "\n".join(lines) + "\n"
+
+
+def test_yaml_tag_shorthand_merge_key_is_refused_fast() -> None:
+    started = time.monotonic()
+    with pytest.raises(ParseError, match="merge"):
+        load("yaml", _tag_shorthand_bomb(24))
+    assert time.monotonic() - started < 2.0
+
+
+def test_yaml_tag_directive_is_refused() -> None:
+    with pytest.raises(ParseError, match="merge"):
+        load("yaml", "%TAG !m! tag:yaml.org,2002:\n---\na: 1\n")
+
+
+def test_yaml_percent_tag_inside_a_value_parses() -> None:
+    assert load("yaml", "x: a %TAG b\n") == {"x": "a %TAG b"}
+
+
+MERGE_PRE = "d: &d {x: 1}\nenv:\n  <<: *d\n  A: 1\n"
+
+
+def test_edit_of_a_merge_key_file_warns_conservatively() -> None:
+    result = check("a.yaml", MERGE_PRE, MERGE_PRE.replace("A: 1", "A: 2"))
+    assert not result.checked
+    assert result.trust_key_changed
+
+
+def test_unchanged_merge_key_file_does_not_warn() -> None:
+    result = check("a.yaml", MERGE_PRE, MERGE_PRE)
+    assert not result.checked
+    assert not result.trust_key_changed
+
+
+def test_tag_directive_pre_image_edit_warns() -> None:
+    pre = "%TAG !m! tag:yaml.org,2002:\n---\nenv: {A: 1}\n"
+    result = check("a.yaml", pre, pre.replace("A: 1", "A: 2"))
+    assert not result.checked
+    assert result.trust_key_changed
+
+
+def test_edit_introducing_a_merge_key_fails_the_parse_rule() -> None:
+    result = check("a.yaml", "d: {x: 1}\nenv: {A: 1}\n", MERGE_PRE)
+    assert result.rule == "parse"
+
+
 def test_yaml_text_with_shift_marks_but_no_merge_key_parses() -> None:
     assert load("yaml", 'x: "a << b"\n') == {"x": "a << b"}
     assert load("yaml", "x: a << b\n") == {"x": "a << b"}
