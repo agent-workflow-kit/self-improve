@@ -637,3 +637,94 @@ def log_size(path: Path) -> int:
         return _check_log_descriptor(fd).st_size
     finally:
         os.close(fd)
+
+
+# --- The crontab (issue #39) ------------------------------------------------------------------
+# The only place that runs ``crontab``. The text is bytes both ways (a user's crontab need not be
+# UTF-8 and is carried through unchanged) and travels on stdin and stdout, never in argv.
+
+CRONTAB_PROGRAM = "crontab"
+"""Looked up on ``PATH`` like ``execvp`` does; tests put a fake first (``tests/fakebin``)."""
+CRONTAB_TIMEOUT = 30.0
+CRONTAB_MAX_BYTES = 1024 * 1024
+"""Per-stream cap: a larger crontab is reported as truncated and must never be written back."""
+
+
+@dataclass(frozen=True)
+class CrontabResult:
+    """The outcome of one ``crontab`` call; only ``ok`` means the call finished cleanly."""
+
+    returncode: int | None
+    stdout: bytes
+    stderr: bytes
+    timed_out: bool = False
+    truncated: bool = False
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0 and not self.timed_out and not self.truncated
+
+
+def _crontab_env() -> dict[str, str]:
+    """A small environment: ``PATH`` for the lookup and the C locale, so the "no crontab"
+    message is not translated. Nothing from the caller's other variables is passed on. The
+    ``PATH`` keeps absolute entries only (an unset, empty or relative entry would make the
+    lookup search the working directory) and falls back to ``os.defpath``."""
+    entries = [e for e in os.environ.get("PATH", "").split(os.pathsep) if e.startswith("/")]
+    path = os.pathsep.join(entries) or os.defpath
+    return {"PATH": path, "LC_ALL": "C", "LANG": "C", "HOME": home_dir()}
+
+
+def _crontab_call(args: list[str], data: bytes | None) -> CrontabResult:
+    argv = [CRONTAB_PROGRAM, *args]
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_crontab_env(),
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return CrontabResult(None, b"", b"", error=type(exc).__name__)
+    out: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+    deadline = time.monotonic() + CRONTAB_TIMEOUT
+    try:
+        state = _pump(proc, data, out, CRONTAB_MAX_BYTES, deadline)
+        if state == "done":
+            try:
+                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                state = "timeout"
+        if state != "done":
+            _kill_group(proc, DEFAULT_GRACE)
+        proc.wait()
+    except BaseException:
+        _kill_group(proc, DEFAULT_GRACE)
+        with contextlib.suppress(Exception):
+            proc.wait()
+        raise
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
+    return CrontabResult(
+        proc.returncode,
+        bytes(out["stdout"]),
+        bytes(out["stderr"][:CRONTAB_MAX_BYTES]),
+        timed_out=state == "timeout",
+        truncated=state == "truncated",
+    )
+
+
+def crontab_read() -> CrontabResult:
+    """``crontab -l``. Reading a non-zero exit (no crontab yet) is the caller's job."""
+    return _crontab_call(["-l"], None)
+
+
+def crontab_write(data: bytes) -> CrontabResult:
+    """``crontab -`` with ``data`` on stdin: replaces the user's crontab."""
+    return _crontab_call(["-"], data)
