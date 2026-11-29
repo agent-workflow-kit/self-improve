@@ -121,6 +121,7 @@ def test_enums_match_the_schema() -> None:
         {"cost_usd": float("nan")},
         {"cost_usd": float("inf")},
         {"cost_usd": -0.1},
+        {"cost_usd": 10**400},
         {"num_turns": TEXT},
         {"num_turns": 1.5},
         {"decision_ids": (TEXT,)},

@@ -14,7 +14,8 @@ Rules, all enforced here so the two record modules cannot differ:
   to its previous size (best effort) and the call raises ``failed.store_unwritable``.
 * A crash can leave a torn last line (no newline). The next append starts with a newline, so the
   fragment stays a line of its own; readers skip every line that is not a JSON object.
-* No rotation: ``prune`` does not touch the logs (interface.md, Retention), so the file only grows.
+* No rotation: the logs only grow; ``prune`` and ``forget`` leave them alone, and the log and lock
+  files are 0600 whatever the umask (interface.md, Files, Audit and Log).
 """
 
 from __future__ import annotations
@@ -59,6 +60,13 @@ def parse(data: bytes) -> list[dict[str, Any]]:
     return records
 
 
+def _unreadable(exc: BaseException) -> CliError:
+    return CliError(
+        "failed.store_unwritable",
+        f"A log file cannot be read ({type(exc).__name__}).",
+    )
+
+
 def _unwritable(exc: BaseException) -> CliError:
     return CliError(
         "failed.store_unwritable",
@@ -82,16 +90,25 @@ def _path(name: str, *, create: bool) -> tuple[Path, statedir.StateDir] | None:
 
 
 def size(name: str) -> int:
-    """Current size of the log in bytes (0 when it does not exist yet)."""
+    """Current size of the log in bytes (0 when it does not exist yet).
+
+    Taken under the append lock, so a concurrent append that fails and cuts the file back cannot
+    leave the returned offset beyond the end of the file. No lock file exists before the first
+    append; then the log does not exist either and the size is 0.
+    """
     located = _path(name, create=False)
     if located is None:
         return 0
+    path, state = located
     try:
-        return gateway.log_size(located[0])
+        with gateway.file_lock(state.locks / f"{name}.lock", timeout=LOCK_WAIT_SECONDS):
+            return gateway.log_size(path)
+    except gateway.LockTimeout as exc:
+        raise _unreadable(exc) from exc
     except gateway.GatewayError as exc:
-        raise _unsafe(located[0]) from exc
+        raise _unsafe(path) from exc
     except OSError as exc:
-        raise _unwritable(exc) from exc
+        raise _unreadable(exc) from exc
 
 
 def read_from(name: str, offset: int = 0) -> list[dict[str, Any]]:
@@ -104,7 +121,7 @@ def read_from(name: str, offset: int = 0) -> list[dict[str, Any]]:
     except gateway.GatewayError as exc:
         raise _unsafe(located[0]) from exc
     except OSError as exc:
-        raise _unwritable(exc) from exc
+        raise _unreadable(exc) from exc
     return [] if data is None else parse(data)
 
 

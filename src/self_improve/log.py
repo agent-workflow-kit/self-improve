@@ -9,6 +9,10 @@ line in the file. ``tests/test_log.py`` pins the field sets to ``schemas/log.jso
 The log is operational, not a safety record, and it is written after the state change it
 describes, so a failure to append never fails the command: each function returns ``False`` and
 the caller may warn. A bad argument still raises ``ValueError``.
+
+``_write`` also returns ``False`` for ``refused.state_unsafe``, so callers must have passed the
+state-directory check (``statedir.ensure_state_dir``) before they call any function here; an
+unsafe directory is otherwise silent.
 """
 
 from __future__ import annotations
@@ -157,14 +161,15 @@ def proposal_state(
         None if csession_id is None else _match(CSESSION_ID_RE, csession_id, "csession_id")
     )
     if cost_usd is not None:
-        if (
-            isinstance(cost_usd, bool)
-            or not isinstance(cost_usd, (int, float))
-            or not math.isfinite(cost_usd)
-            or cost_usd < 0
-        ):
-            raise ValueError("log field cost_usd must be a finite non-negative number")
-        cost_usd = float(cost_usd)
+        message = "log field cost_usd must be a finite non-negative number"
+        if isinstance(cost_usd, bool) or not isinstance(cost_usd, (int, float)):
+            raise ValueError(message)
+        try:
+            cost_usd = float(cost_usd)  # an int beyond the float range raises OverflowError
+        except OverflowError:
+            raise ValueError(message) from None
+        if not math.isfinite(cost_usd) or cost_usd < 0:
+            raise ValueError(message)
     record["cost_usd"] = cost_usd
     record["num_turns"] = None if num_turns is None else _count(num_turns, "num_turns")
     if isinstance(decision_ids, str) or len(decision_ids) > MAX_DECISION_IDS:

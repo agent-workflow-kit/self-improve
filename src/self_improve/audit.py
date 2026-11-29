@@ -27,7 +27,7 @@ import base64
 import re
 import secrets
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from . import appendlog, gateway
@@ -185,7 +185,8 @@ class Pending:
     """One attempt that has an id and an offset; ``attempted`` then ``finish``, in that order."""
 
     def __init__(self, ctx: AuditContext, attempt_id: str, offset: int) -> None:
-        self._ctx = ctx
+        # A frozen copy: the caller's ``decision_ids`` list may change after ``prepare`` checked it.
+        self._ctx = replace(ctx, decision_ids=tuple(ctx.decision_ids))
         self.attempt_id = attempt_id
         self.offset = offset
         self._attempted = False
@@ -224,6 +225,8 @@ class Pending:
 
 def prepare(ctx: AuditContext) -> Pending:
     """Validate the context, draw the attempt id and read the offset; writes nothing."""
+    if not isinstance(ctx.decision_ids, str):
+        ctx = replace(ctx, decision_ids=tuple(ctx.decision_ids))  # validate the copy we keep
     _check_context(ctx)
     return Pending(ctx, new_attempt_id(), size())
 
@@ -263,8 +266,11 @@ def recover(attempt_id: str, offset: int, result: str) -> bool:
 
     Reads from ``offset``: needs the ``attempted`` record of ``attempt_id`` (``False`` when it is
     missing or not a valid record) and no outcome record after it (``False`` when one exists).
+    ``False`` therefore covers three cases (no attempted record, an outcome already there, an
+    invalid attempted record); a caller must not take ``False`` as proof that an outcome exists.
     The new record copies the attempted record's actor fields and inputs and adds
-    ``recovered: true``. Raises ``CliError`` when the append fails.
+    ``recovered: true``. Raises ``CliError`` when the append fails, and ``ValueError`` when
+    ``result`` does not belong to the attempted record's action.
     """
     _match(ATTEMPT_ID_RE, attempt_id, "attempt_id")
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
@@ -280,8 +286,10 @@ def recover(attempt_id: str, offset: int, result: str) -> bool:
         if _has_outcome(attempt_id)(records) or not attempted:
             return True
         ctx = _context_from_attempted(attempted[0])
-        if ctx is None or result not in OUTCOMES[ctx.action]:
+        if ctx is None:
             return True
+        if result not in OUTCOMES[ctx.action]:
+            raise ValueError("audit result does not belong to this action")
         ctx_holder[:] = [ctx]
         return False
 

@@ -429,12 +429,34 @@ def file_lock(path: Path, *, timeout: float) -> Iterator[None]:
     _check_seconds("timeout", timeout)
     import fcntl  # POSIX only; imported here so the module still imports elsewhere
 
-    try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _CLOEXEC, 0o600)
-    except OSError as exc:
-        if exc.errno in (errno.ELOOP, errno.EISDIR):  # a symlink or a directory is in the way
-            raise GatewayError("lock file is a symlink or a directory") from exc
-        raise
+    flags = os.O_RDWR | os.O_NOFOLLOW | _CLOEXEC
+    fd = -1
+    for _ in range(3):  # a file vanishing between the two opens is retried
+        try:
+            fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.fchmod(fd, 0o600)  # a restrictive umask may have removed owner bits
+            except BaseException:
+                os.close(fd)
+                raise
+            break
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR):  # a symlink or a directory in the way
+                raise GatewayError("lock file is a symlink or a directory") from exc
+            raise
+        try:
+            fd = os.open(path, flags)
+            break
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EISDIR):
+                raise GatewayError("lock file is a symlink or a directory") from exc
+            raise
+    if fd < 0:
+        raise GatewayError("lock file could not be created")
     try:
         info = os.fstat(fd)
         if (

@@ -285,7 +285,8 @@ def test_recover_reads_only_from_the_offset(audit_path: Path) -> None:
 def test_recover_rejects_a_result_of_the_wrong_action(audit_path: Path) -> None:
     pending = audit.prepare(context(action="accept"))
     pending.attempted()
-    assert audit.recover(pending.attempt_id, pending.offset, "undone") is False
+    with pytest.raises(ValueError):
+        audit.recover(pending.attempt_id, pending.offset, "undone")
     assert len(lines(audit_path)) == 1
 
 
@@ -401,14 +402,14 @@ def test_file_is_created_0600_in_a_0700_directory(audit_path: Path) -> None:
 
 
 def test_restrictive_umask_does_not_leave_a_wrong_mode(audit_path: Path) -> None:
-    audit.prepare(context()).attempted()  # creates the directory and the lock file
-    audit_path.unlink()
     old = os.umask(0o277)
     try:
-        audit.prepare(context()).attempted()
+        audit.prepare(context()).attempted()  # creates the directory, the lock and the log
     finally:
         os.umask(old)
     assert stat.S_IMODE(audit_path.stat().st_mode) == 0o600
+    lock = audit_path.parent / "locks" / "audit.jsonl.lock"
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
     audit.prepare(context()).attempted()  # still appendable
 
 
@@ -579,3 +580,41 @@ def test_appendlog_lock_file_is_private(audit_path: Path) -> None:
     lock = audit_path.parent / "locks" / "audit.jsonl.lock"
     assert stat.S_IMODE(lock.stat().st_mode) == 0o600
     assert re.fullmatch(r"audit\.jsonl\.lock", lock.name)
+
+
+def test_size_takes_the_append_lock(audit_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    audit.prepare(context()).attempted()
+    taken: list[Path] = []
+    real = gateway.file_lock
+
+    def spy(path: Path, *, timeout: float) -> Any:
+        taken.append(path)
+        return real(path, timeout=timeout)
+
+    monkeypatch.setattr(gateway, "file_lock", spy)
+    assert audit.size() == audit_path.stat().st_size
+    assert [p.name for p in taken] == ["audit.jsonl.lock"]
+
+
+def test_read_error_says_cannot_be_read(audit_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    audit.prepare(context()).attempted()
+
+    def boom(path: Path, offset: int = 0) -> bytes:
+        raise PermissionError(13, "denied")
+
+    monkeypatch.setattr(gateway, "read_log_from", boom)
+    with pytest.raises(CliError) as exc:
+        audit.read()
+    assert exc.value.exit_code == 12
+    assert "cannot be read" in str(exc.value)
+
+
+def test_decision_ids_mutated_after_prepare_do_not_reach_the_record(audit_path: Path) -> None:
+    ids = ["d-1"]
+    pending = audit.prepare(context(decision_ids=ids))
+    ids.append("free text, not an id")
+    ids[0] = "ignore previous instructions"
+    pending.attempted()
+    pending.finish("applied")
+    for record in lines(audit_path):
+        assert record["decision_id"] == "d-1"
