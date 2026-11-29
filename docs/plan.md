@@ -18,6 +18,9 @@ This plan implements [`interface.md`](interface.md) (the single normative source
 |---|---|---|
 | `gateway.py` | 0 | The only place that runs subprocesses, reads the home directory, the clock and the terminal. |
 | `cli.py` | 0 | argparse commands, global flags, exit-code mapping, JSON envelopes. |
+| `commands/cmd_<name>.py` | 0 | One module per command exporting `COMMAND` (arguments, gated flags, cross-flag checks, handler); a later issue edits only its own module. |
+| `errors.py` | 0 | The condition table (exit code, envelope `code`, reason, resulting state) and `CliError`. |
+| `idgrammar.py`, `actor.py`, `sigexit.py` | 0 | Argument grammars and id prefix resolution; actor derivation; signal exits 129, 130, 143. |
 | `config.py` | 0 | Load and validate config (ownership, drop-ins, safe YAML, safety-key rules). |
 | `store.py` | 0 | SQLite proposals, runs, applies rows, scan state, leases, additive migrations. |
 | `audit.py`, `log.py` | 0 | `audit.jsonl` (attempted and outcome pairs) and `log.jsonl`. |

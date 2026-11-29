@@ -1,0 +1,13 @@
+{
+  "error": {
+    "code": "refused",
+    "details": {
+      "expected": [
+        "ready"
+      ],
+      "reason": "not_ready",
+      "state": "applied"
+    },
+    "message": "The proposal is not in a state this command accepts."
+  }
+}
