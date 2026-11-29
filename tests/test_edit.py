@@ -211,6 +211,10 @@ NEGATIVE_CASES: dict[str, Callable[[], str]] = {
     "line_ending": lambda: rule_of("a\n", [("a", "b\rc")]),
     "final_newline": _final_newline_rule,  # unreachable through apply_pairs, see below
     "too_large": lambda: rule_of("a\n", [("a", "x" * 11)], limits=_TINY),
+    "ratio": lambda: rule_of(_MANY, [(f"line{i:03d}\n", "") for i in range(10)]),
+    "diff_too_long": lambda: rule_of(
+        _MANY, [("line001", "x")], limits=EditLimits(max_diff_lines=3)
+    ),
     "post_mismatch": lambda: rule_of(
         "a\n", [("a", "c")], mode="accept", expected_post_sha256=_OK_HASH
     ),
@@ -225,15 +229,16 @@ def test_negative_case_produces_exact_rule_name(rule: str) -> None:
 
 
 def test_every_rule_has_a_negative_case_with_exact_name() -> None:
-    # #15 (ratio, diff_too_long) and #16 (frontmatter_key, exec_or_import_line) add their own
+    # #16 (frontmatter_key, exec_or_import_line) adds its own
     assert set(edit.RULES) == set(NEGATIVE_CASES)
 
 
 def test_too_many_pairs() -> None:
-    pre = "".join(f"line{i:03d}\n" for i in range(30))
+    pre = "".join(f"line{i:03d}\n" for i in range(60))
     pairs = [(f"line{i:03d}", f"L{i:03d}") for i in range(21)]
     assert rule_of(pre, pairs) == "too_many_pairs"
-    assert run(pre, pairs[:20]).post
+    wide = EditLimits(max_changed_ratio=1.0)  # 20 replaced lines are 40 changed lines
+    assert run(pre, pairs[:20], limits=wide).post
 
 
 def test_too_many_pairs_not_checked_at_accept() -> None:
@@ -611,8 +616,9 @@ def test_property_disjoint_pairs_match_a_reference_splice(ending: str) -> None:
         try:
             got = run(pre, pairs)
         except InvalidEdit as exc:
-            # only the line-ending rules can trip on splitting a CRLF or losing the end
-            assert exc.rule in {"line_ending", "final_newline"}, exc
+            # the line-ending rules can trip on splitting a CRLF or losing the end, and the
+            # changed-line cap on a small file
+            assert exc.rule in {"line_ending", "final_newline", "ratio"}, exc
             continue
         assert got.post == expected.encode()
         assert got.post_sha256 == hashlib.sha256(got.post).hexdigest()
