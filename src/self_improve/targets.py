@@ -492,7 +492,8 @@ def identity_roots(
     The roots are the runtime roots, ``$XDG_STATE_HOME/claude-session``, and the literal
     directory or file of every built-in and configured refused or sensitive ``~/`` or ``/``
     pattern (``<dir>/**`` is the directory, a pattern without a glob character is the file). A
-    root that does not exist or cannot be stat'ed is left out. Raises ``ValueError`` like
+    root that does not exist (ENOENT, ENOTDIR) is left out; any other stat failure raises
+    refused_target with rule ``tier_input_invalid``. Raises ``ValueError`` like
     ``tier_of`` for a bad root or home.
     """
     wanted: list[tuple[str, str, str]] = []  # (path, tier, rule)
