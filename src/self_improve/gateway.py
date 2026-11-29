@@ -668,8 +668,12 @@ class CrontabResult:
 
 def _crontab_env() -> dict[str, str]:
     """A small environment: ``PATH`` for the lookup and the C locale, so the "no crontab"
-    message is not translated. Nothing from the caller's other variables is passed on."""
-    return {"PATH": os.environ.get("PATH", ""), "LC_ALL": "C", "LANG": "C", "HOME": home_dir()}
+    message is not translated. Nothing from the caller's other variables is passed on. The
+    ``PATH`` keeps absolute entries only (an unset, empty or relative entry would make the
+    lookup search the working directory) and falls back to ``os.defpath``."""
+    entries = [e for e in os.environ.get("PATH", "").split(os.pathsep) if e.startswith("/")]
+    path = os.pathsep.join(entries) or os.defpath
+    return {"PATH": path, "LC_ALL": "C", "LANG": "C", "HOME": home_dir()}
 
 
 def _crontab_call(args: list[str], data: bytes | None) -> CrontabResult:

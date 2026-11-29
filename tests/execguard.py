@@ -6,11 +6,14 @@ the ``env`` given to the call (an empty ``env`` means an empty environment, not 
 relative ``PATH`` entries and relative paths resolved against the call's ``cwd``. A bare name
 that resolves to nothing is let through (the caller gets the ordinary "not found" error,
 which is harmless); a name containing a separator that resolves to nothing fails closed.
-Installed by an autouse fixture.
+Installed by an autouse fixture. The one exception to "interpreter and fakes only" is the
+syntax check ``/bin/sh -n`` with exactly that argv (the script is fed on stdin), see
+``SYNTAX_CHECK``.
 
-Out of scope, and not caught: code that captured an exec function before installation (for
-example ``from os import posix_spawn`` at import time), ``os.fork`` followed by an exec,
-``ctypes`` calls into libc, and ``_posixsubprocess.fork_exec``. The boundary test
+Out of scope, and not caught: a child interpreter (the allowed Python, or ``sh -n`` fed a
+script) that itself starts another program, code that captured an exec function before
+installation (for example ``from os import posix_spawn`` at import time), ``os.fork`` followed
+by an exec, ``ctypes`` calls into libc, and ``_posixsubprocess.fork_exec``. The boundary test
 (``tests/test_boundary.py``) keeps product code away from all of those.
 """
 
@@ -56,6 +59,20 @@ def _resolve(name: str, env: Any, cwd: Any) -> str | None:
     return None
 
 
+SYNTAX_CHECK = ["/bin/sh", "-n"]
+"""The only argv that may run ``/bin/sh``: parse stdin without running anything."""
+
+
+def exec_env(name: str, rest: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+    """The ``env`` an exec/spawn function was called with, or ``None`` (the process environment).
+    ``rest`` is the positional arguments after the program path."""
+    if name.endswith(("le", "lpe")) and name.startswith(("exec", "spawn")):
+        return rest[-1] if rest else None
+    if name in ("execve", "execvpe", "spawnve", "spawnvpe", "posix_spawn", "posix_spawnp"):
+        return rest[1] if len(rest) > 1 else kwargs.get("env")
+    return None
+
+
 FAKE_CRONTAB = os.path.realpath(FAKEBIN / "crontab")
 
 
@@ -89,6 +106,10 @@ def install(monkeypatch: pytest.MonkeyPatch) -> None:
         def __init__(self, args: Any, *pargs: Any, **kwargs: Any) -> None:
             if kwargs.get("shell"):
                 raise RealExecRefused("tests may not use a shell")
+            if not kwargs.get("executable") and not isinstance(args, (str, bytes)):
+                if [os.fsdecode(a) for a in args] == SYNTAX_CHECK:
+                    super().__init__(args, *pargs, **kwargs)
+                    return
             argv0 = kwargs.get("executable") or (
                 args if isinstance(args, (str, bytes)) else args[0]
             )
@@ -102,11 +123,13 @@ def install(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(os, "system", refuse_system)
 
-    def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+    def wrap(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
         def guarded(file: Any, *a: Any, **k: Any) -> Any:
             # spawn*/exec* take (mode, path) or (path); posix_spawn takes (path, ...).
-            target = a[0] if isinstance(file, int) and a else file
-            check(target)
+            if isinstance(file, int) and a:
+                check(a[0], exec_env(name, a[1:], k))
+            else:
+                check(file, exec_env(name, a, k))
             return fn(file, *a, **k)
 
         return guarded
@@ -117,4 +140,4 @@ def install(monkeypatch: pytest.MonkeyPatch) -> None:
         "spawnlpe", "posix_spawn", "posix_spawnp",
     ):  # fmt: skip
         if hasattr(os, name):
-            monkeypatch.setattr(os, name, wrap(getattr(os, name)))
+            monkeypatch.setattr(os, name, wrap(name, getattr(os, name)))

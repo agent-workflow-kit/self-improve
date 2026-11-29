@@ -255,8 +255,9 @@ def edit(compute: Callable[[bytes], tuple[bytes, str, str]], *, dry_run: bool) -
     """Read, compute and (unless ``dry_run``) write the crontab; ``compute(data)`` returns
     ``(new data, action, shown block)``. ``crontab`` has no lock, so the crontab is read again
     before the write and the edit redone when it changed (``ATTEMPTS`` times), and after the
-    write only the block is read back and compared. An edit made between the second read and the
-    write is not detected."""
+    write the whole crontab is read back and compared with what was written: any difference
+    (including an edit made by someone else meanwhile) is exit 12 ``crontab_unavailable``, which
+    is safe to retry. An edit made between the second read and the write is not detected."""
     for _ in range(ATTEMPTS):
         current = read_crontab()
         new, action, shown = compute(current)

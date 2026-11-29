@@ -85,8 +85,9 @@ def int_range_arg(field: str, low: int, high: int) -> Callable[[str], int]:
 
 
 def scan_every_arg(value: str) -> str:
-    """session-audit's grammar: ``<n>m``, ``<n>h``, ``60m`` as ``1h``, or bare minutes (not 60)."""
-    match = re.fullmatch(r"([0-9]{1,3})([mh]?)", value)
+    """session-audit's grammar: ``<n>m``, ``<n>h``, ``60m`` as ``1h``, or bare minutes (not 60);
+    no leading zero."""
+    match = re.fullmatch(r"([1-9][0-9]{0,2})([mh]?)", value)
     if match is None:
         raise usage("--scan-every")
     n, unit = int(match.group(1)), match.group(2)

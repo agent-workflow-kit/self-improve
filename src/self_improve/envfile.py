@@ -2,18 +2,15 @@
 
 Cron runs it as the user, so anyone who can write it or replace it runs code as the user. The
 file is checked on one open descriptor (no symlink, regular, owned by the user, not group- or
-other-writable, at most 64 KiB), the directories above it get the config directory-chain check,
-and its content must be plain assignments (``NAME=value``, optional ``export``, comments and
-blank lines; a value is single-quoted, double-quoted without ``$``, a backtick or a backslash, or
-an unquoted word of safe characters). Nothing in the file is ever put in a message: a failure is
+other-writable, at most 64 KiB) and the directories above it get the config directory-chain
+check. Its content is not inspected: what it holds is the user's own code, so the checks guard
+who can change it, not what it says. Nothing in the file is ever put in a message: a failure is
 a fixed reason token.
 """
 
 from __future__ import annotations
 
 import errno
-import re
-import unicodedata
 from pathlib import Path
 
 from . import config, gateway, targets
@@ -33,17 +30,7 @@ MESSAGES = {
     "group_writable": "The env file is group-writable.",
     "other_writable": "The env file is other-writable.",
     "too_large": "The env file is over 64 KiB.",
-    "bad_content": "The env file holds more than plain assignments.",
 }
-
-_NAME = r"[A-Za-z_][A-Za-z0-9_]*"
-_VALUE = r"""(?:'[^']*'|"[^"\\$`]*"|[A-Za-z0-9_@+=:,./%-]*)"""
-_ASSIGNMENT = re.compile(rf"(?:export[ \t]+)?{_NAME}={_VALUE}(?:[ \t]+#.*)?")
-_COMMENT = re.compile(r"[ \t]*(?:#.*)?")
-
-
-def _bad_char(ch: str) -> bool:
-    return (ch != "\t" and unicodedata.category(ch) in ("Cc", "Cs")) or ch in "\u2028\u2029"
 
 
 def lexical_ok(path: str) -> bool:
@@ -52,29 +39,8 @@ def lexical_ok(path: str) -> bool:
     return path.startswith("/") and "%" not in path and targets.path_error(path) is None
 
 
-def content_ok(data: bytes) -> bool:
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return False
-    return all(
-        not any(_bad_char(ch) for ch in line)
-        and (_COMMENT.fullmatch(line) or _ASSIGNMENT.fullmatch(line))
-        for line in text.split("\n")
-    )
-
-
 def _directory_problem(path: Path) -> bool:
-    home = Path(gateway.home_dir())
-    if home in path.parents:
-        chain = [p for p in reversed(path.parents) if p == home or home in p.parents]
-    else:
-        chain = [path.parent]
-    for index, directory in enumerate(chain):
-        _, problem = config._check_dir(directory, follow=index == 0 and directory == home)
-        if problem:
-            return True
-    return False
+    return bool(config.check_dir_chain(path, Path(gateway.home_dir())))
 
 
 def problem(path: str) -> str | None:
@@ -100,8 +66,6 @@ def problem(path: str) -> str | None:
         return "other_writable"
     if got.truncated:
         return "too_large"
-    if not content_ok(got.data):
-        return "bad_content"
     return None
 
 

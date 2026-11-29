@@ -1,0 +1,4 @@
+# self-improve managed
+1 */6 * * * /bin/sh -c 'PATH=/home/t/.local/bin:/usr/local/bin:/usr/bin:/bin; export PATH; exec self-improve scan --quiet --actor auto:self-improve-cron'
+1 3 * * * /bin/sh -c 'PATH=/home/t/.local/bin:/usr/local/bin:/usr/bin:/bin; export PATH; exec self-improve prune --quiet --actor auto:self-improve-cron'
+# self-improve managed end
