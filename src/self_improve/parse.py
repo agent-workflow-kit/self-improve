@@ -24,6 +24,7 @@ exponentially inside the loader.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import tomllib
@@ -165,10 +166,8 @@ _YAML_MERGE = re.compile(r"<<\s*:|!!merge|tag:yaml\.org,2002:merge|(?m:^%TAG)")
 
 
 def _yaml_load(text: str) -> Any:
-    # TODO(#14): parse cost near target_max_bytes is about 2.5 s per parse at the default cap on
-    # the pure loader (the C loader is rarely used, see above); the edit engine parses pre and
-    # post images at propose, edit and accept, so #14 must bound the total (reuse parses, and/or
-    # pick the cap). Deferred: outside #13 scope, no behavior change here.
+    # Cost: about 2.5 s per parse at the default cap on the pure loader (the C loader is rarely
+    # used, see above). The edit engine bounds the total with a ``ParseBudget`` (see below).
     if _YAML_MERGE.search(text):
         # merge keys expand exponentially inside the loader, before any tree walk can stop them
         raise MergeKeyRefused("yaml holds a merge key (<< or a %TAG directive)")
@@ -235,6 +234,60 @@ def parse_text(kind: str, text: str, *, max_bytes: int) -> Any:
     return tree
 
 
+# --- parse budget -----------------------------------------------------------------------------
+
+PARSE_BUDGET_BYTES = 1_048_576
+"""Default total text size one ``ParseBudget`` lets through the parsers: one pre-image and three
+post-images at the default 256 KiB target cap, about 10 s of the pure YAML loader."""
+_BUDGET_CACHE_ENTRIES = 4
+
+
+class BudgetExceeded(ParseError):
+    """The parse budget is spent; the edit is refused (never silently unchecked)."""
+
+
+class ParseBudget:
+    """Bounds the total parse work of one operation and reuses parses of identical text.
+
+    One budget is shared by every ``check_structured`` call of a command (propose, edit and
+    accept each build one). Text seen before (same kind, same bytes) is served from a small cache
+    without charge, so the unchanged pre-image is parsed once however many checks use it. New
+    text is charged its UTF-8 size before it is parsed; a failure is cached too, and a text
+    that would overrun the budget raises ``BudgetExceeded`` without parsing. Pure: no files.
+    """
+
+    def __init__(self, total_bytes: int = PARSE_BUDGET_BYTES) -> None:
+        if total_bytes < 0:
+            raise ValueError("total_bytes must not be negative")
+        self.remaining = total_bytes
+        self._cache: dict[tuple[str, str, int], object] = {}
+
+    def parse(self, kind: str, text: str, *, max_bytes: int) -> Any:
+        """``parse_text`` with caching and the budget; raises ``ParseError`` like it does."""
+        raw = text.encode("utf-8", "surrogatepass")
+        key = (kind, hashlib.sha256(raw).hexdigest(), max_bytes)
+        if key in self._cache:
+            hit = self._cache[key]
+            if isinstance(hit, ParseError):
+                raise hit
+            return hit
+        if len(raw) > self.remaining:
+            raise BudgetExceeded("the parse budget for this operation is spent")
+        self.remaining -= len(raw)
+        try:
+            tree = parse_text(kind, text, max_bytes=max_bytes)
+        except ParseError as exc:
+            self._remember(key, exc)
+            raise
+        self._remember(key, tree)
+        return tree
+
+    def _remember(self, key: tuple[str, str, int], value: object) -> None:
+        if len(self._cache) >= _BUDGET_CACHE_ENTRIES:
+            self._cache.pop(next(iter(self._cache)))
+        self._cache[key] = value
+
+
 # --- structural equality ----------------------------------------------------------------------
 
 
@@ -292,20 +345,29 @@ class StructuredCheck:
         return self.rule is None
 
 
-def check_structured(name: str, pre: str, post: str, *, max_bytes: int) -> StructuredCheck:
-    """Apply the parse rule and the trust-key warning to a target's pre- and post-image."""
+def check_structured(
+    name: str, pre: str, post: str, *, max_bytes: int, budget: ParseBudget | None = None
+) -> StructuredCheck:
+    """Apply the parse rule and the trust-key warning to a target's pre- and post-image.
+
+    With a ``budget`` the parses are cached and bounded; an exhausted budget fails the parse
+    rule (fail closed) instead of skipping it.
+    """
     kind = classify(name)
     if kind is None:
         return StructuredCheck(checked=False)
+    parse_one = parse_text if budget is None else budget.parse
     try:
-        before = parse_text(kind, pre, max_bytes=max_bytes)
+        before = parse_one(kind, pre, max_bytes=max_bytes)
+    except BudgetExceeded as exc:
+        return StructuredCheck(checked=True, rule="parse", detail=str(exc))
     except MergeKeyRefused:
         # the structure cannot be checked, so warn whenever the text changed
         return StructuredCheck(checked=False, trust_key_changed=pre != post)
     except ParseError:
         return StructuredCheck(checked=False)  # JSONC and other pre-existing breakage
     try:
-        after = parse_text(kind, post, max_bytes=max_bytes)
+        after = parse_one(kind, post, max_bytes=max_bytes)
     except ParseError as exc:
         return StructuredCheck(checked=True, rule="parse", detail=str(exc))
     if type(before) is not type(after):
@@ -424,6 +486,7 @@ def zone_is_valid(lines: list[str], *, max_bytes: int = DEFAULT_MAX_BYTES) -> bo
     return tree is None or isinstance(tree, dict)
 
 
-# TODO(#14): the edit engine calls check_structured at propose, edit and accept.
+# TODO(#14): wiring: propose, edit and accept (draft.py, accept path) each create one ParseBudget
+# per command and pass it through edit.apply_pairs; the call sites land with those issues.
 # TODO(#16): the markdown line-form rule consumes frontmatter_zone, FENCE, FM_LINE and
 # zone_is_valid.
