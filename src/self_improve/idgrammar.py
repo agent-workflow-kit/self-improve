@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable
 
+from . import envfile
 from .errors import CliError, ambiguous, usage
 
 PROPOSAL_ID_RE = re.compile(r"sp-[a-z2-7]{8}")
@@ -100,10 +101,9 @@ def scan_every_arg(value: str) -> str:
 
 
 def env_file_arg(value: str) -> str:
-    """Lexical part only; ownership and mode checks belong to the cron command."""
-    if not value.startswith("/") or any(c in value for c in ("%", "\n", "\x00")):
+    """Lexical part only; the file checks run in the cron command (``envfile.check``)."""
+    if not envfile.lexical_ok(value):
         raise usage("--env-file")
-    # TODO(#39): the file checks (regular, owned, not group/other-writable, no symlink).
     return value
 
 

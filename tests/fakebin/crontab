@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Fake crontab for tests (never the real one). Only ``-l`` and ``-`` are understood.
+
+The state lives in ``$HOME/.fake-crontab`` (the gateway passes the test's private home; the
+directory exists only while a test asks for the fake):
+``crontab`` holds the text (absent: no crontab), ``script.json`` optionally scripts failures as
+``{"list": spec, "write": spec}`` with spec ``{"exit", "stdout_hex", "stderr", "delay"}`` or a
+list of specs consumed one per call (the last repeats), and every call is logged to
+``calls.jsonl`` (argv, stdin size, a fixed set of environment names). Without that directory the
+fake refuses to do anything.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+
+root = os.path.join(os.environ.get("HOME", "/nonexistent"), ".fake-crontab")
+if not os.path.isdir(root):
+    sys.stderr.write("fake crontab: no test state directory\n")
+    sys.exit(99)
+args = sys.argv[1:]
+step = {"-l": "list", "-": "write"}.get(args[0]) if len(args) == 1 else None
+data = sys.stdin.buffer.read() if step == "write" else b""
+with open(os.path.join(root, "calls.jsonl"), "a", encoding="utf-8") as log:
+    row = {"argv": args, "stdin_bytes": len(data), "env": sorted(os.environ)}
+    log.write(json.dumps(row) + "\n")
+if step is None:
+    sys.stderr.write("fake crontab: unsupported arguments\n")
+    sys.exit(98)
+script = {}
+if os.path.exists(os.path.join(root, "script.json")):
+    with open(os.path.join(root, "script.json"), encoding="utf-8") as fh:
+        script = json.load(fh)
+spec = script.get(step, {})
+if isinstance(spec, list):
+    counter = os.path.join(root, f"count-{step}")
+    n = int(open(counter).read()) if os.path.exists(counter) else 0
+    with open(counter, "w") as fh:
+        fh.write(str(n + 1))
+    spec = spec[min(n, len(spec) - 1)]
+time.sleep(spec.get("delay", 0))
+if "exit" in spec and spec["exit"] != 0:
+    sys.stdout.buffer.write(bytes.fromhex(spec.get("stdout_hex", "")))
+    sys.stderr.write(spec.get("stderr", ""))
+    sys.exit(spec["exit"])
+store = os.path.join(root, "crontab")
+if step == "write":
+    with open(store, "wb") as fh:
+        fh.write(data)
+    sys.exit(0)
+if not os.path.exists(store):
+    sys.stderr.write("no crontab for tester\n")
+    sys.exit(1)
+with open(store, "rb") as fh:
+    sys.stdout.buffer.write(fh.read())

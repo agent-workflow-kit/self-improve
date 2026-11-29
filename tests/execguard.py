@@ -26,7 +26,7 @@ from typing import Any
 import pytest
 
 FAKEBIN = Path(__file__).resolve().parent / "fakebin"
-ALLOWED_FAKES = ("claude-session", "session-audit")
+ALLOWED_FAKES = ("claude-session", "session-audit", "crontab")
 
 
 class RealExecRefused(AssertionError):
@@ -56,10 +56,24 @@ def _resolve(name: str, env: Any, cwd: Any) -> str | None:
     return None
 
 
+FAKE_CRONTAB = os.path.realpath(FAKEBIN / "crontab")
+
+
+def _crontab_check(name: str, resolved: str | None) -> None:
+    """Anything that is, or resolves to, a program called ``crontab`` must be the fake: by name,
+    by absolute path or through a link. A bare ``crontab`` that resolves to nothing is refused
+    too, so no test can reach the user's real crontab by any route this guard sees."""
+    real = os.path.realpath(resolved) if resolved is not None else None
+    if os.path.basename(name) == "crontab" or (real and os.path.basename(real) == "crontab"):
+        if real != FAKE_CRONTAB:
+            raise RealExecRefused(f"tests may not run a crontab other than the fake ({name!r})")
+
+
 def check(file: object, env: Any = None, cwd: Any = None) -> None:
     """Raise ``RealExecRefused`` unless ``file`` is an allowed executable."""
     name = os.fsdecode(file)  # type: ignore[arg-type]
     resolved = _resolve(name, env, cwd)
+    _crontab_check(name, resolved)
     if resolved is None:
         if os.sep in name:
             raise RealExecRefused(f"tests may not exec {name!r}: it resolves to nothing")
