@@ -847,6 +847,28 @@ def test_non_normal_target_and_plugin_paths_are_invalid(home: Path, path: str) -
         load()
 
 
+@pytest.mark.parametrize(
+    "bad", ["a\u200bb", "a\u202eb", "a\ufeffb", "a\x85b", "a\u2028b", "a\x07b"]
+)
+def test_target_names_and_aliases_refuse_control_and_format_characters(
+    home: Path, bad: str
+) -> None:
+    import json as _json
+
+    text = _json.dumps(bad)
+    entry = "{path: /a, class: skill, " + "%s}"
+    write(home, "config.yaml", f"targets: [{entry % ('name: ' + text)}]\n")
+    with pytest.raises(CliError) as err:
+        load()
+    assert err.value.details["field"] == "targets[0].name"
+    assert bad not in str(err.value) and bad not in repr(err.value.details)
+    write(home, "config.yaml", f"targets: [{entry % ('aliases: [ok, ' + text + ']')}]\n")
+    with pytest.raises(CliError) as err:
+        load()
+    assert err.value.details["field"] == "targets[0].aliases[1]"
+    assert bad not in str(err.value) and bad not in repr(err.value.details)
+
+
 # --- environment ------------------------------------------------------------------------------
 
 
@@ -1253,3 +1275,41 @@ def test_r14_the_unsafe_message_names_the_path_and_the_rule(home: Path) -> None:
 def test_r14_the_readme_explains_config_safety() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "Config safety" in readme and "chmod g-w,o-w ~" in readme
+
+
+@pytest.mark.parametrize(
+    ("text", "field"),
+    [
+        ("targets: [{path: /a, class: skill, name: x}, {path: /b, class: skill, name: x}]\n",
+         "targets[1].name"),
+        ("targets: [{path: /a, class: skill, name: x}, {path: /b, class: config, name: ' X '}]\n",
+         "targets[1].name"),
+        ("targets: [{path: /a, class: skill, name: x}, {path: /b, class: skill, aliases: [y, x]}]\n",  # noqa: E501
+         "targets[1].aliases[1]"),
+    ],
+)  # fmt: skip
+def test_duplicate_target_names_and_collisions_are_invalid(
+    home: Path, text: str, field: str
+) -> None:
+    assert invalid_field(text, home) == field
+
+
+def test_a_collision_message_does_not_echo_the_name(home: Path) -> None:
+    write(
+        home,
+        "config.yaml",
+        "targets: [{path: /a, class: skill, name: s3cr3t}, {path: /b, class: skill, name: s3cr3t}]\n",  # noqa: E501
+    )
+    with pytest.raises(CliError) as err:
+        load()
+    assert "s3cr3t" not in str(err.value.details) and "s3cr3t" not in err.value.message
+
+
+def test_unnamed_targets_and_distinct_names_load(home: Path) -> None:
+    write(
+        home,
+        "config.yaml",
+        "targets: [{path: /a, class: skill}, {path: /b, class: skill}, "
+        "{path: /c, class: skill, name: n, aliases: [m]}]\n",
+    )
+    assert len(load().data["targets"]) == 3
