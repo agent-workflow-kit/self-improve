@@ -86,12 +86,15 @@ def test_function_fields_equal_the_schema_fields() -> None:
         params = set(inspect.signature(func).parameters)
         fields = set(branches[kind]["properties"]) - {"ts", "action"}
         if kind == "prune":
-            fields = (fields - {"removed"}) | set(branches[kind]["properties"]["removed"]["properties"])
+            fields = (fields - {"removed"}) | set(
+                branches[kind]["properties"]["removed"]["properties"]
+            )
         if kind == "recovered":
             fields = fields - {"actor"} | {"actor"}
         assert params - optional == fields - optional, kind
         assert all(
-            p.kind is inspect.Parameter.KEYWORD_ONLY for p in inspect.signature(func).parameters.values()
+            p.kind is inspect.Parameter.KEYWORD_ONLY
+            for p in inspect.signature(func).parameters.values()
         )
 
 
@@ -162,7 +165,9 @@ def test_recovered_rejects_text_and_foreign_results(log_path: Path) -> None:
 
 def test_file_is_hash_and_enum_only(log_path: Path) -> None:
     log.proposal_state(**state_kwargs())
-    log.scan(retros=1, drafted=1, unresolved=0, failed=0, skipped=0, filtered=0, capped=0, deferred=0)
+    log.scan(
+        retros=1, drafted=1, unresolved=0, failed=0, skipped=0, filtered=0, capped=0, deferred=0
+    )
     log.prune(proposals=0, backups=0, session_artifacts=0, sessions=0, temp_files=0)
     raw = log_path.read_bytes()
     raw.decode("ascii")

@@ -440,7 +440,9 @@ def test_dangling_symlink_is_not_followed_to_create(audit_path: Path, tmp_path: 
 
 
 @pytest.mark.parametrize("kind", ["wide_mode", "hard_link", "fifo", "directory"])
-def test_unsafe_file_kinds_are_refused_unchanged(audit_path: Path, tmp_path: Path, kind: str) -> None:
+def test_unsafe_file_kinds_are_refused_unchanged(
+    audit_path: Path, tmp_path: Path, kind: str
+) -> None:
     audit.prepare(context()).attempted()
     if kind == "wide_mode":
         audit_path.chmod(0o644)
@@ -538,27 +540,31 @@ def test_concurrent_appenders_never_interleave(audit_path: Path) -> None:
     assert all(v == ["attempted", "applied"] for v in by_attempt.values())
 
 
+def race_once() -> list[bool]:
+    pending = audit.prepare(context())
+    pending.attempted()
+    wrote: list[bool] = []
+    barrier = threading.Barrier(2)
+
+    def live() -> None:
+        barrier.wait(timeout=30)
+        wrote.append(pending.finish("applied"))
+
+    def recovery() -> None:
+        barrier.wait(timeout=30)
+        wrote.append(audit.recover(pending.attempt_id, pending.offset, "failed"))
+
+    threads = [threading.Thread(target=live), threading.Thread(target=recovery)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    return sorted(wrote)
+
+
 def test_racing_finish_and_recover_write_one_outcome(audit_path: Path) -> None:
     for _ in range(10):
-        pending = audit.prepare(context())
-        pending.attempted()
-        wrote: list[bool] = []
-        barrier = threading.Barrier(2)
-
-        def live() -> None:
-            barrier.wait(timeout=30)
-            wrote.append(pending.finish("applied"))
-
-        def recovery() -> None:
-            barrier.wait(timeout=30)
-            wrote.append(audit.recover(pending.attempt_id, pending.offset, "failed"))
-
-        threads = [threading.Thread(target=live), threading.Thread(target=recovery)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=60)
-        assert sorted(wrote) == [False, True]
+        assert race_once() == [False, True]
     outcomes = [r for r in audit.read() if r["result"] != "attempted"]
     assert len(outcomes) == 10
 

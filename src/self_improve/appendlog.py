@@ -67,9 +67,7 @@ def _unwritable(exc: BaseException) -> CliError:
 
 
 def _unsafe(path: Path) -> CliError:
-    return CliError(
-        "refused.state_unsafe", f"The state directory is unsafe (log_file): {path}"
-    )
+    return CliError("refused.state_unsafe", f"The state directory is unsafe (log_file): {path}")
 
 
 def _path(name: str, *, create: bool) -> tuple[Path, statedir.StateDir] | None:

@@ -76,7 +76,16 @@ REASONS = (
 )
 RECOVERED_RESULTS = ("applied", "undone", "failed", "stale")
 CSESSION_ID_RE = re.compile(r"^cs-[a-z2-7]{8}(?![\s\S])")
-SCAN_COUNTS = ("retros", "drafted", "unresolved", "failed", "skipped", "filtered", "capped", "deferred")
+SCAN_COUNTS = (
+    "retros",
+    "drafted",
+    "unresolved",
+    "failed",
+    "skipped",
+    "filtered",
+    "capped",
+    "deferred",
+)
 PRUNE_COUNTS = ("proposals", "backups", "session_artifacts", "sessions", "temp_files")
 
 
