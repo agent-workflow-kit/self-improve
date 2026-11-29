@@ -645,17 +645,20 @@ def log_size(path: Path) -> int:
 # by attribute.
 
 _NOFOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_CLOEXEC
+# Ancestors are opened ``O_PATH`` where it exists (Linux): ``fstat``, ``openat`` and ``faccessat``
+# work on it and it needs no read permission, so a traverse-only (0311) ancestor is walkable.
+_WALK_DIR = _NOFOLLOW_DIR | getattr(os, "O_PATH", 0)
 _NOFOLLOW_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
 
 
 def open_root_dir() -> int:
     """A descriptor for ``/``, the start of every walk."""
-    return os.open("/", _NOFOLLOW_DIR)
+    return os.open("/", _WALK_DIR)
 
 
 def open_dir_at(dir_fd: int, name: str) -> int:
     """Open the directory ``name`` below ``dir_fd``; a symlink or a non-directory raises."""
-    return os.open(name, _NOFOLLOW_DIR, dir_fd=dir_fd)
+    return os.open(name, _WALK_DIR, dir_fd=dir_fd)
 
 
 def open_file_at(dir_fd: int, name: str) -> int:
@@ -674,14 +677,17 @@ def fstat_fd(fd: int) -> os.stat_result:
 
 
 def stat_follow(path: str) -> os.stat_result | None:
-    """``stat`` of ``path`` (links followed), or ``None`` when it cannot be stat'ed.
+    """``stat`` of ``path`` (links followed), or ``None`` when it does not exist.
 
-    Only for identity roots, which name the real directory or file whatever the path says.
+    Only for identity roots, which name the real directory or file whatever the path says. A
+    missing path (ENOENT, ENOTDIR) is ``None``; any other failure (EACCES, ELOOP) raises.
     """
     try:
         return os.stat(path)
-    except OSError:
-        return None
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        raise
 
 
 def read_fd(fd: int, max_bytes: int) -> bytes:

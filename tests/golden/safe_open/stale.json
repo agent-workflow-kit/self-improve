@@ -1,0 +1,9 @@
+{
+  "error": {
+    "code": "refused",
+    "details": {
+      "reason": "stale"
+    },
+    "message": "The target changed since the proposal was drafted."
+  }
+}

@@ -45,6 +45,7 @@ def make(path: Path, text: str | bytes = "hello\n", mode: int = 0o644) -> str:
 
 def refusal(path: str, **kw: Any) -> CliError:
     kw.setdefault("max_bytes", MAX)
+    kw.setdefault("roots", ())
     with pytest.raises(CliError) as caught:
         targets.safe_open(path, **kw)
     return caught.value
@@ -81,7 +82,7 @@ def deadline() -> Iterator[None]:
 
 def test_an_ordinary_file_is_read_once_with_its_identity(work: Path) -> None:
     path = make(work / "a" / "CLAUDE.md", "one\ntwo\n")
-    opened = targets.safe_open(path, max_bytes=MAX)
+    opened = targets.safe_open(path, max_bytes=MAX, roots=())
     info = os.stat(path)
     assert opened.data == b"one\ntwo\n"
     assert opened.target.text == "one\ntwo\n" and opened.target.ending == "\n"
@@ -102,36 +103,36 @@ def test_the_hash_is_of_the_bytes_read(work: Path) -> None:
 
     path = make(work / "x.md", "abc\n")
     assert (
-        targets.safe_open(path, max_bytes=MAX).identity.sha256
+        targets.safe_open(path, max_bytes=MAX, roots=()).identity.sha256
         == hashlib.sha256(b"abc\n").hexdigest()
     )
 
 
 def test_a_crlf_only_file_passes(work: Path) -> None:
-    opened = targets.safe_open(make(work / "x.md", b"a\r\nb\r\n"), max_bytes=MAX)
+    opened = targets.safe_open(make(work / "x.md", b"a\r\nb\r\n"), max_bytes=MAX, roots=())
     assert opened.target.ending == "\r\n"
 
 
 def test_an_empty_file_passes(work: Path) -> None:
-    assert targets.safe_open(make(work / "e.md", b""), max_bytes=MAX).data == b""
+    assert targets.safe_open(make(work / "e.md", b""), max_bytes=MAX, roots=()).data == b""
 
 
 def test_a_deep_path_opens(work: Path) -> None:
     deep = work
     for i in range(150):
         deep = deep / f"d{i}"
-    assert targets.safe_open(make(deep / "f.md"), max_bytes=MAX).data == b"hello\n"
+    assert targets.safe_open(make(deep / "f.md"), max_bytes=MAX, roots=()).data == b"hello\n"
 
 
 def test_the_execute_bit_is_reported_from_the_descriptor(work: Path) -> None:
-    opened = targets.safe_open(make(work / "run.sh", "x\n", 0o755), max_bytes=MAX)
+    opened = targets.safe_open(make(work / "run.sh", "x\n", 0o755), max_bytes=MAX, roots=())
     assert opened.executable
 
 
 def test_an_unnormalized_path_is_a_path_error_not_an_open(work: Path) -> None:
     for bad in ("rel/x", "/a/../b", "/a//b", "/a/", "~/x", "/"):
         with pytest.raises(targets.PathError):
-            targets.safe_open(bad, max_bytes=MAX)
+            targets.safe_open(bad, max_bytes=MAX, roots=())
 
 
 # --- walk refusals -----------------------------------------------------------------------------
@@ -213,13 +214,13 @@ def test_a_world_writable_ancestor_without_sticky_is_refused(work: Path) -> None
     (work / "w").chmod(0o777)
     assert rule(path) == "unsafe_ancestor"
     (work / "w").chmod(0o1777)  # the /tmp shape is fine
-    assert targets.safe_open(path, max_bytes=MAX).data == b"hello\n"
+    assert targets.safe_open(path, max_bytes=MAX, roots=()).data == b"hello\n"
 
 
 def test_a_group_writable_ancestor_is_allowed(work: Path) -> None:
     path = make(work / "g" / "x.md")
     (work / "g").chmod(0o775)
-    assert targets.safe_open(path, max_bytes=MAX)
+    assert targets.safe_open(path, max_bytes=MAX, roots=())
 
 
 # --- leaf checks -------------------------------------------------------------------------------
@@ -284,7 +285,7 @@ def test_a_file_that_grew_past_the_cap_is_refused_by_the_bounded_read(
 
 
 def test_the_exact_cap_passes_and_one_over_fails(work: Path) -> None:
-    assert targets.safe_open(make(work / "a.md", "x" * 100), max_bytes=100)
+    assert targets.safe_open(make(work / "a.md", "x" * 100), max_bytes=100, roots=())
     assert rule(make(work / "b.md", "x" * 101), max_bytes=100) == "target_too_large"
 
 
@@ -295,7 +296,7 @@ def test_the_read_is_bounded_to_the_cap_plus_one(
     seen: list[int] = []
     real = gateway.read_fd
     monkeypatch.setattr(gateway, "read_fd", lambda fd, n: seen.append(n) or real(fd, n))
-    targets.safe_open(path, max_bytes=64)
+    targets.safe_open(path, max_bytes=64, roots=())
     assert seen == [64]
 
 
@@ -325,7 +326,7 @@ def test_an_unwritable_parent_directory_is_refused(work: Path) -> None:
 
 def test_unicode_and_odd_names_open(work: Path) -> None:
     for name in ("café.md", "a b.md", "-x.md", "日本.md", "a'b.md", "a;b$(x).md"):
-        assert targets.safe_open(make(work / name), max_bytes=MAX).data == b"hello\n"
+        assert targets.safe_open(make(work / name), max_bytes=MAX, roots=()).data == b"hello\n"
 
 
 # --- races -------------------------------------------------------------------------------------
@@ -398,7 +399,7 @@ def test_the_descriptor_walk_never_resolves_the_whole_path_by_name(
         return real(p, flags, *args, **kw)
 
     monkeypatch.setattr(os, "open", spy)
-    targets.safe_open(path, max_bytes=MAX)
+    targets.safe_open(path, max_bytes=MAX, roots=())
     assert full == ["/"]
 
 
@@ -508,8 +509,8 @@ def test_a_bad_runtime_root_raises_for_the_roots(home: Path) -> None:
 
 def test_reopen_accepts_the_same_file_and_bytes(work: Path) -> None:
     path = make(work / "a.md")
-    first = targets.safe_open(path, max_bytes=MAX)
-    assert targets.reopen(path, first.identity, max_bytes=MAX).identity == first.identity
+    first = targets.safe_open(path, max_bytes=MAX, roots=())
+    assert targets.reopen(path, first.identity, max_bytes=MAX, roots=()).identity == first.identity
 
 
 @pytest.mark.parametrize(
@@ -528,21 +529,21 @@ def test_reopen_accepts_the_same_file_and_bytes(work: Path) -> None:
 )
 def test_reopen_after_a_change_is_stale(work: Path, change: Callable[[str], object]) -> None:
     path = make(work / "a.md")
-    first = targets.safe_open(path, max_bytes=MAX)
+    first = targets.safe_open(path, max_bytes=MAX, roots=())
     change(path)
     with pytest.raises(CliError) as caught:
-        targets.reopen(path, first.identity, max_bytes=MAX)
+        targets.reopen(path, first.identity, max_bytes=MAX, roots=())
     assert caught.value.details["reason"] == "stale"
 
 
 def test_reopen_refuses_a_link_swapped_in_after_the_first_open(work: Path) -> None:
     path = make(work / "a.md")
-    first = targets.safe_open(path, max_bytes=MAX)
+    first = targets.safe_open(path, max_bytes=MAX, roots=())
     other = make(work / "b.md")
     os.unlink(path)
     os.symlink(other, path)
     with pytest.raises(CliError) as caught:
-        targets.reopen(path, first.identity, max_bytes=MAX)
+        targets.reopen(path, first.identity, max_bytes=MAX, roots=())
     assert caught.value.details["rule"] == "symlink"
 
 
@@ -581,7 +582,6 @@ def test_the_cache_rule_applies_anywhere_in_the_path_and_ignores_ascii_case() ->
 @pytest.mark.parametrize(
     "path",
     [
-        "/home/u/.claude/plugins/cache",  # the name itself, nothing below
         "/home/u/.claude/plugins/other/m/p/v/f.md",
         "/home/u/.claude/plugin/cache/m/p/v/f.md",
         "/home/u/claude/plugins/cache/m/p/v/f.md",
@@ -617,7 +617,7 @@ def test_the_plugin_cache_is_checked_before_the_file_is_touched(
 
     monkeypatch.setattr(gateway, "open_root_dir", forbidden)
     with pytest.raises(CliError) as caught:
-        targets.safe_open("/h/.claude/plugins/cache/m/p/v/f.md", max_bytes=MAX)
+        targets.safe_open("/h/.claude/plugins/cache/m/p/v/f.md", max_bytes=MAX, roots=())
     assert caught.value.details["reason"] == "plugin_cache"
 
 
@@ -663,6 +663,124 @@ def test_decide_tier_fails_closed_on_a_bad_input() -> None:
     assert caught.value.details == {"reason": "refused_target", "rule": "tier_input_invalid"}
 
 
+# --- review round 1 ----------------------------------------------------------------------------
+
+
+def test_roots_is_a_required_argument_of_safe_open_and_reopen(work: Path) -> None:
+    path = make(work / "a.md")
+    with pytest.raises(TypeError):
+        targets.safe_open(path, max_bytes=MAX)  # type: ignore[call-arg]
+    first = targets.safe_open(path, max_bytes=MAX, roots=())
+    with pytest.raises(TypeError):
+        targets.reopen(path, first.identity, max_bytes=MAX)  # type: ignore[call-arg]
+
+
+def test_reopen_of_a_missing_file_is_stale(work: Path) -> None:
+    path = make(work / "a.md")
+    first = targets.safe_open(path, max_bytes=MAX, roots=())
+    os.unlink(path)
+    with pytest.raises(CliError) as caught:
+        targets.reopen(path, first.identity, max_bytes=MAX, roots=())
+    assert caught.value.details == {"reason": "stale"}
+
+
+def test_reopen_of_a_file_replaced_by_a_directory_is_stale(work: Path) -> None:
+    path = make(work / "a.md")
+    first = targets.safe_open(path, max_bytes=MAX, roots=())
+    os.unlink(path)
+    os.mkdir(path)
+    with pytest.raises(CliError) as caught:
+        targets.reopen(path, first.identity, max_bytes=MAX, roots=())
+    assert caught.value.details == {"reason": "stale"}
+
+
+def test_reopen_still_propagates_other_refusals(work: Path) -> None:
+    path = make(work / "a.md")
+    first = targets.safe_open(path, max_bytes=MAX, roots=())
+    os.chmod(path, 0o666)
+    with pytest.raises(CliError) as caught:
+        targets.reopen(path, first.identity, max_bytes=MAX, roots=())
+    assert caught.value.details["rule"] == "target_world_writable"
+
+
+@needs_user
+def test_an_unstatable_identity_root_fails_closed(home: Path) -> None:
+    home.chmod(0o000)  # every ``~/...`` root now fails with EACCES, not ENOENT
+    try:
+        with pytest.raises(CliError) as caught:
+            roots_for(home)
+    finally:
+        home.chmod(0o755)
+    assert caught.value.details == {"reason": "refused_target", "rule": "tier_input_invalid"}
+
+
+def test_stat_follow_skips_only_a_missing_path(work: Path) -> None:
+    assert gateway.stat_follow(str(work / "nope")) is None
+    assert gateway.stat_follow(make(work / "f") + "/x") is None  # ENOTDIR
+    assert gateway.stat_follow(str(work)) is not None
+
+
+@needs_user
+def test_a_traverse_only_ancestor_is_walkable(work: Path) -> None:
+    path = make(work / "t" / "x.md")
+    (work / "t").chmod(0o311)
+    try:
+        assert targets.safe_open(path, max_bytes=MAX, roots=()).data == b"hello\n"
+    finally:
+        (work / "t").chmod(0o755)
+
+
+def _eio(*_: object) -> Any:
+    raise OSError(5, "I/O error")
+
+
+def open_fds() -> set[str]:
+    return set(os.listdir("/proc/self/fd"))
+
+
+@pytest.mark.parametrize("name", ["read_fd", "dir_writable"])
+def test_an_io_error_after_the_leaf_open_is_unreadable_and_closes_every_fd(
+    work: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    path = make(work / "a.md")
+    before = open_fds()
+    monkeypatch.setattr(gateway, name, _eio)
+    assert rule(path) == "unreadable"
+    assert open_fds() == before
+
+
+def test_an_fstat_error_on_the_leaf_is_unreadable_and_closes_every_fd(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = make(work / "a.md")
+    real = gateway.fstat_fd
+    seen: list[int] = []
+
+    def failing(fd: int) -> os.stat_result:
+        info = real(fd)
+        if stat.S_ISREG(info.st_mode):
+            seen.append(fd)
+            raise OSError(5, "I/O error")
+        return info
+
+    before = open_fds()
+    monkeypatch.setattr(gateway, "fstat_fd", failing)
+    assert rule(path) == "unreadable"
+    assert seen
+    assert open_fds() == before
+
+
+@pytest.mark.parametrize("name", ["cache", "marketplaces"])
+def test_a_path_ending_at_the_cache_directory_is_refused(name: str) -> None:
+    error = cache_error(f"/h/.claude/plugins/{name}")
+    assert error.details["source"] == "~/.claude/plugins/marketplaces"
+    assert "plugin" not in error.details
+
+
+def test_the_plugins_directory_itself_is_not_the_cache() -> None:
+    assert targets.plugin_cache_refusal("/h/.claude/plugins") is None
+
+
 # --- goldens -----------------------------------------------------------------------------------
 
 
@@ -699,6 +817,58 @@ def test_goldens_for_each_refusal(
     scenarios["ssh_dir"] = refusal(str(home / ".ssh" / "k"), roots=roots_for(home))
     scenarios["plugin_cache"] = cache_error("/h/.claude/plugins/cache/mk/pl/1.0/skills/x.md")
     scenarios["plugin_marketplace"] = cache_error("/h/.claude/plugins/marketplaces/mk/x.md")
+    scenarios["xdg_claude_session"] = refusal(
+        make(work / "xdg" / "claude-session" / "s", "x\n"),
+        roots=roots_for(home, xdg_state_home=str(work / "xdg")),
+    )
+    make(home / "mine" / "k", "x\n")
+    scenarios["config_refused"] = refusal(
+        str(home / "mine" / "k"), roots=roots_for(home, refuse=["~/mine/**"])
+    )
+    scenarios["config_sensitive"] = CliError("refused.refused_target", rule="config_sensitive")
+    with pytest.raises(CliError) as bad_root:
+        targets.decide_tier(
+            "/p/x.md",
+            home="/home/u",
+            executable=False,
+            runtime_refused=["relative"],
+            xdg_state_home=None,
+        )
+    scenarios["tier_input_invalid"] = bad_root.value
+    os.mkdir(work / "ww")
+    wide = make(work / "ww" / "x.md")
+    (work / "ww").chmod(0o777)
+    scenarios["unsafe_ancestor"] = refusal(wide)
+    (work / "ww").chmod(0o755)
+    stale_path = make(work / "stale.md")
+    first = targets.safe_open(stale_path, max_bytes=MAX, roots=())
+    Path(stale_path).write_text("changed\n")
+    with pytest.raises(CliError) as stale:
+        targets.reopen(stale_path, first.identity, max_bytes=MAX, roots=())
+    scenarios["stale"] = stale.value
+    real_read = gateway.read_fd
+    monkeypatch.setattr(gateway, "read_fd", _eio)
+    scenarios["unreadable"] = refusal(make(work / "io.md"))
+    monkeypatch.setattr(gateway, "read_fd", real_read)
+    if os.geteuid() != 0:
+        os.mkdir(work / "ro")
+        ro = make(work / "ro" / "x.md")
+        (work / "ro").chmod(0o555)
+        scenarios["parent_not_writable"] = refusal(ro)
+        (work / "ro").chmod(0o755)
+    changed = make(work / "chg.md")
+    os.link(changed, work / "chg.keep")  # the old inode stays alive, so the new file differs
+    real_open = gateway.open_file_at
+
+    def swap(fd: int, name: str) -> int:
+        if name == "chg.md":
+            os.unlink(changed)
+            Path(changed).write_text("other\n")
+        return real_open(fd, name)
+
+    monkeypatch.setattr(gateway, "open_file_at", swap)
+    scenarios["changed_during_open"] = refusal(changed)
+    monkeypatch.setattr(gateway, "open_file_at", real_open)
     monkeypatch.setattr(gateway, "current_uid", lambda: os.geteuid() + 1)
     scenarios["not_owner"] = refusal(make(work / "own.md"))
     for name, error in scenarios.items():

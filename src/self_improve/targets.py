@@ -511,7 +511,10 @@ def identity_roots(
                 wanted.append((root, tier, rule))
     found: list[IdentityRoot] = []
     for path, tier, rule in wanted:
-        info = gateway.stat_follow(path)
+        try:
+            info = gateway.stat_follow(path)
+        except OSError:
+            raise CliError("refused.refused_target", rule="tier_input_invalid") from None
         if info is not None:
             found.append(IdentityRoot(info.st_dev, info.st_ino, tier, rule))
     return tuple(sorted(found, key=lambda r: _TIER_RANK[r.tier]))  # stable: refused first
@@ -553,7 +556,7 @@ def plugin_cache_refusal(path: str) -> CliError | None:
     """
     parts = path.split("/")[1:]
     folded = [_fold(p) for p in parts]
-    for i in range(len(parts) - 3):
+    for i in range(len(parts) - 2):
         if folded[i : i + 2] != [".claude", "plugins"]:
             continue
         kind = folded[i + 2]
@@ -625,7 +628,7 @@ def _check_ancestor(info: os.stat_result) -> None:
         raise _refused("unsafe_ancestor")
 
 
-def safe_open(path: str, *, max_bytes: int, roots: Iterable[IdentityRoot] = ()) -> OpenedTarget:
+def safe_open(path: str, *, max_bytes: int, roots: Iterable[IdentityRoot]) -> OpenedTarget:
     """Open the normalized absolute ``path`` without following any link and read it once.
 
     The walk starts at ``/`` and opens every component with ``O_NOFOLLOW`` relative to its
@@ -643,6 +646,8 @@ def safe_open(path: str, *, max_bytes: int, roots: Iterable[IdentityRoot] = ()) 
     ``parent_not_writable``. Mount points are crossed (an ordinary mounted home must work); a
     bind mount or alias of a root is caught by the identity compare. Raises ``PathError`` for a
     path that is not normalized (the caller normalizes first) and ``CliError`` for a refusal.
+    ``roots`` has no default: a caller that forgets the identity roots would fail open. An
+    ``OSError`` after the leaf is open (``fstat``, the read, the writable check) is ``unreadable``.
     """
     if path_error(path) is not None or path.startswith("~"):
         raise PathError("The path is not absolute and lexically normal.")
@@ -709,6 +714,8 @@ def safe_open(path: str, *, max_bytes: int, roots: Iterable[IdentityRoot] = ()) 
             hashlib.sha256(data).hexdigest(),
         )
         return OpenedTarget(path, identity, data, target, best)
+    except OSError:
+        raise _refused("unreadable") from None
     finally:
         for fd in held:
             gateway.close_fd(fd)
@@ -736,14 +743,22 @@ def _check_leaf(info: os.stat_result, max_bytes: int) -> None:
 
 
 def reopen(
-    path: str, expected: FileIdentity, *, max_bytes: int, roots: Iterable[IdentityRoot] = ()
+    path: str, expected: FileIdentity, *, max_bytes: int, roots: Iterable[IdentityRoot]
 ) -> OpenedTarget:
     """Open ``path`` again and require the same file and bytes as ``expected`` (else ``stale``).
 
     For accept, apply and undo: any difference in device, inode, mode, owner, size or content
-    hash is the ``stale`` refusal; a refusal of the open itself is raised as ``safe_open`` does.
+    hash is the ``stale`` refusal. A file that is gone (``missing``) or no longer a regular file
+    (``not_regular``) is ``stale`` too (Accept order, step 4); every other refusal of the open
+    (a link, a refused root, a failed check) is raised as ``safe_open`` does. ``mtime`` is not
+    part of the identity: the apply's write sequence compares it itself.
     """
-    opened = safe_open(path, max_bytes=max_bytes, roots=roots)
+    try:
+        opened = safe_open(path, max_bytes=max_bytes, roots=roots)
+    except CliError as exc:
+        if exc.details.get("rule") in ("missing", "not_regular"):
+            raise CliError("refused.stale") from None
+        raise
     if opened.identity != expected:
         raise CliError("refused.stale")
     return opened
