@@ -381,3 +381,16 @@ def test_start_token_falls_back_to_ps_without_procfs(
     assert gateway.process_start_token(55) == "ps:Mon Jun  1 12:00:00 2026"
     assert gateway.process_start_token(56) is None
     assert calls[0][:3] == ["ps", "-o", "lstart="]
+
+
+def test_file_lock_created_under_a_restrictive_umask_is_0600(tmp_path: Path) -> None:
+    lock = tmp_path / "x.lock"
+    old = os.umask(0o277)
+    try:
+        with gateway.file_lock(lock, timeout=1.0):
+            pass
+    finally:
+        os.umask(old)
+    assert lock.stat().st_mode & 0o777 == 0o600
+    with gateway.file_lock(lock, timeout=1.0):  # reusable
+        pass
