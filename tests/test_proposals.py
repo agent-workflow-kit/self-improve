@@ -333,7 +333,7 @@ def test_resolve_ref_prefix_rules(db: store.Store) -> None:
 
 def test_resolve_ref_ambiguity_is_capped_at_twenty_sorted(db: store.Store) -> None:
     alphabet = "abcdefghijklmnopqrstuvwxyz"
-    for i, ch in enumerate(alphabet):
+    for ch in alphabet:
         raw(db, f"sp-aaaa{ch}aaa", "ready", retro=f"ra-{ch}aaaaaaa")
     with pytest.raises(CliError) as exc:
         proposals.resolve_ref(db.conn, "sp-aaaa")
@@ -530,9 +530,8 @@ def test_lookup_table(db: store.Store, case: Any) -> None:
 def test_live_drafting_match_is_already_running_in_every_mode(db: store.Store) -> None:
     raw(db, "sp-aaaaaaaa", "drafting", target=A)
     leases.acquire(db, "sp-aaaaaaaa")
-    for call in (
-        {"target": A}, {}, {"again": True}, {"again": True, "target": A},
-    ):  # fmt: skip
+    calls: list[dict[str, Any]] = [{"target": A}, {}, {"again": True}, {"again": True, "target": A}]
+    for call in calls:
         with pytest.raises(CliError) as exc:
             proposals.decide(
                 db.conn, RETRO, "c1", target=call.get("target"), resolved=None,
@@ -950,9 +949,15 @@ def test_proposal_objects_validate_for_every_state(db: store.Store) -> None:
     assert out.lease is not None
     unresolved = run_propose(db, candidate_id="c2")
     refused = run_propose(
-        db, candidate_id="c3", target="/h/.ssh/k", info=info("/h/.ssh/k", refused_reason="refused_target",
-        refusal={"rule": "tier", "plugin": None, "version": None, "source": None}),
-    )  # fmt: skip
+        db,
+        candidate_id="c3",
+        target="/h/.ssh/k",
+        info=info(
+            "/h/.ssh/k",
+            refused_reason="refused_target",
+            refusal={"rule": "tier", "plugin": None, "version": None, "source": None},
+        ),
+    )
     with db.write() as tx:
         proposals.transition(
             tx, out.proposal.id, "draft_ready", lease=out.lease,

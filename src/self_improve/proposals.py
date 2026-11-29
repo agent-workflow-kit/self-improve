@@ -28,10 +28,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
-from . import gateway, idgrammar, leases, store
+from . import gateway, idgrammar, leases
 from .errors import STORED_FAILED_REASONS, CliError
 from .leases import Lease
-from .store import Store, cas_proposal, format_ts, lease_is_live
+from .store import Store, cas_proposal, format_ts
 
 STATES = idgrammar.STATES
 TERMINAL = frozenset({"refused", "rejected", "undone", "failed", "stale"})
@@ -172,7 +172,7 @@ class Proposal:
 def _load(rows: Sequence[Sequence[Any]]) -> list[Proposal]:
     out = []
     for row in rows:
-        data = dict(zip(COLUMNS, row, strict=True))
+        data: dict[str, Any] = dict(zip(COLUMNS, row, strict=True))
         if (
             data["state"] not in STATES
             or idgrammar.PROPOSAL_ID_RE.fullmatch(str(data["id"])) is None
@@ -902,7 +902,3 @@ def to_row(p: Proposal) -> dict[str, Any]:
         "labels": _json_column(d["labels"], list),
         "updated_at": d["updated_at"],
     }
-
-
-# Holder-side helpers kept next to the table so callers need no second import.
-lease_live = lease_is_live
