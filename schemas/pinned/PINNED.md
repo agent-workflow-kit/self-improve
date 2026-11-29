@@ -36,7 +36,7 @@ the copy was taken from and what was changed.
 ## session-audit
 
 - Tag: v0.39.0 (the newest tag that ships these schemas). The fake `session-audit --version`
-  prints the documented minimum, 0.1.0.
+  prints 0.40.0. The tool's minimum version is 0.30.0 (v0.30.0, 2026-11-26, is the first release with `retro show --json` and `retro list` with `superseded`; v0.4.0 to v0.29.0 are stubs that exit 1).
 - Files: `retro-list.json` (from `schemas/cli/retro-list.json`), `retro-show.json` (from
   `schemas/cli/retro-show.json`) and `session-audit-defs.json` (from `schemas/defs.json`).
 - Relaxations ("tolerant copies"): a new `$id` under `self-improve/pinned/`, every
