@@ -186,7 +186,9 @@ def test_writable_directory_in_the_chain_is_unsafe(home: Path, which: str, bit: 
     unsafe_exit()
     c = load(strict=False)
     assert c.unsafe and c.unsafe[0].path == str(target)
-    assert c.data["draft"]["model"] is None and c.data["draft"]["max_turns"] == 12
+    # an unsafe config.d spares config.yaml; any other unsafe directory spares nothing
+    assert c.data["draft"]["model"] == ("evil" if which == "configd" else None)
+    assert c.data["draft"]["max_turns"] == 12
 
 
 def test_symlinked_config_file(home: Path, tmp_path: Path) -> None:
@@ -516,7 +518,7 @@ def test_unknown_keys_are_refused(home: Path, text: str) -> None:
 
 def test_hostile_key_text_never_reaches_the_field_raw(home: Path) -> None:
     field = invalid_field('"a\\nb;rm -rf /": 1\n', home)
-    assert all(c.isalnum() or c in "._-?[]" for c in field)
+    assert all(c.isalnum() or c in "._-?[]/" for c in field)
 
 
 def test_python_error_text_does_not_leak_into_the_message(home: Path) -> None:
@@ -684,7 +686,9 @@ def test_interpreter_agrees_with_a_real_json_schema_validator(
     path: str, value: Any, valid: bool
 ) -> None:
     doc = nest(path, copy.deepcopy(value))
-    assert Draft202012Validator(SCHEMA).is_valid(doc) is valid
+    non_finite = isinstance(value, float) and value != value or value == float("inf")
+    if not non_finite:  # a real validator lets NaN through; the loader refuses it on purpose
+        assert Draft202012Validator(SCHEMA).is_valid(doc) is valid
     assert (config.validate_schema(doc) is None) is valid
 
 
@@ -693,13 +697,13 @@ def test_values_load_or_are_config_invalid(home: Path, path: str, value: Any, va
     import yaml  # noqa: PLC0415  (test only: build the file text)
 
     write(home, "config.yaml", yaml.safe_dump(nest(path, value)))
-    if valid and path != "draft.skill":
+    if valid and not (path == "draft.skill"):
         load()
         return
     with pytest.raises(CliError) as err:
         load()
     assert err.value.exit_code == 2
-    if path == "draft.skill":  # a custom skill is schema-valid but needs its marker
+    if path == "draft.skill" and valid:  # a custom skill is schema-valid but needs its marker
         assert err.value.details["field"] == "draft.skill_marker"
     else:
         assert str(err.value.details["field"]).startswith(path.split(".")[0])

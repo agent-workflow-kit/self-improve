@@ -138,7 +138,7 @@ def _invalid(path: str, message: str, origin: Mapping[str, str] | None = None) -
 
 def _clean_field(path: str) -> str:
     """A key path made of safe characters only: a key is the user's text, so it is scrubbed."""
-    cleaned = re.sub(r"[^A-Za-z0-9_.\-\[\]]", "?", path)
+    cleaned = re.sub(r"[^A-Za-z0-9_.\-\[\]/]", "?", path)
     return cleaned[:MAX_FIELD] or "config"
 
 
@@ -404,8 +404,6 @@ def _check_rules(merged: dict[str, Any]) -> None:
 
 def _defaults(schema: Mapping[str, Any]) -> Any:
     """The defaults the schema declares, recursing through objects that list properties."""
-    if "$ref" in schema:
-        schema = _resolve(schema["$ref"])
     properties = schema.get("properties")
     if schema.get("type") == "object" and properties is not None:
         built = {}
