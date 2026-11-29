@@ -23,14 +23,16 @@ SCOPE = {
     "kind": None,
     "outcome": None,
 }
-VERSION = "0.1.0"
+VERSION = "0.40.0"
 ID_RE = re.compile(r"^ra-[a-z2-7]{8}$")
 
 
-def retro_show(retro_id: str) -> dict:
+def retro_show(retro_id: str, state: str = "done") -> dict:
+    """The default ``retro show`` document; a non-done retro has no summary and no results."""
+    done = state == "done"
     return {
         "id": retro_id,
-        "state": "done",
+        "state": state,
         "reason": None,
         "key": KEY,
         "scope": SCOPE,
@@ -38,6 +40,7 @@ def retro_show(retro_id: str) -> dict:
         "coverage": {"digest_bytes": 10, "items_total": 1, "items_kept": 1, "sessions": []},
         "skipped": [],
         "sessions": [],
+        "superseded": False,
         "skill": "session-audit:retro",
         "model": None,
         "created_at": core.TS,
@@ -64,7 +67,7 @@ def retro_show(retro_id: str) -> dict:
         },
         "metrics": {},
         "dropped": {"findings": 0, "candidates": 0},
-        "summary": "Synthetic retro summary.",
+        "summary": "Synthetic retro summary." if done else None,
         "findings": [
             {
                 "id": "f1",
@@ -74,7 +77,9 @@ def retro_show(retro_id: str) -> dict:
                 "detail": "Synthetic detail text.",
                 "evidence": [{"kind": "item", "ref": "s1.i001"}],
             }
-        ],
+        ]
+        if done
+        else [],
         "candidates": [
             {
                 "id": "c1",
@@ -85,7 +90,9 @@ def retro_show(retro_id: str) -> dict:
                 "risk": "medium",
                 "sessions": ["s1"],
             }
-        ],
+        ]
+        if done
+        else [],
     }
 
 
@@ -115,6 +122,22 @@ ENVELOPES = {
     20: ("refused", "refused", {"reason": "store_newer"}),
     21: ("ambiguous", "ambiguous retro id", {"matches": [RETRO, "ra-bcdefghi"]}),
 }
+
+
+CONFIG_INVALID = (
+    "config_invalid",
+    "invalid configuration",
+    {"reason": "config_invalid", "field": "x"},
+)
+"""session-audit's exit 2 for an invalid config (its usage errors use ``ENVELOPES[2]``)."""
+
+
+def failure(code: int, **details: object) -> dict | None:
+    """The envelope of a scripted failure of retro show/list: exit 2 is ``config_invalid``."""
+    if code != 2:
+        return envelope(code, **details)
+    name, message, base = CONFIG_INVALID
+    return {"error": {"code": name, "message": message, "details": {**base, **details}}}
 
 
 def envelope(code: int, **details: object) -> dict | None:
@@ -160,7 +183,7 @@ def main(argv: list[str]) -> int:
                 rows = []
             spec = core.begin(TOOL, "retro_list", argv, stdin)
             doc = {"retros": rows[:limit], "truncated": len(rows) > limit}
-            return core.emit(spec, doc, failure=lambda c: envelope(c))[0]
+            return core.emit(spec, doc, failure=failure)[0]
         if argv[:2] == ["retro", "show"]:
             given, pos = core.parse_args(argv, set(), {"--json", "--digest"})
             if len(pos) != 3 or "--json" not in given:
@@ -171,9 +194,10 @@ def main(argv: list[str]) -> int:
             if retro_id not in known_retros():
                 core.begin(TOOL, "retro_show", argv, stdin)
                 unknown = {"exit": 10}
-                return core.emit(unknown, None, failure=lambda c: envelope(c, id=retro_id))[0]
+                return core.emit(unknown, None, failure=lambda c: failure(c, id=retro_id))[0]
             spec = core.begin(TOOL, "retro_show", argv, stdin)
-            return core.emit(spec, retro_show(retro_id), failure=lambda c: envelope(c))[0]
+            state = (spec.get("doc") or {}).get("state", "done")
+            return core.emit(spec, retro_show(retro_id, state), failure=failure)[0]
         raise core.Usage("unknown command")
     except core.Usage as exc:
         return usage(argv, stdin, str(exc))
