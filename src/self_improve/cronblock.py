@@ -251,9 +251,7 @@ def write_crontab(data: bytes) -> None:
 ATTEMPTS = 3
 
 
-def edit(
-    compute: Callable[[bytes], tuple[bytes, str, str]], *, dry_run: bool
-) -> tuple[str, str]:
+def edit(compute: Callable[[bytes], tuple[bytes, str, str]], *, dry_run: bool) -> tuple[str, str]:
     """Read, compute and (unless ``dry_run``) write the crontab; ``compute(data)`` returns
     ``(new data, action, shown block)``. ``crontab`` has no lock, so the crontab is read again
     before the write and the edit redone when it changed (``ATTEMPTS`` times), and after the

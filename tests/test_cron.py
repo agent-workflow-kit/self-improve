@@ -503,9 +503,7 @@ def test_an_edit_between_the_two_reads_is_redone(
 def test_a_write_that_does_not_stick_is_exit_12(
     crontab: FakeCrontab, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(
-        gateway, "crontab_write", lambda data: gateway.CrontabResult(0, b"", b"")
-    )
+    monkeypatch.setattr(gateway, "crontab_write", lambda data: gateway.CrontabResult(0, b"", b""))
     assert run(capsys, "cron", "install")[0] == 12
 
 
@@ -590,9 +588,7 @@ def test_env_file_problem_reasons(isolated_environment: Path) -> None:
     assert envfile.problem(str(isolated_environment / "big")) == "too_large"
 
 
-def test_a_foreign_owned_env_file_is_refused(
-    envf: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_foreign_owned_env_file_is_refused(envf: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert envfile.problem(str(envf)) is None
     monkeypatch.setattr(gateway, "uid", lambda: os.getuid() + 1)
     assert envfile.problem(str(envf)) in ("unsafe_directory", "foreign_owner")
@@ -667,9 +663,7 @@ def test_the_guard_refuses_a_link_to_a_crontab(tmp_path: Path) -> None:
         subprocess.run([str(link), "-l"], check=False)
 
 
-def test_the_fake_refuses_anything_but_list_and_stdin(
-    crontab: FakeCrontab, fakebin: Path
-) -> None:
+def test_the_fake_refuses_anything_but_list_and_stdin(crontab: FakeCrontab, fakebin: Path) -> None:
     for args in (["-e"], ["-r"], ["-u", "x"], ["-l", "-"], []):
         r = subprocess.run(["crontab", *args], capture_output=True, check=False)
         assert r.returncode == 98, args
