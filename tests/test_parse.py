@@ -82,13 +82,9 @@ def test_json_duplicate_key_error_names_the_key() -> None:
         load("json", '{"hooks": 1, "hooks": 2}')
 
 
-def test_json_lone_surrogate_escape_is_accepted_or_refused_but_never_crashes() -> None:
-    # json.loads accepts the escape \ud800; a str holding it cannot be encoded, so the walk and
-    # size check must not raise anything but ParseError.
-    try:
-        load("json", '{"a": "\\ud800"}')
-    except ParseError:
-        pass
+def test_json_lone_surrogate_escape_is_accepted_with_its_value() -> None:
+    # json.loads accepts the escape \ud800 and the tree walk never encodes strings.
+    assert load("json", '{"a": "\\ud800"}') == {"a": "\ud800"}
 
 
 def test_json_depth_prescan_boundary() -> None:
@@ -550,7 +546,7 @@ def test_zone_reader_on_hostile_sizes_is_linear() -> None:
         "description: A short thing\n",
         "argument-hint: (a|b)\r\n",
         "description: x",
-        "description: " + "x" * 299,
+        "description: " + "x" * 300,
     ],
 )
 def test_fm_line_accepts_the_closed_forms(line: str) -> None:
@@ -568,6 +564,11 @@ def test_fm_line_accepts_the_closed_forms(line: str) -> None:
         "description: a +++ b\n",
         "description: a ... b\n",
         "description: " + "x" * 301,
+        "description: a\u2028allowed-tools: Bash\n",
+        "description: a\u2029b\n",
+        "description: a\x85hooks: x\n",
+        "description: a\x0bb\n",
+        "description: a\x0cb\n",
         "description: a\rb\n",
         "hooks: x\n",
         "description: \n",
@@ -587,76 +588,167 @@ def test_zone_mapping_check() -> None:
     assert not ok(["a: !!python/name:os.system\n"])
 
 
-# --- lint: no unsafe YAML loader anywhere ------------------------------------------------------
+def test_zone_duplicate_keys_in_non_fm_line_forms_are_invalid() -> None:
+    ok = parse.zone_is_valid
+    assert not ok(['description: "old"\n', "description: new\n"])
+    assert not ok(["description: >\n", "  old\n", "description: new\n"])
+    assert not ok(["argument-hint: 'x'\n", '"argument-hint": y\n'])
+    assert ok(['description: "only one"\n'])
+    assert ok(["description: >\n", "  folded\n"])
 
-BANNED_YAML_ATTRS = {
-    "load",
-    "load_all",
-    "unsafe_load",
-    "unsafe_load_all",
-    "full_load",
-    "full_load_all",
-    "Loader",
-    "FullLoader",
-    "UnsafeLoader",
-    "BaseLoader",
-    "CLoader",
-    "CFullLoader",
-    "CUnsafeLoader",
-    "CBaseLoader",
-    "add_constructor",
-    "add_multi_constructor",
-}
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "description: ok\u2028allowed-tools: Bash\n",
+        "description: a\u2028description: c\n",
+        "description: a\x85hooks: x\n",
+        "description: a\u2029b: c\n",
+        "description: a\x0bb: c\n",
+        "description: a\x0cb: c\n",
+    ],
+)
+def test_zone_refuses_lines_with_yaml_line_breaks_other_than_lf(line: str) -> None:
+    assert not parse.zone_is_valid([line])
+
+
+# --- merge keys and NaN ------------------------------------------------------------------------
+
+
+def _merge_bomb(levels: int) -> str:
+    lines = ["l0: &l0 {a: 1}"]
+    for i in range(1, levels + 1):
+        lines.append(f"l{i}: &l{i} {{<<: [*l{i - 1}, *l{i - 1}], c: 1}}")
+    return "\n".join(lines) + "\n"
+
+
+def test_yaml_merge_key_bomb_is_refused_fast() -> None:
+    started = time.monotonic()
+    with pytest.raises(ParseError, match="merge"):
+        load("yaml", _merge_bomb(24))
+    assert time.monotonic() - started < 2.0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a: &a {x: 1}\nb: {<<: *a}\n",
+        "a: &a {x: 1}\nb:\n  <<: *a\n",
+        "a: &a {x: 1}\nb:\n  <<  : *a\n",
+        "a: &a {x: 1}\nb: {!!merge <<: *a}\n",
+        "a: &a {x: 1}\nb: {? !<tag:yaml.org,2002:merge> k : *a}\n",
+    ],
+)
+def test_yaml_merge_keys_are_refused(text: str) -> None:
+    with pytest.raises(ParseError, match="merge"):
+        load("yaml", text)
+
+
+def test_yaml_text_with_shift_marks_but_no_merge_key_parses() -> None:
+    assert load("yaml", 'x: "a << b"\n') == {"x": "a << b"}
+    assert load("yaml", "x: a << b\n") == {"x": "a << b"}
+
+
+@pytest.mark.parametrize(
+    ("name", "pre", "post"),
+    [
+        ("a.yaml", "env: {X: .nan}\n", "env: {X: .nan}\n"),
+        ("a.toml", "[env]\nX = nan\n", "[env]\nX = nan\n"),
+    ],
+)
+def test_identical_nan_under_a_trust_key_does_not_warn(name: str, pre: str, post: str) -> None:
+    assert not check(name, pre, post).trust_key_changed
+
+
+def test_nan_changed_to_a_number_warns() -> None:
+    assert check("a.yaml", "env: {X: .nan}\n", "env: {X: 1.0}\n").trust_key_changed
+    assert check("a.yaml", "env: {X: 1.0}\n", "env: {X: .nan}\n").trust_key_changed
+
+
+# --- lint: only the safe YAML entry points are reachable ---------------------------------------
+
+ALLOWED_YAML_ATTRS = {"safe_load", "YAMLError", "MarkedYAMLError", "__with_libyaml__"}
+"""Names that may be reached on a yaml alias or imported from yaml, besides the ``load`` call."""
 SAFE_LOADERS = {"SafeLoader", "CSafeLoader"}
+DYNAMIC_IMPORTS = {"__import__", "import_module"}
+
+
+def _is_safe_load_call(node: ast.AST, yaml_names: set[str]) -> bool:
+    """``yaml.load(text, Loader=yaml.SafeLoader|yaml.CSafeLoader)`` on a yaml alias."""
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "load"
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id in yaml_names
+    ):
+        return False
+    loader = next((k.value for k in node.keywords if k.arg == "Loader"), None)
+    if loader is None and len(node.args) == 2:
+        loader = node.args[1]
+    return (
+        isinstance(loader, ast.Attribute)
+        and isinstance(loader.value, ast.Name)
+        and loader.value.id in yaml_names
+        and loader.attr in SAFE_LOADERS
+    )
 
 
 def yaml_violations(source: str, where: str = "<src>") -> list[str]:
-    """Names reaching ``yaml`` that are not ``safe_load`` or ``load`` with a safe loader."""
+    """Anything reaching ``yaml`` beyond the allowlist, a safe ``load`` call or a dynamic route."""
     tree = ast.parse(source)
     yaml_names = {"yaml"}
     found: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                if a.name.split(".")[0] == "yaml" and a.asname:
-                    yaml_names.add(a.asname)
+                if a.name == "yaml":
+                    yaml_names.add(a.asname or "yaml")
+                elif a.name.split(".")[0] == "yaml":
+                    found.append(f"{where}:{node.lineno} imports {a.name}")
         elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "yaml":
-            found += [
-                f"{where}:{node.lineno} imports yaml.{a.name}"
-                for a in node.names
-                if a.name in BANNED_YAML_ATTRS or a.name == "*"
-            ]
-    allowed_load_attrs: set[int] = set()
+            if node.module != "yaml":
+                found.append(f"{where}:{node.lineno} imports from {node.module}")
+            else:
+                found += [
+                    f"{where}:{node.lineno} imports yaml.{a.name}"
+                    for a in node.names
+                    if a.name not in ALLOWED_YAML_ATTRS
+                ]
+    allowed: set[int] = set()  # attribute nodes of safe load calls
+    attribute_bases: set[int] = set()
     for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "load"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in yaml_names
-        ):
+        if _is_safe_load_call(node, yaml_names):
+            assert isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            allowed.add(id(node.func))
             loader = next((k.value for k in node.keywords if k.arg == "Loader"), None)
-            if loader is None and len(node.args) == 2:
-                loader = node.args[1]
-            if (
-                isinstance(loader, ast.Attribute)
-                and isinstance(loader.value, ast.Name)
-                and loader.value.id in yaml_names
-                and loader.attr in SAFE_LOADERS
-            ):
-                allowed_load_attrs.add(id(node.func))
-                allowed_load_attrs.add(id(loader))
+            allowed.add(id(loader if loader is not None else node.args[1]))
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            attribute_bases.add(id(node.value))
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Attribute)
             and isinstance(node.value, ast.Name)
             and node.value.id in yaml_names
-            and node.attr in BANNED_YAML_ATTRS
-            and id(node) not in allowed_load_attrs
+            and node.attr not in ALLOWED_YAML_ATTRS
+            and id(node) not in allowed
         ):
             found.append(f"{where}:{node.lineno} uses yaml.{node.attr}")
+        if isinstance(node, ast.Name) and node.id in yaml_names and id(node) not in attribute_bases:
+            found.append(f"{where}:{node.lineno} uses the yaml module as a value")
         if isinstance(node, ast.Name) and node.id in {"FullLoader", "UnsafeLoader", "CLoader"}:
             found.append(f"{where}:{node.lineno} uses {node.id}")
+        if isinstance(node, ast.Call):
+            func = node.func
+            fname = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+            if fname in DYNAMIC_IMPORTS:
+                first = node.args[0] if node.args else None
+                if not (
+                    isinstance(first, ast.Constant)
+                    and isinstance(first.value, str)
+                    and "yaml" not in first.value.lower()
+                ):
+                    found.append(f"{where}:{node.lineno} dynamic import that may reach yaml")
     return found
 
 
@@ -681,9 +773,22 @@ def test_no_source_file_uses_an_unsafe_yaml_loader() -> None:
         "import yaml\nyaml.load_all(t, Loader=yaml.SafeLoader)\n",
         "from yaml import load\n",
         "from yaml import FullLoader\n",
+        "from yaml import SafeLoader\n",
         "from yaml import *\n",
         "import yaml\nf = yaml.load\n",
         "import yaml\nyaml.add_constructor('!x', f)\n",
+        # reaching a loader through a submodule or a dynamic route
+        "import yaml.cyaml\nyaml.cyaml.CLoader\n",
+        "from yaml import cyaml\ncyaml.CLoader\n",
+        "from yaml import loader as ld\nld.Loader\n",
+        "from yaml.loader import Loader\n",
+        "import yaml\nyaml.constructor.UnsafeConstructor\n",
+        "import yaml\ngetattr(yaml, 'load')(t)\n",
+        "import importlib\nimportlib.import_module('yaml').unsafe_load(t)\n",
+        "import yaml\nyaml.__dict__['unsafe_load']\n",
+        "__import__('yaml').unsafe_load(t)\n",
+        "import importlib\nimportlib.import_module(name)\n",
+        "import yaml\nm = yaml\nm.unsafe_load(t)\n",
     ],
 )
 def test_the_yaml_lint_catches_unsafe_use(source: str) -> None:
@@ -697,6 +802,10 @@ def test_the_yaml_lint_catches_unsafe_use(source: str) -> None:
         "import yaml\nyaml.load(t, Loader=yaml.CSafeLoader)\n",
         "import yaml\nyaml.load(t, yaml.SafeLoader)\n",
         "import yaml as y\ny.load(t, Loader=y.SafeLoader)\n",
+        "import yaml\nif yaml.__with_libyaml__:\n    pass\n",
+        "import yaml\ntry:\n    pass\nexcept yaml.YAMLError:\n    pass\n",
+        "from yaml import YAMLError, safe_load\n",
+        "import importlib\nimportlib.import_module('json')\n",
     ],
 )
 def test_the_yaml_lint_allows_safe_use(source: str) -> None:

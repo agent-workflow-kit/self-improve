@@ -18,7 +18,8 @@ Bounds (all explicit, all documented in docs/interface.md, Edit rules):
 
 YAML is read only with the safe loader (``CSafeLoader`` when libyaml is present); a lint test
 bans every other loader. YAML duplicate mapping keys are accepted (last wins), as PyYAML does;
-the rule only refuses them for JSON.
+the rule only refuses them for JSON. YAML merge keys are refused before loading: they expand
+exponentially inside the loader.
 """
 
 from __future__ import annotations
@@ -154,7 +155,17 @@ parse") instead of crashing."""
 _YAML_INDICATORS = "[{-?:"
 
 
+_YAML_MERGE = re.compile(r"<<\s*:|!!merge|tag:yaml\.org,2002:merge")
+
+
 def _yaml_load(text: str) -> Any:
+    # TODO(#14): parse cost near target_max_bytes is about 2.5 s per parse at the default cap on
+    # the pure loader (the C loader is rarely used, see above); the edit engine parses pre and
+    # post images at propose, edit and accept, so #14 must bound the total (reuse parses, and/or
+    # pick the cap). Deferred: outside #13 scope, no behavior change here.
+    if _YAML_MERGE.search(text):
+        # merge keys expand exponentially inside the loader, before any tree walk can stop them
+        raise ParseError("yaml holds a merge key (<<)")
     if yaml.__with_libyaml__ and (
         sum(text.count(c) for c in _YAML_INDICATORS) <= YAML_C_LOADER_MAX_INDICATORS
     ):
@@ -247,7 +258,9 @@ def _same(left: object, right: object) -> bool:
             if len(a) != len(b):
                 return False
             stack.extend(zip(a, b, strict=True))
-        elif a != b:  # scalars and sets of scalars; NaN differs from itself, conservatively
+        elif isinstance(a, float) and a != a and b != b:  # both NaN: same text, no change
+            continue
+        elif a != b:  # scalars and sets of scalars; NaN against anything else differs
             return False
     return True
 
@@ -312,9 +325,12 @@ def _trust_changed(before: object, after: object) -> bool:
 
 FENCE = re.compile(r"﻿?[ \t]*(?:-{3,}|\.{3}|\+{3,})[ \t]*\r?\n?")
 """A fence-like line; use with ``fullmatch``."""
+_YAML_LINE_BREAKS = frozenset("\r\x0b\x0c\x85\u2028\u2029")
+"""Characters PyYAML treats as line breaks besides LF (a trailing CR of CRLF is tolerated)."""
+_ZONE_KEY = re.compile(r"""["']?(description|argument-hint)["']?\s*:""")
 FM_LINE = re.compile(
     r"(?P<key>description|argument-hint): [A-Za-z0-9(]"
-    rf"(?:(?!---|\+\+\+|\.\.\.)[^\r\n]){{0,{FM_LINE_MAX - 1}}}\r?\n?"
+    rf"(?:(?!---|\+\+\+|\.\.\.)[^\r\n\x0b\x0c\x85\u2028\u2029]){{0,{FM_LINE_MAX - 1}}}\r?\n?"
 )
 """The only editable frontmatter line forms; use with ``fullmatch``."""
 
@@ -375,15 +391,20 @@ def frontmatter_zone(text: str) -> FrontmatterZone:
 
 
 def zone_is_valid(lines: list[str], *, max_bytes: int = DEFAULT_MAX_BYTES) -> bool:
-    """True when each ``FM_LINE`` key appears at most once and the zone is a YAML mapping.
+    """True when no line holds a foreign line break, no key repeats and the zone is a mapping.
 
-    An empty zone, or one that is only comments, is valid. Parsing is bounded like any target.
+    The editable keys count at most once per zone in any column-0 form (plain, quoted or block
+    scalar header), not only in ``FM_LINE`` form. An empty zone, or one that is only comments,
+    is valid. Parsing is bounded like any target.
     """
     seen: set[str] = set()
     for line in lines:
-        match = FM_LINE.fullmatch(line)
+        body = line[:-2] if line.endswith("\r\n") else line.rstrip("\n")
+        if any(ch in _YAML_LINE_BREAKS for ch in body):
+            return False
+        match = _ZONE_KEY.match(line)
         if match:
-            key = match.group("key")
+            key = match.group(1)
             if key in seen:
                 return False
             seen.add(key)
