@@ -119,7 +119,7 @@ From architecture §20 and the seed: *what is audited, when, output, how improve
 | `cron.py` | Block build, install, uninstall. |
 | `gateway.py` | The only place that runs subprocesses (claude-session, session-audit, crontab, hooks). |
 
-Dependencies: Python 3.12 or later and the standard library (`sqlite3`, `hashlib`, `unicodedata`, `ctypes` for `renameat2`); YAML through `pyyaml` (`safe_load` only; a lint test bans every other loader); schema models through Pydantic only where the guide requires. No dependency for the diff, the applier or the escape.
+Dependencies: Python 3.12 or later and the standard library (`sqlite3`, `hashlib`, `unicodedata`, `ctypes` for `renameat2`); YAML through `pyyaml` (`safe_load` only; a lint test bans every other loader); schema models through Pydantic only where the guide requires. No dependency for the diff, the applier or the escape. Test-only: `jsonschema` (with `referencing`, resolving the pinned schemas' cross-file references offline) validates every fake document and, later, every `--json` output against `schemas/`; it is a dev dependency and never ships.
 
 ## Data model
 

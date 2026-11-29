@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Fake session-audit for tests; see tests/fakes.py for scripting and _fakecore.py."""
+
+from __future__ import annotations
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+import _fakecore as core  # noqa: E402
+
+TOOL = "session-audit"
+RETRO = "ra-abcdefgh"
+KEY = "a" * 64
+SCOPE = {"sessions": [], "labels": [], "project": None, "since": None, "until": None, "kind": None, "outcome": None}
+
+
+def retro_show(retro_id: str) -> dict:
+    return {
+        "id": retro_id,
+        "state": "done",
+        "reason": None,
+        "key": KEY,
+        "scope": SCOPE,
+        "scope_resolved": {"since": None, "until": None},
+        "coverage": {"digest_bytes": 10, "items_total": 1, "items_kept": 1, "sessions": []},
+        "skipped": [],
+        "sessions": [],
+        "skill": "session-audit:retro",
+        "model": None,
+        "created_at": core.TS,
+        "updated_at": core.TS,
+        "finished_at": core.TS,
+        "csession_id": None,
+        "cost_usd": 0.01,
+        "num_turns": 3,
+        "outcome": "done",
+        "sandbox_active": True,
+        "cleanup": "done",
+        "warnings": [],
+        "redacted": 0,
+        "again_of": None,
+        "counts": {"sessions": 1, "skipped": 0, "over_cap": 0, "items": 1, "findings": 1, "candidates": 1},
+        "metrics": {},
+        "dropped": {"findings": 0, "candidates": 0},
+        "summary": "Synthetic retro summary.",
+        "findings": [
+            {
+                "id": "f1",
+                "category": "friction",
+                "severity": "medium",
+                "title": "Synthetic finding",
+                "detail": "Synthetic detail text.",
+                "evidence": [{"kind": "item", "ref": "s1.i001"}],
+            }
+        ],
+        "candidates": [
+            {
+                "id": "c1",
+                "target_class": "skill",
+                "target_hint": "example skill",
+                "proposal": "Synthetic proposal text.",
+                "findings": ["f1"],
+                "risk": "medium",
+                "sessions": ["s1"],
+            }
+        ],
+    }
+
+
+def retro_row(retro_id: str) -> dict:
+    return {
+        "id": retro_id,
+        "state": "done",
+        "reason": None,
+        "created_at": core.TS,
+        "updated_at": core.TS,
+        "finished_at": core.TS,
+        "scope": SCOPE,
+        "findings": 1,
+        "candidates": 1,
+        "key": KEY,
+        "superseded": False,
+    }
+
+
+def main(argv: list[str]) -> int:
+    pos = [a for a in argv if not a.startswith("-")]
+    if "--version" in argv and not pos:
+        code = core.respond(TOOL, "version", argv, None)
+        if code == 0:
+            print("session-audit 0.1.0")
+        return code
+    if pos[:2] == ["retro", "show"] and len(pos) == 3:
+        return core.respond(TOOL, "retro_show", argv, retro_show(pos[2]))
+    if pos[:2] == ["retro", "list"]:
+        return core.respond(TOOL, "retro_list", argv, {"retros": [retro_row(RETRO)], "truncated": False})
+    sys.stderr.write(f"fake session-audit: unsupported command {argv!r}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Fake claude-session for tests; see tests/fakes.py for scripting and _fakecore.py."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+import _fakecore as core  # noqa: E402
+
+TOOL = "claude-session"
+SESSION = "cs-abcdefgh"
+KIND = "improve"
+ARTIFACT = {"name": "proposal.json", "path": "/fake/artifact/proposal.json", "sha256": "0" * 64, "size": 2}
+REPORT = {
+    "status": "done",
+    "implicit": False,
+    "summary": "fake summary",
+    "reason": None,
+    "artifact": ARTIFACT,
+    "reported_at": core.TS,
+}
+
+
+def outcome(run: int = 1) -> dict:
+    return {
+        "csession_id": SESSION,
+        "run": run,
+        "forked_from": None,
+        "claude_session_id": "00000000-0000-4000-8000-000000000000",
+        "phase": "session",
+        "outcome": "done",
+        "end_reason": "normal",
+        "exit_code": 0,
+        "state": "exited",
+        "report": REPORT,
+        "session_started_at": core.TS,
+        "cost_usd": 0.01,
+        "num_turns": 3,
+        "message": None,
+        "warnings": [],
+    }
+
+
+def status(run: int = 1) -> dict:
+    return {
+        "csession_id": SESSION,
+        "created_at": core.TS,
+        "launch_kind": KIND,
+        "run_kind": KIND,
+        "state": "exited",
+        "activity": None,
+        "needs_input_reason": None,
+        "live": False,
+        "tainted": False,
+        "tainted_at": None,
+        "tainted_by_run": None,
+        "forked_from": None,
+        "labels": [],
+        "repo": None,
+        "mode": "headless",
+        "current_run": run,
+        "pending": False,
+        "expires_at": None,
+        "updated_at": core.TS,
+        "csession_dir": "/fake/csession",
+        "claude_session_id": "00000000-0000-4000-8000-000000000000",
+        "claude_session_ids": [],
+        "run": {
+            "run": run,
+            "run_kind": KIND,
+            "reads_third_party": True,
+            "implicit_done": False,
+            "mode": "headless",
+            "cwd": None,
+            "repo": None,
+            "model": None,
+            "skill": None,
+            "has_prompt": True,
+            "sandbox": "required",
+            "sandbox_active": True,
+            "permission_profile": "file:" + "0" * 16,
+            "decision_ids": [],
+            "input_files": [],
+            "pending": False,
+            "expires_at": None,
+            "started_at": core.TS,
+            "session_started_at": core.TS,
+            "ended_at": core.TS,
+            "state": "exited",
+            "phase": "session",
+            "message": None,
+            "stop_requested_at": None,
+            "warnings": [],
+            "state_since": core.TS,
+            "wrapper_pid": None,
+            "wrapper_alive": False,
+            "child_pid": None,
+            "child_alive": False,
+            "backstop_used": False,
+            "report": REPORT,
+            "outcome": "done",
+            "end_reason": "normal",
+            "session_end_reason": None,
+            "exit_code": 0,
+            "result_path": None,
+            "cost_usd": 0.01,
+            "num_turns": 3,
+            "is_error": False,
+        },
+        "runs": run,
+        "recent_events": [],
+        "warnings": [],
+    }
+
+
+def profile() -> dict:
+    return {
+        "name": KIND,
+        "builtin": False,
+        "fallback": False,
+        "permission_profile": "file:" + "0" * 16,
+        "sandbox": "required",
+        "sandbox_available": True,
+        "sandbox_problems": [],
+        "reads_third_party": True,
+        "implicit_done": False,
+        "setting_sources": [],
+        "mcp": "none",
+        "cwd": "session-dir",
+        "env": {"inherit": False, "allow": [], "set_names": [], "path_prepend": []},
+        "required_env_names": [],
+        "path": "/usr/bin:/bin",
+        "read_dirs": [],
+        "write_dirs": [],
+        "timeout": 600,
+        "interactive_timeout": None,
+        "max_turns": 10,
+        "auto_exit": True,
+        "backstop": False,
+        "notes_context": False,
+        "model": None,
+        "claude_args": [],
+        "warnings": [],
+    }
+
+
+def dry_run(run: int = 1) -> dict:
+    return {
+        "dry_run": True,
+        "csession_id": SESSION,
+        "run": run,
+        "fork": False,
+        "forked_from": None,
+        "launch_kind": KIND,
+        "run_kind": KIND,
+        "labels": [],
+        "taints": False,
+        "mode": "headless",
+        "cwd": "/fake/cwd",
+        "repo": None,
+        "skill": None,
+        "has_prompt": True,
+        "input_files": [],
+        "implicit_done": False,
+        "tools": ["Read"],
+        "permission_profile": "file:" + "0" * 16,
+        "timeout": 600,
+        "max_turns": 10,
+        "actor": "tool:self-improve",
+        "override_escalation": False,
+        "allow_tainted": False,
+        "sandbox_lowered": False,
+        "config_hash_changed": None,
+        "profile": profile(),
+        "origins": {},
+        "settings": {},
+        "claude_argv": [],
+        "env_names": [],
+        "plugin_dirs": [],
+        "sandbox": {
+            "mode": "required",
+            "available": True,
+            "problems": [],
+            "allow_read": [],
+            "allow_write": [],
+            "deny_read": [],
+            "deny_write": [],
+        },
+        "hooks": [],
+        "would_refuse": None,
+        "would_fail": None,
+        "warnings": [],
+    }
+
+
+def start_doc(run: int = 1) -> dict:
+    return {
+        "csession_id": SESSION,
+        "csession_dir": "/fake/csession",
+        "argv": [os.path.realpath(__file__), "exec", "--session-id", SESSION, "--run", str(run)],
+        "run": run,
+        "forked_from": None,
+        "expires_at": "2026-01-01T00:10:00Z",
+        "required_env_names": [],
+        "env_inherit": False,
+        "warnings": [],
+    }
+
+
+def write_outcome_file(argv: list[str], default: dict, spec_doc_exit_ok: bool) -> None:
+    path = core.flag_value(argv, "--outcome-file")
+    if path and spec_doc_exit_ok:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(default, fh)
+
+
+def main(argv: list[str]) -> int:
+    dry = "--dry-run" in argv
+    pos = [a for a in argv if not a.startswith("-")]
+    cmd = pos[0] if pos else ""
+    if "--version" in argv and not cmd:
+        return core.respond(TOOL, "version", argv, None) or _print("claude-session 0.45.2")
+    run = int(core.flag_value(argv, "--run", "1") or 1)
+    stdin = sys.stdin.read() if not sys.stdin.isatty() else ""
+    table = {
+        ("start", False): ("start", start_doc(run)),
+        ("start", True): ("start_dry_run", dry_run(run)),
+        ("exec", False): ("exec", outcome(run)),
+        ("exec", True): ("exec_dry_run", dry_run(run)),
+        ("status", False): ("status", status(run)),
+        ("resume", False): ("resume", outcome(run + 1)),
+        ("resume", True): ("resume_dry_run", dry_run(run + 1)),
+        ("stop", False): ("stop", {"csession_id": SESSION, "stopped": True}),
+        ("forget", False): ("forget", {"csession_id": SESSION, "forgotten": True}),
+    }
+    entry = table.get((cmd, dry))
+    if entry is None:
+        sys.stderr.write(f"fake claude-session: unsupported command {argv!r}\n")
+        return 2
+    step, doc = entry
+    code = core.respond(TOOL, step, argv, doc, stdin)
+    if step in ("exec", "resume"):
+        write_outcome_file(argv, doc, code == 0)
+    return code
+
+
+def _print(text: str) -> int:
+    print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

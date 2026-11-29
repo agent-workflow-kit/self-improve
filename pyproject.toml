@@ -5,7 +5,9 @@ description = "Turn audit findings into proposed edits to skills, CLAUDE.md file
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
-dependencies = []
+dependencies = [
+    "pyyaml>=6.0.3",
+]
 
 [project.scripts]
 self-improve = "self_improve.cli:main"
@@ -21,7 +23,13 @@ packages = ["src/self_improve"]
 "plugin" = "self_improve/plugin"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "pyright>=1.1.380", "pymarkdownlnt>=0.9.41"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "pyright>=1.1.380",
+    "pymarkdownlnt>=0.9.41",
+    "jsonschema>=4.26.0",
+]
 
 [tool.ruff]
 line-length = 100
@@ -36,8 +44,11 @@ pythonVersion = "3.12"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["live: needs real models/hosts/credentials; never run in CI"]
-addopts = "-m 'not live'"
+markers = [
+    "live: needs real models/hosts/credentials; never run in CI",
+    "process: real file-system races and crashes, no model; run with `-m process`",
+]
+addopts = "-m 'not live and not process'"
 
 [tool.semantic_release]
 version_toml = ["pyproject.toml:project.version"]
