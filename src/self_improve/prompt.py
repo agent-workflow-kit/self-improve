@@ -97,11 +97,25 @@ def substitute(template: str, values: Mapping[str, str]) -> str:
     return _PLACEHOLDER.sub(lambda m: values[m.group(1)], template)
 
 
+# Zero-width non-joiner, zero-width joiner and variation selector-16: they are part of
+# ordinary text (hearts, ZWJ emoji, keycaps, Persian) only between two visible characters.
+_JOINERS = frozenset({0x200C, 0x200D, 0xFE0F})
+
+
+def _visible(ch: str) -> bool:
+    return not ch.isspace() and not edit.refused_char(ch)
+
+
+def _between_visible(text: str, offset: int) -> bool:
+    return 0 < offset < len(text) - 1 and _visible(text[offset - 1]) and _visible(text[offset + 1])
+
+
 def check_instruction(text: str) -> str:
     """The reviewer's instruction as appended: text, non-empty, bounded, without NUL, lone
     surrogates, invisible text (categories Cc other than LF and tab, Cf, Co, Cs, Cn, Zl, Zp and
     the edit rules' invisible list: bidirectional controls, zero-width and tag characters,
-    variation selectors) and CR (a line the reviewer sees must be the line the model gets)."""
+    variation selectors; U+200C, U+200D and U+FE0F are allowed only between two visible
+    characters) and CR (a line the reviewer sees must be the line the model gets)."""
     if not isinstance(text, str) or not text.strip():
         raise PromptError("the reviewer's instruction is empty")
     if len(text) > INSTRUCTION_MAX_CHARS:
@@ -110,11 +124,17 @@ def check_instruction(text: str) -> str:
         text.encode("utf-8")
     except UnicodeEncodeError:
         raise PromptError("the reviewer's instruction is not valid UTF-8") from None
-    for char in text:
+    for offset, char in enumerate(text):
         if char in _ALLOWED_CONTROLS:
             continue
-        if edit.refused_char(char):
-            raise PromptError("the reviewer's instruction holds a control or invisible character")
+        if not edit.refused_char(char):
+            continue
+        if ord(char) in _JOINERS and _between_visible(text, offset):
+            continue
+        raise PromptError(
+            f"the reviewer's instruction holds a control or invisible character: "
+            f"U+{ord(char):04X} at offset {offset}"
+        )
     return text
 
 

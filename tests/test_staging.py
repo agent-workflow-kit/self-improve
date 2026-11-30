@@ -417,9 +417,30 @@ def test_a_symlinked_proposal_directory_is_refused(
     outside = tmp_path / "outside"
     outside.mkdir(mode=0o700)
     os.symlink(outside, state.root / "inputs" / PID)
-    with pytest.raises(OSError):
+    with pytest.raises(staging.StagingError):
         stage(state, cfg, screen)
     assert list(outside.iterdir()) == []
+
+
+def test_a_symlinked_prompts_proposal_directory_is_refused(
+    state: statedir.StateDir, cfg: Any, screen: prepare.Screen, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    os.symlink(outside, state.root / "prompts" / PID)
+    with pytest.raises(staging.StagingError):
+        stage(state, cfg, screen)
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("top", ["inputs", "prompts"])
+def test_a_wrong_mode_proposal_directory_is_a_staging_error(
+    state: statedir.StateDir, cfg: Any, screen: prepare.Screen, top: str
+) -> None:
+    (state.root / top / PID).mkdir(mode=0o700)
+    (state.root / top / PID).chmod(0o755)
+    with pytest.raises(staging.StagingError):
+        stage(state, cfg, screen)
 
 
 def test_a_stale_run_directory_is_replaced_not_a_bare_file_exists_error(

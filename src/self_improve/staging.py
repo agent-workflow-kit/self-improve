@@ -543,15 +543,22 @@ def _clear_stale_under(
             mine = gateway.open_private_dir_at(top_fd, proposal_id)
         except FileNotFoundError:
             return
+        except OSError:
+            raise StagingError("a leftover proposal directory is not a private directory") from None
         try:
             try:
                 info = gateway.lstat_at(mine, name)
             except FileNotFoundError:
                 return
+            except OSError:
+                raise StagingError("a leftover run entry could not be inspected") from None
             if not is_dir:
                 if not stat.S_ISREG(info.st_mode):
                     raise StagingError("a leftover prompt file is not a regular file")
-                gateway.unlink_at(mine, name)
+                try:
+                    gateway.unlink_at(mine, name)
+                except OSError:
+                    raise StagingError("a leftover prompt file could not be removed") from None
                 return
             _clear_stale_dir(mine, name)
         finally:
@@ -566,12 +573,15 @@ def _clear_stale_dir(parent_fd: int, name: str) -> None:
     except OSError:
         raise StagingError("a leftover run directory is not a private directory") from None
     try:
-        names = gateway.list_dir_at(run_fd)
-        for entry in names:  # check everything before removing anything
-            if not stat.S_ISREG(gateway.lstat_at(run_fd, entry).st_mode):
-                raise StagingError("a leftover run directory holds more than regular files")
-        for entry in names:
-            gateway.unlink_at(run_fd, entry)
+        try:
+            names = gateway.list_dir_at(run_fd)
+            for entry in names:  # check everything before removing anything
+                if not stat.S_ISREG(gateway.lstat_at(run_fd, entry).st_mode):
+                    raise StagingError("a leftover run directory holds more than regular files")
+            for entry in names:
+                gateway.unlink_at(run_fd, entry)
+        except OSError:
+            raise StagingError("a leftover run directory could not be cleared") from None
     finally:
         gateway.close_fd(run_fd)
     try:

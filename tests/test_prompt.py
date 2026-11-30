@@ -413,3 +413,42 @@ def test_the_prompt_does_not_depend_on_any_directory(rng: list[bytes]) -> None:
 def test_instructions_with_invisible_text_are_refused(ch: str) -> None:
     with pytest.raises(prompt.PromptError):
         prompt.check_instruction(f"before {ch} after")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "love \u2764\ufe0f!",  # heart with variation selector
+        "family \U0001f468\u200d\U0001f469\u200d\U0001f467 ok",  # ZWJ sequence
+        "press 1\ufe0f\u20e3 now",  # keycap
+        "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",  # Persian ZWNJ
+    ],
+)
+def test_joiners_between_visible_characters_are_allowed(text: str) -> None:
+    assert prompt.check_instruction(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "\u200dabc",
+        "abc\u200d",
+        "a\u200d\u200db",
+        "a \u200d b",
+        "a\u200d b",
+        "a \u200db",
+        "a\u200c\ufe0fb",
+        "a\u200d\u00adb",
+        "a\u200d\u202eb",
+        "a\ufe0f\ufe0fb",
+        "a\n\ufe0fb",
+    ],
+)
+def test_misplaced_joiners_are_refused_naming_the_offset(text: str) -> None:
+    with pytest.raises(prompt.PromptError, match=r"U\+[0-9A-F]{4} at offset \d+"):
+        prompt.check_instruction(text)
+
+
+def test_the_refusal_names_the_code_point_and_offset() -> None:
+    with pytest.raises(prompt.PromptError, match=r"U\+202E at offset 3"):
+        prompt.check_instruction("abc\u202edef")
