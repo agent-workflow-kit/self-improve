@@ -268,6 +268,20 @@ def test_tampered_rows_fail_closed_without_echo(
     assert "bogus-secret" not in out + err
 
 
+@pytest.mark.parametrize("argv", [["list"], ["show", "sp-aaaaaaaa"]])
+def test_tampered_row_is_a_permanent_store_unwritable_error(
+    capsys: pytest.CaptureFixture[str], db: store.Store, argv: list[str]
+) -> None:
+    put(db, "sp-aaaaaaaa", "ready", target_path="/w/a.md", tier="ordinary")
+    with db.write() as tx:
+        tx.execute("UPDATE proposals SET state = ?", ["bogus-secret"])
+    code, out, _ = run(capsys, "--json", *argv)
+    assert code == 12
+    details = json.loads(out)["error"]["details"]
+    assert details["reason"] == "store_unwritable"
+    assert details["retryable"] is False
+
+
 def test_text_mode_escapes_the_path(capsys: pytest.CaptureFixture[str], db: store.Store) -> None:
     put(db, "sp-aaaaaaaa", "ready", target_path="/w/\x1b[31m‮a\n.md", tier="ordinary")
     code, out, _ = run(capsys, "list")

@@ -1430,3 +1430,42 @@ def test_accept_refused_forces_the_refused_tier(db: store.Store) -> None:
             proposals.transition(tx, "sp-aaaaaaaa", "accept_refused", reason="refused_target",
                                  fields=fields)  # fmt: skip
     assert state_of(db, "sp-aaaaaaaa") == "ready"
+
+
+def _assert_permanent_corrupt(exc: pytest.ExceptionInfo[CliError]) -> None:
+    assert exc.value.exit_code == 12
+    assert exc.value.details["reason"] == "store_unwritable"
+    assert exc.value.details["retryable"] is False
+    schemacheck.assert_valid(exc.value.envelope(), "cli/error.json")
+
+
+def test_corrupt_row_is_not_retryable_on_lookup(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "bogus", target="/t/a.md")
+    with pytest.raises(CliError) as exc:
+        proposals.lookup(db, RETRO, "c1", target=None, resolved=None, again=False)
+    _assert_permanent_corrupt(exc)
+
+
+def test_corrupt_row_is_not_retryable_on_reject(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "ready; DROP TABLE proposals--")
+    with pytest.raises(CliError) as exc:
+        _fire(db, "sp-aaaaaaaa", "reject")
+    _assert_permanent_corrupt(exc)
+
+
+def test_corrupt_stored_id_is_not_retryable_on_prefix_resolution(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "ready", target=A)
+    with db.write() as tx:
+        tx.execute("UPDATE proposals SET id = 'sp-aaaa!!!!'")
+    with pytest.raises(CliError) as exc:
+        proposals.resolve_ref(db.conn, "sp-aaaa")
+    _assert_permanent_corrupt(exc)
+
+
+def test_corrupt_candidate_json_is_not_retryable_on_output(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "ready", target=A)
+    with db.write() as tx:
+        tx.execute("UPDATE proposals SET candidate = 'not json'")
+    with pytest.raises(CliError) as exc:
+        proposals.to_object(proposals.get(db.conn, "sp-aaaaaaaa"))  # type: ignore[arg-type]
+    _assert_permanent_corrupt(exc)
