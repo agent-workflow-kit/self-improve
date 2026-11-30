@@ -20,6 +20,7 @@ import selectors
 import signal
 import stat as stat_module
 import subprocess
+import termios
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -40,6 +41,10 @@ _CHUNK = 65536
 
 class GatewayError(Exception):
     """An environment lookup that the gateway could not answer."""
+
+
+class NotForegroundError(GatewayError):
+    """The terminal exists but this process is not its foreground process group."""
 
 
 class NoTerminalError(GatewayError):
@@ -305,13 +310,42 @@ def monotonic() -> float:
 def open_tty() -> TextIO:
     """Open the controlling terminal for reading and writing.
 
-    TODO(#33): the human confirmation adds the foreground-process-group check on top of this.
+    Anything that reads an answer from a person uses ``open_foreground_tty`` instead.
     """
     try:
         fd = os.open(TTY_PATH, os.O_RDWR | os.O_NOCTTY)
     except OSError as exc:
         raise NoTerminalError(f"cannot open {TTY_PATH}: {exc.strerror or exc}") from exc
     return os.fdopen(fd, "r+")
+
+
+def open_foreground_tty() -> TextIO:
+    """The controlling terminal, only when this process is its foreground process group.
+
+    The confirmation of ``accept`` and ``undo`` prompts here and nowhere else: never standard
+    input, a pipe or the environment. ``tcgetpgrp(fd)`` must equal ``getpgrp()`` (a background
+    job raises ``NotForegroundError``; a descriptor that is not a terminal, or one that cannot
+    be queried or flushed, raises ``NoTerminalError``). Input typed or piped in before this
+    call is discarded (``TCIFLUSH``), so a stale answer can never confirm. The caller closes the
+    stream; on any error here it is already closed.
+    """
+    tty = open_tty()
+    try:
+        fd = tty.fileno()
+        try:
+            foreground = os.tcgetpgrp(fd) == os.getpgrp()
+        except OSError as exc:
+            raise NoTerminalError("the controlling terminal cannot be queried") from exc
+        if not foreground:
+            raise NotForegroundError("this process is not the foreground job of the terminal")
+        try:
+            termios.tcflush(fd, termios.TCIFLUSH)
+        except (OSError, termios.error) as exc:
+            raise NoTerminalError("pending terminal input cannot be discarded") from exc
+    except BaseException:
+        tty.close()
+        raise
+    return tty
 
 
 def user_name() -> str:

@@ -7,6 +7,7 @@ import pwd
 import signal
 import subprocess
 import sys
+import termios
 import time
 from datetime import UTC
 from pathlib import Path
@@ -333,6 +334,80 @@ def test_open_tty_opens_the_configured_path(
     monkeypatch.setattr(gateway, "TTY_PATH", str(fake))
     with gateway.open_tty() as tty:
         assert tty.readline() == "yes\n"
+
+
+# --- the foreground terminal (issue #33) ------------------------------------------------------
+
+
+def _fake_tty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = tmp_path / "tty"
+    fake.write_text("y\n")
+    monkeypatch.setattr(gateway, "TTY_PATH", str(fake))
+
+
+def test_foreground_tty_needs_the_foreground_group_and_flushes_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_tty(tmp_path, monkeypatch)
+    flushed: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "tcgetpgrp", lambda _fd: 4242)
+    monkeypatch.setattr(os, "getpgrp", lambda: 4242)
+    monkeypatch.setattr(termios, "tcflush", lambda fd, how: flushed.append((fd, how)))
+    with gateway.open_foreground_tty() as tty:
+        assert flushed == [(tty.fileno(), termios.TCIFLUSH)]
+
+
+def test_foreground_tty_refuses_a_background_group_and_closes_the_descriptor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_tty(tmp_path, monkeypatch)
+    opened: list[object] = []
+    real = gateway.open_tty
+
+    def spy() -> object:
+        tty = real()
+        opened.append(tty)
+        return tty
+
+    monkeypatch.setattr(gateway, "open_tty", spy)
+    monkeypatch.setattr(os, "tcgetpgrp", lambda _fd: 1)
+    monkeypatch.setattr(os, "getpgrp", lambda: 2)
+    monkeypatch.setattr(termios, "tcflush", lambda *_a: pytest.fail("flushed a background tty"))
+    with pytest.raises(gateway.NotForegroundError):
+        gateway.open_foreground_tty()
+    assert opened and opened[0].closed  # type: ignore[attr-defined]
+
+
+def test_foreground_tty_refuses_a_descriptor_that_is_not_a_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_tty(tmp_path, monkeypatch)  # a regular file: tcgetpgrp fails with ENOTTY
+    with pytest.raises(gateway.NoTerminalError):
+        gateway.open_foreground_tty()
+
+
+def test_foreground_tty_refuses_when_the_flush_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_tty(tmp_path, monkeypatch)
+    monkeypatch.setattr(os, "tcgetpgrp", lambda _fd: 7)
+    monkeypatch.setattr(os, "getpgrp", lambda: 7)
+
+    def boom(*_a: object) -> None:
+        raise termios.error(5, "I/O error")
+
+    monkeypatch.setattr(termios, "tcflush", boom)
+    with pytest.raises(gateway.NoTerminalError):
+        gateway.open_foreground_tty()
+
+
+def test_foreground_tty_reports_a_missing_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*_a: object, **_k: object) -> int:
+        raise OSError(errno.ENXIO, "No such device or address")
+
+    monkeypatch.setattr(os, "open", fail)
+    with pytest.raises(gateway.NoTerminalError):
+        gateway.open_foreground_tty()
 
 
 # --- process_start_token ----------------------------------------------------------------------
