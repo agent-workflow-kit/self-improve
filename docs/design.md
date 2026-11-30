@@ -138,7 +138,7 @@ SQLite (`state.db`, WAL; it must be on a local filesystem, see Platform notes in
 - `runs`: proposal id, run number, `kind` (`draft` or `edit`), `run_token`, `csession_id`, state, outcome, end reason, artifact sha256.
 - `applies` (intent rows): `attempt_id`, proposal id, action, target path, parent, `pre_sha256`, `post_sha256`, temporary name, pre-image copy path, `audit_offset`, `created_at`, `target_dev`, `target_ino`, `temp_ino`.
 - `draft_slots`: UTC day, source, count.
-- `scanned_retros`: retro id, complete, slots, failures, scanned time. `scan_state`: consecutive failures, first and last failure times, `wedged_lease`.
+- `scanned_retros`: retro id, complete, slots, failures, scanned time. `scan_state`: consecutive failures, first and last failure times (`first_failure_at`, `last_failure_at`), `wedged_lease`.
 - `leases`: object id (a proposal id, `scan` or `prune`), holder pid and start time, started time, expiry.
 - `meta`: schema version.
 

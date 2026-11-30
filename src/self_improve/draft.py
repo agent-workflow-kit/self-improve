@@ -1066,10 +1066,13 @@ class LaunchGate:
         self.state = state
         self._start: LaunchPlan | CliError | None = None
 
-    def start_plan(self) -> LaunchPlan:
+    def start_plan(self, tick: Callable[[], None] | None = None) -> LaunchPlan:
+        """The start check, once per gate (a failure is cached). ``tick`` is called every ~30 s
+        while the check runs (``scan`` renews its lease there; it may raise to stop the call, and
+        nothing is cached then)."""
         if self._start is None:
             try:
-                self._start = self._run(None, None)
+                self._start = self._run(None, None, None, tick)
             except CliError as exc:
                 self._start = exc
         if isinstance(self._start, CliError):

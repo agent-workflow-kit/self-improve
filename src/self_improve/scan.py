@@ -95,7 +95,7 @@ class Scan:
         self.inv, self.cfg, self.db, self.lease = inv, cfg, db, lease
         self.dry_run = inv.dry_run
         self.report = Report()
-        self.deadline = gateway.monotonic() + DEADLINE_SECONDS
+        self.deadline = 0.0  # set by ``run`` (after recovery, which can be slow)
         self.budget = min(int(cfg.get("scan.max_per_run")), limit if limit is not None else 10**9)
         self.slots = 0
         self.dry_retro_slots: dict[str, int] = {}
@@ -239,13 +239,19 @@ class Scan:
         return admit
 
     def _run_timeout(self) -> float:
+        """``min(draft.timeout, time left)``; the 1-minute rule again, as the run is prepared and
+        after the ``pre-draft`` hooks (a hook can take up to ten minutes): a ``CliError`` then
+        fails the row ``session_not_started`` with no model run."""
         left = self.deadline - gateway.monotonic()
-        return max(1.0, min(float(self.cfg.get("draft.timeout")), left))
+        if left < MIN_RUN_SECONDS:
+            raise CliError("internal")
+        return min(float(self.cfg.get("draft.timeout")), left)
 
     # -- the loop -------------------------------------------------------------------------------
 
     def run(self, skill: str) -> Report:
         report = self.report
+        self.deadline = gateway.monotonic() + DEADLINE_SECONDS
         try:
             draft.check_version()
             retro.check_version()
@@ -260,13 +266,13 @@ class Scan:
         tctx = resolve.build_context(self.cfg)
         screen = prepare.Screen.of(self.cfg)
         launch = cmd_propose._Launch(self.cfg, skill, None, dry_run=self.dry_run)
-        budget = cmd_propose.parse.ParseBudget()
         shown = 0
         for retro_id in eligible:
             if self.stop or shown == MAX_RETROS_SHOWN or gateway.monotonic() > self.deadline:
                 break
             if not self.renew():
                 break
+            shown += 1  # every attempt counts toward the cap, a failed one too
             try:
                 found = retro.show_done(retro_id)
             except CliError as exc:
@@ -284,9 +290,10 @@ class Scan:
                     exc if exc.exit_code == 12 else CliError("failed.session_audit_error")
                 )
                 break
-            shown += 1
+            if not self.renew():  # ``show`` can take a minute
+                break
             report.retros += 1
-            deferred = self._candidates(found, tctx, screen, launch, budget)
+            deferred = self._candidates(found, tctx, screen, launch)
             if self.lost:
                 break
             if not deferred:
@@ -301,7 +308,6 @@ class Scan:
         tctx: resolve.TargetContext,
         screen: prepare.Screen,
         launch: cmd_propose._Launch,
-        budget: Any,
     ) -> bool:
         """Every candidate of one retro in order; ``True`` when the retro must stay incomplete."""
         report = self.report
@@ -323,7 +329,8 @@ class Scan:
             cfg=self.cfg, tctx=tctx, screen=screen, db=self.db, retro=found,
             flag_path=None, context_paths=(),
             explicit=cmd_propose._Explicit(tctx, screen, ()),
-            labels=[], launch=launch, budget=budget, inv=self.inv, dry_run=self.dry_run,
+            labels=[], launch=launch, budget=cmd_propose.parse.ParseBudget(), inv=self.inv,
+            dry_run=self.dry_run,
             scan=mode,
         )  # fmt: skip
         risks, classes = self.cfg.get("scan.risk"), self.cfg.get("scan.classes")
@@ -346,6 +353,9 @@ class Scan:
             ):
                 report.filtered += 1
                 continue
+            if not self.renew():  # nothing is read, stored or spent for a lost lease
+                return True
+            call.budget = cmd_propose.parse.ParseBudget()  # one per candidate, as ``propose`` does
             deferred = self._one(call, cid)
             if not self.renew():
                 return True
@@ -370,6 +380,10 @@ class Scan:
         except proposals.RetroSlotCap:
             report.capped += 1
             return False
+        except session.LeaseLost:  # ``tick`` found the scan lease taken over (it set the flags)
+            self.lost = self.stop = True
+            report.warn("already_running")
+            return True
         except CliError as exc:
             reason = exc.details.get("reason")
             if reason == "daily_limit":
@@ -380,6 +394,16 @@ class Scan:
                 return False
             report.hard_error = report.hard_error or exc
             self.stop = True
+            return True
+        except Exception:  # a bug or an OSError before the row exists: end the call, log it
+            report.hard_error = report.hard_error or CliError("internal")
+            self.stop = True
+            return True
+        if out.error is not None and out.error.details.get("reason") == "already_running":
+            # The lease was lost before or during the run (the row stays ``drafting`` for
+            # recovery): not drafted, not failed.
+            report.skipped += 1
+            self.slots += 1  # the slot was spent with the row
             return True
         if out.action == "existing":
             report.skipped += 1

@@ -788,3 +788,32 @@ def test_other_commands_never_call_session_audit(
     main(argv)
     assert not [a for a in called if a and a[0] == "session-audit"]
     assert fake_script.calls("session-audit") == []
+
+
+# --- the list cap of scan's unkeyed list ----------------------------------------------------------
+
+
+def _padded_listing(megabytes: int) -> dict[str, Any]:
+    big = row(scope={**row()["scope"], "sessions": ["x" * 1024] * (megabytes * 1024)})
+    return {"doc": {"retros": [big], "truncated": False}}
+
+
+def test_list_done_accepts_a_five_mib_list_that_the_keyed_list_rejects(
+    fake_script: FakeScript,
+) -> None:
+    fake_script.script("session-audit", "retro_list", _padded_listing(5))
+    rows, truncated = retro.list_done()
+    assert [r.id for r in rows] == [RETRO] and truncated is False
+    fake_script.script("session-audit", "retro_show", {"doc": {"candidates": [_cand()]}})
+    assert raises(RETRO, "c1").value.details["reason"] == "session_audit_error"
+
+
+def test_list_done_still_rejects_output_over_its_own_cap(
+    fake_script: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert retro.LIST_DONE_MAX_BYTES == 64 * 1024 * 1024
+    monkeypatch.setattr(retro, "LIST_DONE_MAX_BYTES", 6 * 1024 * 1024)
+    fake_script.script("session-audit", "retro_list", _padded_listing(7))
+    with pytest.raises(CliError) as exc:
+        retro.list_done()
+    assert exc.value.details["reason"] == "session_audit_error"

@@ -36,7 +36,7 @@
     "filtered": {
       "type": "integer",
       "minimum": 0,
-      "description": "Candidates filtered by risk, class or tier."
+      "description": "Candidates filtered by risk, class or tier, malformed candidates, and candidates whose target is refused or fails a check at Order of checks step 7."
     },
     "capped": {
       "type": "integer",

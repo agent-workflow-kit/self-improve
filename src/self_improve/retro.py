@@ -42,6 +42,10 @@ CALL_TIMEOUT = 60.0
 VERSION_TIMEOUT = 15.0
 SHOW_MAX_BYTES = 2 * 1024 * 1024
 LIST_MAX_BYTES = 4 * 1024 * 1024
+LIST_DONE_MAX_BYTES = 64 * 1024 * 1024
+"""``list_done`` only: each row of the unkeyed ``--state done --limit 1000`` list carries its
+``scope.sessions`` (up to 500 full ids), so the cap of the keyed list would be exceeded by a
+few hundred large retros."""
 VERSION_MAX_BYTES = 4096
 LIST_LIMIT = 1000
 
@@ -488,12 +492,12 @@ def list_done() -> tuple[list[Listed], bool]:
     listed = _call(
         ["retro", "list", "--state", "done", "--limit", str(LIST_LIMIT), "--json"],
         timeout=CALL_TIMEOUT,
-        max_bytes=LIST_MAX_BYTES,
+        max_bytes=LIST_DONE_MAX_BYTES,
     )
     if listed.timed_out or listed.truncated or listed.returncode != 0:
         raise _failed("session_audit_error")
     try:
-        document = _document(listed, max_bytes=LIST_MAX_BYTES)
+        document = _document(listed, max_bytes=LIST_DONE_MAX_BYTES)
         items = _array(_field(document, "retros"), 0, LIST_LIMIT)
         truncated = _field(document, "truncated")
         _need(isinstance(truncated, bool))

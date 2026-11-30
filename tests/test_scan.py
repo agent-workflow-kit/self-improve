@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from self_improve import gateway, leases, proposals, recovery, retro, session, store
+from self_improve import gateway, leases, proposals, recovery, retro, scan, session, store
 from self_improve.cli import main
 from self_improve.commands import cmd_propose
 
@@ -38,10 +38,17 @@ NEW, OLD, OLDEST = "ra-aaaaaaab", "ra-aaaaaaac", "ra-aaaaaaad"
 """Retro ids; ``retro list`` is newest first, so scan reads OLDEST, then OLD, then NEW."""
 
 
-def config(work: Path, names: tuple[str, ...] = ("alpha", "beta", "gamma"), **scan: Any) -> None:
+def config(
+    work: Path,
+    names: tuple[str, ...] = ("alpha", "beta", "gamma"),
+    limits: dict[str, Any] | None = None,
+    **scan: Any,
+) -> None:
     """A config that enables scan and maps each name to a skill under ``work``."""
     entries = [{"path": str(skill(work, name)), "class": "skill", "name": name} for name in names]
-    document = {"scan": {"enabled": True, **scan}, "targets": entries}
+    document: dict[str, Any] = {"scan": {"enabled": True, **scan}, "targets": entries}
+    if limits is not None:
+        document["limits"] = limits
     write_config(Path(os.environ["HOME"]), json.dumps(document))
 
 
@@ -89,6 +96,10 @@ def seed_slots(count: int, source: str = "manual") -> None:
             "ON CONFLICT (day, source) DO UPDATE SET count = count + excluded.count",
             (day, source, count),
         )
+
+
+def plan_checks(fake: FakeScript) -> int:
+    return len([c for c in fake.calls("claude-session") if c["step"] == "start_dry_run"])
 
 
 def shows(fake: FakeScript) -> int:
@@ -457,6 +468,7 @@ def test_a_spent_day_ends_the_call_with_no_row(
     code, doc, _ = run(capsys)
     assert code == 22 and rows() == [] and slots() == 20 and step.seen == []
     assert scanned() == []  # deferred: the retro stays incomplete (and is not even recorded)
+    assert plan_checks(fake) == 0  # refused by admission, before step 8
 
 
 def test_a_slot_is_spent_by_a_failed_draft_and_a_veto(
@@ -646,33 +658,325 @@ def test_a_lease_lost_during_recovery_ends_the_call_without_reading_a_retro(
     assert fake.calls("session-audit") == [] and rows() == []
 
 
-def test_the_scan_lease_is_renewed_while_a_candidate_runs(
+def _expires(object_id: str) -> str | None:
+    with store.open_store() as db:
+        row = db.conn.execute(
+            "SELECT expires_at FROM leases WHERE object_id = ?", (object_id,)
+        ).fetchone()
+    return None if row is None else row[0]
+
+
+def _steal_scan_lease() -> None:
+    with store.open_store() as db, db.write() as tx:
+        tx.execute("UPDATE leases SET token = 'taken' WHERE object_id = 'scan'")
+
+
+def _hook(monkeypatch: pytest.MonkeyPatch, act: Any) -> None:
+    """Replace the ``pre-draft`` hooks by ``act(tick)`` (``act`` may call ``tick``)."""
+    from self_improve import hooks
+
+    def fake_hook(cfg: Any, row: Any, *, tick: Any = None, **_kw: Any) -> Any:
+        act(tick)
+        return hooks.HookResult("continue")
+
+    monkeypatch.setattr(cmd_propose.hooks, "run_pre_draft", fake_hook)
+
+
+def test_the_scan_lease_is_renewed_through_the_session_heartbeat(
     fake: FakeScript,
     work: Path,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """``draft_step`` hands scan's tick to the run, whose heartbeat renews both leases."""
+    import time
+
     config(work)
     set_candidates(fake, candidate("c1", "alpha"))
-    stamps: list[str] = []
+    seen: dict[str, Any] = {}
 
-    def long_step(prepared: Any) -> None:
-        with prepared.db.read() as conn:
-            before = conn.execute("SELECT expires_at FROM leases WHERE object_id='scan'").fetchone()
-        assert prepared.tick is not None
-        gateway_sleep = 1.1
-        import time
+    def fake_run(job: Any, heartbeat: Any, progress: Any) -> Any:
+        seen["pid"] = job.proposal_id
+        assert job.tick is not None  # Job.tick <- Prepared.tick <- ScanMode.tick
+        before = _expires("scan"), _expires(job.proposal_id)
+        time.sleep(1.1)
+        heartbeat()  # a real ``_Heartbeat``: the proposal lease, then ``job.tick``
+        seen["scan"] = (before[0], _expires("scan"))
+        seen["proposal"] = (before[1], _expires(job.proposal_id))
+        _steal_scan_lease()
+        try:
+            heartbeat()
+        except session.LeaseLost:
+            seen["after_lost"] = _expires(job.proposal_id)
+            raise
+        raise AssertionError("the heartbeat must raise LeaseLost once the scan lease is lost")
 
-        time.sleep(gateway_sleep)
-        prepared.tick()
-        with prepared.db.read() as conn:
-            after = conn.execute("SELECT expires_at FROM leases WHERE object_id='scan'").fetchone()
-        stamps.extend([before[0], after[0]])
-        Step()(prepared)
+    monkeypatch.setattr(session, "_run", fake_run)
+    code, doc, _ = run(capsys)
+    assert seen["scan"][1] > seen["scan"][0] and seen["proposal"][1] > seen["proposal"][0]
+    # R4b: a lost scan lease ends the heartbeat for good: the proposal lease is renewed no more
+    # (it lapses and recovery adopts the row); the row stays drafting, nothing is failed.
+    assert _expires(seen["pid"]) == seen["after_lost"]
+    assert code == 0 and doc["warnings"] == ["already_running"]
+    assert counts(doc) == expect(retros=1, skipped=1, deferred=1)
+    assert [r[0] for r in rows("state")] == ["drafting"]
 
-    monkeypatch.setattr(cmd_propose, "model_step", long_step)
+
+def test_a_pre_draft_hook_longer_than_the_renew_interval_renews_the_scan_lease(
+    fake: FakeScript,
+    step: Step,
+    work: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    config(work)
+    set_candidates(fake, candidate("c1", "alpha"))
+    stamps: list[str | None] = []
+
+    def long_hook(tick: Any) -> None:
+        stamps.append(_expires("scan"))
+        time.sleep(1.1)
+        tick()  # what ``hooks.run_pre`` does every RENEW_SECONDS
+        stamps.append(_expires("scan"))
+
+    _hook(monkeypatch, long_hook)
     assert run(capsys)[0] == 0
-    assert stamps[1] > stamps[0]
+    assert stamps[1] is not None and stamps[0] is not None and stamps[1] > stamps[0]
+    assert len(step.seen) == 1
+
+
+def test_a_scan_lease_lost_during_a_pre_draft_hook_leaves_the_row_drafting(
+    fake: FakeScript,
+    step: Step,
+    work: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config(work)
+    set_candidates(fake, candidate("c1", "alpha"), candidate("c2", "beta"))
+    attention: list[Any] = []
+    monkeypatch.setattr(cmd_propose.hooks, "fire_post_attention", lambda *a: attention.append(a))
+
+    def steal(tick: Any) -> None:
+        _steal_scan_lease()
+        tick()  # raises LeaseLost through the proposal's heartbeat
+
+    _hook(monkeypatch, steal)
+    code, doc, _ = run(capsys)
+    assert code == 0 and doc["warnings"] == ["already_running"]
+    assert counts(doc) == expect(retros=1, skipped=1, deferred=1)  # not drafted, not failed
+    assert [r[0] for r in rows("state")] == ["drafting"] and step.seen == []
+    assert attention == []  # no draft_failed attention
+    assert scanned() == [(RETRO, 0, 1, 0)]
+
+
+def test_a_scan_lease_lost_during_the_plan_check_stores_nothing(
+    fake: FakeScript,
+    step: Step,
+    three: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = cmd_propose._Launch.ready
+    real_plan = cmd_propose.draft.LaunchGate.start_plan
+    ticks: list[Any] = []
+
+    def plan(self: Any, tick: Any = None) -> Any:
+        ticks.append(tick)
+        return real_plan(self, tick)
+
+    def ready(self: Any, tick: Any = None) -> Any:
+        result = real(self, tick)
+        _steal_scan_lease()  # lost while the (slow) plan check ran
+        return result
+
+    monkeypatch.setattr(cmd_propose.draft.LaunchGate, "start_plan", plan)
+    monkeypatch.setattr(cmd_propose._Launch, "ready", ready)
+    code, doc, _ = run(capsys)
+    assert code == 0 and doc["warnings"] == ["already_running"]
+    assert rows() == [] and slots() == 0 and step.seen == []
+    assert ticks and ticks[0] is not None  # the plan check gets scan's tick
+    assert counts(doc)["drafted"] == 0
+
+
+def test_a_scan_lease_lost_during_retro_show_reads_no_candidate(
+    fake: FakeScript,
+    step: Step,
+    three: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = retro.show_done
+
+    def show(retro_id: str) -> Any:
+        found = real(retro_id)
+        _steal_scan_lease()
+        return found
+
+    monkeypatch.setattr(retro, "show_done", show)
+    code, doc, _ = run(capsys)
+    assert code == 0 and doc["warnings"] == ["already_running"]
+    assert counts(doc) == expect(deferred=1)  # the retro was not even counted as read
+    assert rows() == [] and slots() == 0 and step.seen == [] and scanned() == []
+
+
+def test_a_scan_lease_lost_before_a_candidate_stores_nothing_for_it(
+    fake: FakeScript,
+    step: Step,
+    three: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = cmd_propose.run_candidate
+
+    def candidate_run(call: Any, cid: str) -> Any:
+        out = real(call, cid)
+        _steal_scan_lease()
+        return out
+
+    monkeypatch.setattr(cmd_propose, "run_candidate", candidate_run)
+    code, doc, _ = run(capsys)
+    assert code == 0 and doc["warnings"] == ["already_running"]
+    assert len(rows()) == 1 and len(step.seen) == 1  # c2 never reached run_candidate
+
+
+def test_an_unexpected_exception_ends_the_call_and_the_summary_is_still_logged(
+    fake: FakeScript,
+    step: Step,
+    three: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = cmd_propose.run_candidate
+
+    def broken(call: Any, cid: str) -> Any:
+        if cid == "c2":
+            raise ValueError("a bug")
+        return real(call, cid)
+
+    monkeypatch.setattr(cmd_propose, "run_candidate", broken)
+    code, doc, _ = run(capsys)
+    assert code == 1 and doc["error"]["details"].get("reason", "internal") == "internal"
+    assert scanned() == [(RETRO, 0, 1, 0)] and len(rows()) == 1 and lease_ids() == []
+    records = []
+    for path in gateway.state_dir().rglob("*.jsonl"):
+        for line in path.read_text().splitlines():
+            record = json.loads(line)
+            if "retros" in record and "drafted" in record:
+                records.append(record)
+    assert len(records) == 1 and records[0]["drafted"] == 1
+
+
+def test_a_stale_target_while_read_is_filtered_not_a_hard_failure(
+    fake: FakeScript,
+    step: Step,
+    three: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from self_improve.errors import CliError
+
+    def stale(*a: Any, **k: Any) -> Any:
+        raise CliError("refused.stale")
+
+    monkeypatch.setattr(cmd_propose.prepare, "checked_target", stale)
+    code, doc, _ = run(capsys)
+    assert code == 22 and rows() == [] and slots() == 0 and step.seen == []
+    assert scanned() == [(RETRO, 1, 0, 0)]
+
+
+def test_a_fresh_parse_budget_serves_every_candidate(
+    fake: FakeScript,
+    work: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config(work, max_per_run=10, max_per_retro=7, limits={"drafts_per_day": 20})
+    set_candidates(fake, *(candidate(f"c{i}", "alpha") for i in range(1, 8)))
+    inner = Step()
+    budgets: list[Any] = []
+
+    def big_parse(prepared: Any) -> None:
+        budgets.append(prepared.budget)
+        text = json.dumps({"i": prepared.row.data["candidate_id"], "pad": "x" * 160_000})
+        prepared.budget.parse("json", text, max_bytes=1_000_000)  # 7 x 160 KB > 1 MiB if shared
+        inner(prepared)
+
+    monkeypatch.setattr(cmd_propose, "model_step", big_parse)
+    code, doc, _ = run(capsys)
+    assert code == 0 and counts(doc) == expect(retros=1, drafted=7)
+    assert len({id(b) for b in budgets}) == 7
+
+
+def test_every_retro_show_attempt_counts_toward_the_cap_of_twenty(
+    fake: FakeScript, step: Step, work: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config(work)
+    ids = [f"ra-bbbbbb{a}{b}" for a in "abcd" for b in "abcdefg"]
+    assert len(ids) == 28
+    retro_rows(fake, *ids)
+    fake.script("session-audit", "retro_show", {"exit": 10})
+    code, doc, _ = run(capsys)
+    assert code == 22 and shows(fake) == 20
+
+
+def test_recovery_time_does_not_shrink_the_scan_window(
+    fake: FakeScript,
+    step: Step,
+    three: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    clock: Clock,
+) -> None:
+    def slow_recovery(db: Any, state: Any, cfg: Any, *, between: Any = None) -> Any:
+        clock.now += 25 * 60
+        from self_improve import apply
+
+        return apply.Recovery()
+
+    monkeypatch.setattr(recovery, "recover_all", slow_recovery)
+    code, doc, _ = run(capsys)
+    assert code == 0 and counts(doc) == expect(retros=1, drafted=3)
+    assert step.seen[0].launch.timeout == 600.0  # the full 30 minutes were left
+
+
+def test_a_hook_that_uses_up_the_deadline_fails_the_row_without_a_run(
+    fake: FakeScript,
+    step: Step,
+    work: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    clock: Clock,
+) -> None:
+    config(work)
+    set_candidates(fake, candidate("c1", "alpha"))
+    _hook(monkeypatch, lambda tick: setattr(clock, "now", clock.now + 29.5 * 60))
+    code, doc, _ = run(capsys)
+    assert code == 0 and counts(doc) == expect(retros=1, drafted=1, failed=1)
+    assert doc["proposals"][0]["state"] == "failed"
+    assert doc["proposals"][0]["reason"] == "session_not_started"
+    assert step.seen == [] and slots() == 1
+
+
+@pytest.mark.parametrize(("minutes", "timeout"), [(28, 120.0), (5, 600.0)])
+def test_the_run_timeout_is_recomputed_after_the_pre_draft_hook(
+    fake: FakeScript,
+    step: Step,
+    work: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    clock: Clock,
+    minutes: float,
+    timeout: float,
+) -> None:
+    config(work)
+    set_candidates(fake, candidate("c1", "alpha"))
+    _hook(monkeypatch, lambda tick: setattr(clock, "now", clock.now + minutes * 60))
+    code, doc, _ = run(capsys)
+    assert code == 0 and counts(doc) == expect(retros=1, drafted=1)
+    assert step.seen[0].launch.timeout == timeout  # min(draft.timeout, time left after the hook)
 
 
 def test_a_scan_that_lost_its_lease_stops_and_writes_nothing_more(
@@ -730,9 +1034,12 @@ def test_the_deadline_bounds_the_run_timeout_and_no_run_starts_under_a_minute(
     inner = Step()
     timeouts: list[float] = []
     advances = iter([25 * 60, 4 * 60 + 30])
+    started = clock.now
 
     def timed(prepared: Any) -> None:
         timeouts.append(prepared.launch.timeout)
+        left = started + 30 * 60 - clock.now  # the scan deadline is 30 minutes after the start
+        assert prepared.launch.timeout <= left and left >= 60
         clock.now += next(advances)
         inner(prepared)
 
@@ -743,8 +1050,6 @@ def test_the_deadline_bounds_the_run_timeout_and_no_run_starts_under_a_minute(
     assert timeouts == [600.0, 300.0]
     assert code == 0 and counts(doc) == expect(retros=1, drafted=2, deferred=1)
     assert scanned() == [(RETRO, 0, 2, 0)] and len(rows()) == 2
-    # the longest a started run can last is its timeout plus the documented margin
-    assert max(timeouts) + session.DEADLINE_SLACK <= 600 + 600
 
 
 def test_an_expired_deadline_stops_before_the_next_retro(
@@ -767,6 +1072,142 @@ def test_an_expired_deadline_stops_before_the_next_retro(
     code, doc, _ = run(capsys)
     assert code == 0 and counts(doc) == expect(retros=1, drafted=1, deferred=1)
     assert shows(fake) == 1
+
+
+def test_a_scan_lease_lost_before_the_first_candidate_runs_stores_nothing(
+    fake: FakeScript,
+    step: Step,
+    three: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = scan.Scan._has_proposal
+
+    def has(self: Any, retro_id: str, candidate_id: str) -> bool:
+        _steal_scan_lease()
+        return real(self, retro_id, candidate_id)
+
+    monkeypatch.setattr(scan.Scan, "_has_proposal", has)
+    code, doc, _ = run(capsys)
+    assert code == 0 and doc["warnings"] == ["already_running"]
+    assert rows() == [] and slots() == 0 and step.seen == [] and plan_checks(fake) == 0
+
+
+@pytest.mark.parametrize("failure", ["not_found", "session_audit_error"])
+def test_a_lost_lease_fences_the_bookkeeping_write_of_a_failed_show(
+    fake: FakeScript,
+    step: Step,
+    three: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: str,
+) -> None:
+    from self_improve.errors import CliError
+
+    def show(retro_id: str) -> Any:
+        _steal_scan_lease()  # taken over while ``retro show`` ran
+        if failure == "not_found":
+            raise CliError("not_found", retro_id=retro_id)
+        raise CliError("failed.session_audit_error")
+
+    monkeypatch.setattr(retro, "show_done", show)
+    code, doc, _ = run(capsys)
+    assert code == 0 and doc["warnings"] == ["already_running"]
+    assert scanned() == []  # neither the completion nor the failure count was written
+
+
+def test_admission_stops_a_retro_at_its_cap_before_any_plan_check(
+    fake: FakeScript, step: Step, three: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with store.open_store() as db, db.write() as tx:
+        tx.execute(
+            "INSERT INTO scanned_retros (retro_id, complete, slots, failures, scanned_at) "
+            "VALUES (?, 0, 5, 0, '2026-01-01T00:00:00Z')",
+            (RETRO,),
+        )
+    code, doc, _ = run(capsys)  # max_per_retro is 5: all three are capped, the retro completes
+    assert code == 22 and rows() == [] and plan_checks(fake) == 0 and step.seen == []
+    assert scanned() == [(RETRO, 1, 5, 0)]
+
+
+def test_admission_stops_at_the_scan_day_limit_before_any_plan_check(
+    fake: FakeScript, step: Step, work: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config(work, max_per_day=2)
+    set_candidates(fake, candidate("c1", "alpha"))
+    seed_slots(2, "scan")
+    code, doc, _ = run(capsys)
+    assert code == 22 and rows() == [] and plan_checks(fake) == 0 and step.seen == []
+
+
+def test_the_store_refuses_a_slot_at_exactly_each_limit() -> None:
+    from self_improve.errors import CliError
+
+    with store.open_store() as db:
+        for _ in range(2):
+            with db.write() as tx:
+                proposals.reserve_slot(tx, proposals.SlotPolicy("scan", 3, 2))
+        with pytest.raises(CliError) as scan_day, db.write() as tx:
+            proposals.reserve_slot(tx, proposals.SlotPolicy("scan", 3, 2))  # 2 of 2 scan slots
+        assert scan_day.value.details["reason"] == "daily_limit"
+        with db.write() as tx:
+            proposals.reserve_slot(tx, proposals.SlotPolicy("manual", 3))  # the third of 3
+        with pytest.raises(CliError) as total, db.write() as tx:
+            proposals.reserve_slot(tx, proposals.SlotPolicy("manual", 3))  # 3 of 3
+        assert total.value.details["reason"] == "daily_limit"
+
+
+def test_a_filtered_tier_never_opens_the_explicit_context(
+    fake: FakeScript,
+    step: Step,
+    three: None,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dataclasses
+
+    real = cmd_propose.prepare.checked_target
+
+    def raised(ctx: Any, opener: Any, screen: Any) -> Any:
+        return dataclasses.replace(real(ctx, opener, screen), tier="sensitive")
+
+    def never(self: Any) -> Any:
+        raise AssertionError("the filter comes before the explicit context")
+
+    monkeypatch.setattr(cmd_propose.prepare, "checked_target", raised)
+    monkeypatch.setattr(cmd_propose._Explicit, "files", never)
+    code, doc, _ = run(capsys)
+    assert code == 22 and rows() == [] and slots() == 0 and step.seen == []
+
+
+@pytest.mark.parametrize(
+    ("advance", "timeouts", "drafted"),
+    [(29 * 60, [600.0, 60.0], 2), (29 * 60 + 30, [600.0], 1)],
+)
+def test_exactly_one_minute_left_still_runs_and_less_does_not(
+    fake: FakeScript,
+    work: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    clock: Clock,
+    advance: float,
+    timeouts: list[float],
+    drafted: int,
+) -> None:
+    config(work)
+    set_candidates(fake, candidate("c1", "alpha"), candidate("c2", "beta"))
+    inner = Step()
+    seen: list[float] = []
+
+    def timed(prepared: Any) -> None:
+        seen.append(prepared.launch.timeout)
+        if len(seen) == 1:
+            clock.now += advance
+        inner(prepared)
+
+    monkeypatch.setattr(cmd_propose, "model_step", timed)
+    code, doc, _ = run(capsys)
+    assert code == 0 and seen == timeouts and counts(doc)["drafted"] == drafted
 
 
 # --- dry run ------------------------------------------------------------------------------------
@@ -805,12 +1246,20 @@ def test_dry_run_honours_budgets_and_existing_state(
     assert slots() == 2 and scanned() == [(RETRO, 0, 2, 0)]
 
 
-def test_dry_run_with_nothing_to_do_is_exit_22(
+def test_dry_run_with_nothing_to_do_is_exit_0(
     fake: FakeScript, step: Step, work: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config(work)
     code, doc, _ = run(capsys, "--dry-run")
     assert code == 0 and doc["dry_run"] is True
+
+
+def test_a_dry_run_hard_failure_still_exits_12(
+    fake: FakeScript, step: Step, three: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake.fail("session-audit", "retro_list", code=1)
+    code, doc, _ = run(capsys, "--dry-run")
+    assert code == 12 and doc["error"]["details"]["reason"] == "session_audit_error"
 
 
 # --- the log ------------------------------------------------------------------------------------
