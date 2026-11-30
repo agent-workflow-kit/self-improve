@@ -186,7 +186,11 @@ def _prune_pre_images(db: Store, windows: Windows, when: datetime, report: Repor
 
     state = statedir.StateDir(db.path.parent)
     ids = preimages.removable_ids(db, state, backups_seconds=windows.backups, now=when)
-    report.removed.backups = preimages.remove(state, ids)
+    report.removed.backups, failed = preimages.remove(
+        db, state, ids, backups_seconds=windows.backups, now=when
+    )
+    if failed and "cleanup_incomplete" not in report.warnings:
+        report.warnings.append("cleanup_incomplete")
 
 
 def _renew(db: Store, lease: leases.Lease, report: Report) -> bool:

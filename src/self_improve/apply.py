@@ -746,6 +746,12 @@ def _fields_for(
     return None, None, {}
 
 
+def _entered_a_state(action: str, decided: Decision) -> bool:
+    """False for a failed or stale ``undo``: the proposal stays ``applied`` and has entered no
+    state to log."""
+    return _fields_for(action, decided, None)[0] is not None
+
+
 def _commit_outcome(
     db: store.Store,
     lease: leases.Lease,
@@ -841,16 +847,16 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
     d = c.derived
     p = d.proposal
     keep = _Keepalive(c.db, c.lease)
+    if d.action == "undo" and hashlib.sha256(d.post).hexdigest() != p.data["pre_sha256"]:
+        # The held bytes are the stored pre-image (step 12 re-ran step 6): nothing else is ever
+        # written by an undo, and this is checked before any hook runs.
+        raise CliError("refused.backup_corrupt")
     try:
         keep()
         pre_accept_hook(c, inv)  # step 13
         keep()
     except LeaseLost:
         raise CliError("refused.already_running") from None
-    if d.action == "undo" and hashlib.sha256(d.post).hexdigest() != p.data["pre_sha256"]:
-        # The held bytes are the stored pre-image (step 6, again at step 12): nothing else is
-        # ever written by an undo.
-        raise CliError("refused.backup_corrupt")
     obj = proposals.to_object(p)
     pending = audit.prepare(
         audit.AuditContext(
@@ -923,7 +929,11 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
     _drop_failed_pre_image(c.state, row, decided)
     for note in sequence.notes:
         inv.note(f"warning: {note}")
-    if after is not None and not retention.log_entered(after, inv.actor, inv.decision_ids):
+    if (
+        after is not None
+        and _entered_a_state(d.action, decided)
+        and not retention.log_entered(after, inv.actor, inv.decision_ids)
+    ):
         inv.note("warning: the log record could not be written")
     post_accept_hook(c, inv, result)
     return Outcome(decided, result, sequence.weaker, tuple(sequence.notes), after)
@@ -1057,7 +1067,7 @@ def _recover_one(
             report.stuck += 1
             return
         _drop_failed_pre_image(state, row, decided)
-        if after is not None:
+        if after is not None and _entered_a_state(row.action, decided):
             retention.log_entered(after, None, [])
         report.recovered.append(  # settled: from here on the row is never counted stuck
             {

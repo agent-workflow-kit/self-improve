@@ -1065,18 +1065,13 @@ _TS_GLOB = (
 """The exact shape of ``store.format_ts`` (``TS_FORMAT``): 27 characters, digits in fixed places."""
 
 
-def _well_formed(column: str) -> str:
+def well_formed(column: str) -> str:
     """SQL that is true only for a stored timestamp in the ``format_ts`` shape and a real date
     (``0000-00-00T...`` has the shape but is not one). Text comparison against a cutoff is only
     meaningful for such values: a garbage value must never make a row removable or expirable.
     """
     head = f"substr({column}, 1, 19)"
     return f"({column} GLOB '{_TS_GLOB}' AND datetime({head}) = replace({head}, 'T', ' '))"
-
-
-def well_formed(column: str) -> str:
-    """``_well_formed`` for the other modules that compare a stored timestamp with a cutoff."""
-    return _well_formed(column)
 
 
 def retention_cutoffs(
@@ -1104,9 +1099,9 @@ def removable_where() -> str:
     row with an ``applies`` row (the live lease is checked by the caller).
     """
     return (
-        f"((state IN ({_marks(len(CLOSED_STATES))}) AND {_well_formed('finished_at')}"
+        f"((state IN ({_marks(len(CLOSED_STATES))}) AND {well_formed('finished_at')}"
         " AND finished_at < ?)"
-        f" OR (state = 'applied' AND {_well_formed('applied_at')} AND applied_at < ?))"
+        f" OR (state = 'applied' AND {well_formed('applied_at')} AND applied_at < ?))"
         " AND NOT EXISTS (SELECT 1 FROM applies WHERE proposal_id = proposals.id)"
     )
 
@@ -1120,7 +1115,7 @@ def expirable_where() -> str:
     """The one SQL condition for an open row past ``retention.open`` (parameters: the
     ``OPEN_STATES``, then the open cutoff). A malformed ``updated_at`` never expires a row."""
     return (
-        f"state IN ({_marks(len(OPEN_STATES))}) AND {_well_formed('updated_at')} AND updated_at < ?"
+        f"state IN ({_marks(len(OPEN_STATES))}) AND {well_formed('updated_at')} AND updated_at < ?"
     )
 
 

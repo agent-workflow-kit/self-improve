@@ -6,6 +6,7 @@ patching the ``gateway`` primitives, as in ``test_apply``.
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import json
 import os
@@ -26,11 +27,13 @@ from self_improve import (
     leases,
     parse,
     preimages,
+    proposals,
     resolve,
     retention,
     statedir,
     store,
 )
+from self_improve.errors import CliError
 from tests.schemacheck import assert_valid
 
 from . import faketty
@@ -242,6 +245,33 @@ def test_target_changed_names_the_latest_later_applied_proposal(
     assert row(db)["state"] == "applied"
 
 
+def test_target_changed_ignores_malformed_and_equal_applied_at(
+    capsys: pytest.CaptureFixture[str], db: store.Store, applied_target: Path
+) -> None:
+    applied(db, applied_target, "sp-bbbbbbbb", applied_at="zzz not a time")
+    applied(db, applied_target, "sp-cccccccc", applied_at=store.format_ts(NOW))  # equal
+    applied_target.write_text(POST + "x\n")
+    code, out, _ = run(capsys, "--json", "undo", "--dry-run", PID)
+    assert code == 20 and error(out)["proposal_id"] == "sp-cccccccc"  # equal counts, malformed no
+    with db.write() as tx:
+        tx.execute("DELETE FROM proposals WHERE id = 'sp-cccccccc'")
+    code, out, _ = run(capsys, "--json", "undo", "--dry-run", PID)
+    assert code == 20 and "proposal_id" not in error(out)
+
+
+def test_target_changed_names_nothing_when_its_own_applied_at_is_malformed(
+    db: store.Store, applied_target: Path
+) -> None:
+    applied(db, applied_target, "sp-bbbbbbbb", applied_at=store.format_ts(NOW + timedelta(hours=1)))
+    err = CliError("refused.target_changed")
+    with db.read() as conn:
+        found = proposals.get(conn, PID)
+        assert found is not None
+        # (a stored row with such a value fails the load, so the guard is checked on a copy)
+        p = dataclasses.replace(found, data={**found.data, "applied_at": "not a time"})
+        assert applyflow._name_later(conn, p, err) is err
+
+
 def test_target_changed_names_nothing_when_no_later_proposal_exists(
     capsys: pytest.CaptureFixture[str], db: store.Store, applied_target: Path
 ) -> None:
@@ -446,6 +476,20 @@ def test_the_held_bytes_must_still_be_the_stored_pre_image(
         apply.apply_confirmed(forged, Inv())  # type: ignore[arg-type]
     assert error_reason(caught.value) == "backup_corrupt"
     assert applied_target.read_text() == POST and audit.read(0) == [] and applies(db) == []
+    leases.release(db, confirmed.lease)
+
+
+def test_the_held_bytes_check_runs_before_the_pre_accept_hook(
+    db: store.Store, applied_target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    confirmed = _confirmed_undo(db)
+    bad = confirmed.derived.__class__(**{**confirmed.derived.__dict__, "post": b"other bytes\n"})
+    forged = confirmed.__class__(**{**confirmed.__dict__, "derived": bad})
+    calls: list[str] = []
+    monkeypatch.setattr(apply, "pre_accept_hook", lambda *_a: calls.append("hook"))
+    with pytest.raises(CliError):
+        apply.apply_confirmed(forged, Inv())  # type: ignore[arg-type]
+    assert calls == []
     leases.release(db, confirmed.lease)
 
 
@@ -674,6 +718,26 @@ def test_a_crash_at_every_primitive_call_of_an_undo_is_recovered(
     _sweep(db, isolated_environment, monkeypatch, Crash, "c")
 
 
+def test_a_failed_or_stale_undo_writes_no_log_entry(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    applied_target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered: list[str] = []
+    monkeypatch.setattr(retention, "log_entered", lambda *a: entered.append(a[0].state) or True)
+    with monkeypatch.context() as m:
+        m.setattr(
+            gateway,
+            "rename_exchange_at",
+            lambda *_a: (_ for _ in ()).throw(OSError(errno.EIO, "x")),
+        )
+        code, _, _ = undo(capsys)
+    assert code == 12 and entered == []
+    code, _, _ = undo(capsys)
+    assert code == 0 and entered == ["undone"]
+
+
 # --- retention ---------------------------------------------------------------------------------
 
 DAY = 86400
@@ -711,7 +775,9 @@ def test_an_applied_copy_with_a_malformed_timestamp_is_kept(db: store.Store, tar
     assert pre_image(db, "sp-aaaaaaaa").exists()
 
 
-def test_undone_failed_and_rejected_copies_go_on_prune(db: store.Store, target: Path) -> None:
+def test_undone_and_failed_copies_go_on_prune_and_a_rejected_one_stays(
+    db: store.Store, target: Path
+) -> None:
     for pid, state in (
         ("sp-aaaaaaaa", "undone"),
         ("sp-bbbbbbbb", "failed"),
@@ -723,8 +789,26 @@ def test_undone_failed_and_rejected_copies_go_on_prune(db: store.Store, target: 
             tx.execute("UPDATE proposals SET state = ? WHERE id = ?", (state, pid))
         backup(db, PRE, pid)
     report = retention.run(db, windows(), None, decision_ids=[])
-    assert report.removed.backups == 3 and report.removed.proposals == 0
+    assert report.removed.backups == 2 and report.removed.proposals == 0
     assert not (db.path.parent / "backups" / "sp-aaaaaaaa").exists()
+    assert not (db.path.parent / "backups" / "sp-bbbbbbbb").exists()
+    assert pre_image(db, "sp-cccccccc").exists()  # kept until its row is removed
+
+
+def test_a_stale_then_rejected_copy_is_kept_through_prune(db: store.Store, target: Path) -> None:
+    applied(db, target, "sp-aaaaaaaa", "applied", finished_at=ago(1))
+    backup(db, PRE, "sp-aaaaaaaa")
+    with db.write() as tx:
+        tx.execute("UPDATE proposals SET state = 'stale'")
+    assert retention.run(db, windows(), None, decision_ids=[]).removed.backups == 0
+    with db.write() as tx:
+        tx.execute("UPDATE proposals SET state = 'rejected'")
+    assert retention.run(db, windows(), None, decision_ids=[]).removed.backups == 0
+    assert pre_image(db, "sp-aaaaaaaa").exists()
+    with db.write() as tx:
+        tx.execute("UPDATE proposals SET finished_at = ?", (ago(100),))
+    report = retention.run(db, windows(), None, decision_ids=[])
+    assert (report.removed.proposals, report.removed.backups) == (1, 1)  # the row went
 
 
 def test_a_stale_copy_is_kept_until_its_row_is_removed(db: store.Store, target: Path) -> None:
@@ -804,6 +888,35 @@ def test_a_pruned_copy_makes_undo_say_backup_expired(
     retention.run(db, windows(7 * DAY), None, decision_ids=[])
     code, out, _ = run(capsys, "--json", "undo", "--dry-run", PID)
     assert (code, error(out)["reason"]) == (20, "backup_expired")
+
+
+def test_a_dry_run_counts_only_directories(db: store.Store, target: Path) -> None:
+    backup(db, PRE, "sp-zzzzzzzz")
+    (db.path.parent / "backups" / "sp-yyyyyyyy").write_text("a file named like an id")
+    dry = retention.count_removable(db, windows())
+    assert dry.removed.backups == 1
+    assert retention.run(db, windows(), None, decision_ids=[]).removed.backups == 1
+
+
+def test_a_folder_that_cannot_be_removed_warns_cleanup_incomplete(
+    db: store.Store, target: Path
+) -> None:
+    backup(db, PRE, "sp-zzzzzzzz")
+    (db.path.parent / "backups" / "sp-zzzzzzzz" / "sub").mkdir()  # a sub-directory stays
+    report = retention.run(db, windows(), None, decision_ids=[])
+    assert report.removed.backups == 0 and report.warnings == ["cleanup_incomplete"]
+    assert (db.path.parent / "backups" / "sp-zzzzzzzz").exists()
+
+
+def test_a_lease_taken_before_removal_keeps_the_folder(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup(db, PRE, "sp-zzzzzzzz")
+    ids = preimages.removable_ids(db, state_dir(db), backups_seconds=DAY, now=NOW)
+    assert ids == ["sp-zzzzzzzz"]
+    leases.acquire(db, "sp-zzzzzzzz")
+    removed, failed = preimages.remove(db, state_dir(db), ids, backups_seconds=DAY, now=NOW)
+    assert (removed, failed) == (0, 0) and pre_image(db, "sp-zzzzzzzz").exists()
 
 
 def test_preimages_makes_no_direct_file_or_os_call() -> None:

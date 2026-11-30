@@ -662,9 +662,15 @@ def _name_later(conn: sqlite3.Connection, p: Proposal, error: CliError) -> CliEr
     applied_at = p.data["applied_at"]
     if p.target_path is None or not isinstance(applied_at, str):
         return error
+    own = conn.execute(
+        f"SELECT {proposals.well_formed('a')} FROM (SELECT ? AS a)", (applied_at,)
+    ).fetchone()[0]
+    if not own:
+        return error
     found = conn.execute(
         "SELECT id FROM proposals WHERE target_path = ? AND state = 'applied' AND id <> ?"
-        " AND applied_at > ? ORDER BY applied_at DESC, id DESC LIMIT 1",
+        f" AND {proposals.well_formed('applied_at')} AND applied_at >= ?"
+        " ORDER BY applied_at DESC, id DESC LIMIT 1",
         (p.target_path, p.id, applied_at),
     ).fetchone()
     if found is None or audit.PROPOSAL_ID_RE.match(found[0]) is None:
