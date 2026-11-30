@@ -407,6 +407,12 @@ LAUNCH_FLAGS = {
     "--no-auto-exit", "--implicit-done", "--no-implicit-done",
 }  # fmt: skip
 RESUME_VALUES = LAUNCH_VALUES | {"--reset"}
+RESETTABLE = {
+    "model", "plugin-dir", "env-allow", "env-allowlist-only", "setting-sources", "sandbox",
+    "timeout", "max-turns", "permission-profile", "auto-exit", "implicit-done", "tools",
+}  # fmt: skip
+"""`--reset` choices at v0.45.2 (claude_session.cli.RESETTABLE)."""
+RESUME_ONLY = ("--reset", "--fork", "--allow-tainted", "--override-escalation")
 RESUME_FLAGS = LAUNCH_FLAGS | {"--dry-run", "--fork", "--allow-tainted", "--override-escalation"}
 CONSOLE = {"--json", "--verbose", "--quiet", "--yes"}
 # command -> (value flags, boolean flags, takes an id, needs --json)
@@ -455,6 +461,14 @@ def parse(argv: list[str]) -> tuple[str, dict[str, list[str]]]:
         given, positional = core.parse_args(argv, values, flags)
     else:
         raise core.Usage("unknown command")
+    for setting in given.get("--reset", []):
+        if setting not in RESETTABLE:
+            raise core.Usage("--reset: not a resettable setting")
+        if any(f in given for f in (f"--{setting}", f"--no-{setting}")):
+            raise core.Usage("--reset cannot be combined with the flag it resets")
+    if cmd == "start" and "--resume" not in given:
+        if any(flag in given for flag in RESUME_ONLY):
+            raise core.Usage("--reset, --fork and the like require --resume")
     for flag in ("--prompt-file", "--input-file"):
         for path in given.get(flag, []):
             check_regular_file(flag, path)

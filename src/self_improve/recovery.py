@@ -26,8 +26,8 @@ nothing. A run that is live is stopped first (``stop <id> --grace 5s``, the exac
 * an open edit run is closed (the frozen artifact hash of a finished ``done`` run is kept on its
   row) and a ``ready`` or ``no_change`` proposal stays as it was with ``last_revision_error``
   ``runner_lost`` (a run claude-session never allocated is taken back).
-  TODO(#32): validate a finished ``done`` edit run and store the revision (issue #31's success
-  rule) instead of discarding it.
+  TODO(#32): validate a finished ``done`` edit run and store the revision (see
+  ``revise.store_revision``) instead of discarding it.
 
 A first draft that has no stored session id (the process died before ``start`` returned or
 before the id was stored) is ``failed`` ``runner_lost``: the orphan session, if any, is a

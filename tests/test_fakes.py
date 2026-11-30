@@ -360,6 +360,15 @@ def test_version_with_a_raw_override_prints_only_the_raw_text(
         ["resume", "cs", "--json"],
         ["start", "--json", "--bogus"],
         ["status", SESSION_ID, "--json", "--grace", "5s"],
+        ["resume", SESSION_ID, "--json", "--reset", "nope"],  # not a RESETTABLE setting
+        ["resume", SESSION_ID, "--json", "--reset", "kind"],
+        ["resume", SESSION_ID, "--json", "--reset", "model", "--model", "m1"],
+        ["resume", SESSION_ID, "--json", "--reset", "tools", "--tools", "Read"],
+        ["resume", SESSION_ID, "--json", "--reset", "auto-exit", "--no-auto-exit"],
+        ["start", "--json", "--reset", "model"],  # --reset needs --resume
+        ["start", "--json", "--fork"],
+        ["start", "--json", "--allow-tainted"],
+        ["start", "--json", "--override-escalation"],
     ],
 )
 def test_the_real_grammar_is_enforced_with_a_usage_envelope(
@@ -436,3 +445,11 @@ def test_session_audit_usage_errors_print_the_usage_envelope(
         assert doc_of(r)["error"]["code"] == "usage"
         assert errors(doc_of(r)["error"], SA_ENVELOPE) == []
     assert fake_script.calls(SA)[-1]["step"] == "rejected"
+
+
+@pytest.mark.parametrize("setting", ["model", "tools", "timeout", "max-turns", "implicit-done"])
+def test_a_reset_of_a_resettable_setting_is_accepted_on_resume(
+    fake_script: FakeScript, fakebin: Path, setting: str
+) -> None:
+    r = call(fakebin, CS, ["resume", SESSION_ID, "--json", "--reset", setting])
+    assert r.returncode == 0, r.stderr

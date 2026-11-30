@@ -666,6 +666,20 @@ def test_resume_resets_the_model_only_when_there_is_none() -> None:
     assert "--reset" not in start and "--model" not in start
 
 
+def test_resume_resets_the_tools_only_when_there_are_none() -> None:
+    flags = draft.launch_flags(
+        make_launch(), prompt_file="/p", input_files=[], proposal_id="x", resume=True
+    )
+    assert "--tools" in flags and "tools" not in flags
+    bare = make_launch()
+    object.__setattr__(bare, "tools", ())
+    flags = draft.launch_flags(bare, prompt_file="/p", input_files=[], proposal_id="x", resume=True)
+    assert "--tools" not in flags
+    assert [flags[i + 1] for i, f in enumerate(flags) if f == "--reset"] == ["model", "tools"]
+    start = draft.launch_flags(bare, prompt_file="/p", input_files=[], proposal_id="x")
+    assert "--reset" not in start
+
+
 def test_subsecond_timeout_is_milliseconds() -> None:
     cfg = make_cfg(timeout="1.5s")
     pre = draft.skill_preflight(cfg, "self-improve:improve")
@@ -1194,6 +1208,21 @@ def test_resume_refuses_any_other_carried_origin(
 ) -> None:
     with pytest.raises(CliError) as exc:
         resume_gate(fake_script, gate_parts, origins={key: "previous_run"})
+    assert reason(exc) == (12, "launch_settings_mismatch")
+
+
+@pytest.mark.parametrize("key", ["model", "timeout"])
+def test_resume_accepts_a_model_or_timeout_carried_from_the_previous_run(
+    fake_script: FakeScript, gate_parts: tuple[draft.Launch, statedir.StateDir], key: str
+) -> None:
+    resume_gate(fake_script, gate_parts, origins={key: "previous_run"})  # open keys: not checked
+
+
+def test_resume_refuses_tools_carried_from_the_previous_run(
+    fake_script: FakeScript, gate_parts: tuple[draft.Launch, statedir.StateDir]
+) -> None:
+    with pytest.raises(CliError) as exc:
+        resume_gate(fake_script, gate_parts, origins={"tools": "previous_run"})
     assert reason(exc) == (12, "launch_settings_mismatch")
 
 

@@ -72,6 +72,9 @@ class Event:
     """Columns the event may set besides the payload columns."""
 
 
+_REVISE_ADDS = frozenset({"tier", "context_warnings"})
+"""An edit run restages the live target: it refreshes the tier and the context warnings."""
+
 _EVENT_LIST: tuple[Event, ...] = (
     # drafting (the row exists, a lease holds it)
     Event("start_draft", ("unresolved",), "drafting", sets_target=True),
@@ -95,9 +98,9 @@ _EVENT_LIST: tuple[Event, ...] = (
     Event("accept_failed", ("ready",), "failed", ("invalid_edit", "write_failed"), "either"),
     Event("undo_done", ("applied",), "undone"),
     # edit (a revision run holds the lease)
-    Event("revise_ready", ("ready", "no_change"), "ready"),
-    Event("revise_no_change", ("ready", "no_change"), "no_change"),
-    Event("revise_stale", ("ready", "no_change"), "stale"),
+    Event("revise_ready", ("ready", "no_change"), "ready", adds=_REVISE_ADDS),
+    Event("revise_no_change", ("ready", "no_change"), "no_change", adds=_REVISE_ADDS),
+    Event("revise_stale", ("ready", "no_change"), "stale", adds=_REVISE_ADDS),
     # writers without the lease
     Event("reject", _REJECTABLE, "rejected", ("user",), "free"),
     Event("supersede", _SUPERSEDABLE, "rejected", ("superseded",), "free"),
@@ -523,6 +526,13 @@ CONTEXT_WARNING_NAMES = ("context_truncated", "context_skipped")
 """The only names ``context_warnings`` may hold (``schemas/defs.json`` ``warning``)."""
 
 
+def context_warnings_json(names: Sequence[str]) -> str:
+    """The stored form of context warning ``names``: a JSON array of the closed names."""
+    if set(names) - set(CONTEXT_WARNING_NAMES):
+        raise ValueError("unknown context warning")
+    return json.dumps([n for n in CONTEXT_WARNING_NAMES if n in set(names)], separators=(",", ":"))
+
+
 def set_context_warnings(
     tx: sqlite3.Connection, proposal_id: str, names: Sequence[str], *, lease: Lease
 ) -> None:
@@ -533,14 +543,11 @@ def set_context_warnings(
     """
     if lease.object_id != proposal_id:
         raise ValueError("the lease is for another object")
-    clean = [n for n in CONTEXT_WARNING_NAMES if n in set(names)]
-    if set(names) - set(CONTEXT_WARNING_NAMES):
-        raise ValueError("unknown context warning")
     cas_proposal(
         tx,
         proposal_id,
         expected=("drafting", "ready", "no_change"),
-        values={"context_warnings": json.dumps(clean, separators=(",", ":"))},
+        values={"context_warnings": context_warnings_json(names)},
         lease=lease,
     )
 
