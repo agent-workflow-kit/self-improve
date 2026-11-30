@@ -37,6 +37,7 @@ from .. import (
     resolve,
     retention,
     retro,
+    session,
     statedir,
     store,
     targets,
@@ -95,27 +96,10 @@ def error_document(error: CliError) -> dict[str, Any]:
 
 # --- the model step (a seam) ------------------------------------------------------------------
 
-
-def _model_step_missing(prepared: prepare.Prepared) -> None:
-    """Stands in until the drafting stage lands: the row fails closed, nothing is started.
-
-    Staging is ``staging.stage_prepared(prepared)`` (issue #25); #26 calls it, then cleans up.
-    TODO(#26): start, adopt and collect the session (reuses ``prepared.gate``).
-    TODO(#29): the ``pre-draft`` hook, artifact validation, ``--again`` promotion and the
-    ``post-attention`` hook; this function is replaced by the real step.
-    """
-    with prepared.db.write() as tx:
-        proposals.transition(
-            tx, prepared.row.id, "draft_failed", lease=prepared.lease, reason="session_not_started"
-        )
-    leases.release(prepared.db, prepared.lease)
-    raise CliError(
-        "failed.session_not_started", "The drafting step is not available in this version."
-    )
-
-
-model_step: prepare.ModelStep = _model_step_missing
-"""The hand-off; tests and the drafting stage replace it."""
+model_step: prepare.ModelStep = session.draft_step
+"""The hand-off: stage, start, adopt and collect (``session.draft_step``). TODO(#29): the
+``pre-draft`` hook, artifact validation (``session.artifact_step``, #27), ``--again`` promotion
+and ``post-attention`` join it. Tests replace it."""
 
 
 def check_draft_tools(cfg: config.Config) -> None:
@@ -636,7 +620,7 @@ def run(inv: Invocation) -> int:
             db = store.open_store(read_only=True)  # creates nothing
         else:
             db = store.open_store()
-            # TODO(#26, #32): apply and lease recovery runs here first (never under --dry-run).
+            # TODO(#28, #32): apply and lease recovery runs here first (never under --dry-run).
         # Step 3: versions.
         draft.check_version()
         retro.check_version()

@@ -25,6 +25,7 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from . import (
@@ -160,15 +161,23 @@ def _load(conn: sqlite3.Connection, ref: str) -> Proposal:
     return found
 
 
-def _check_free(conn: sqlite3.Connection, p: Proposal) -> None:
-    """Steps 2 and 3: an ``applies`` row or a live lease is ``already_running``."""
-    # Recovery has run before this (``run``, never under --dry-run). A dry run that finds an
-    # ``applies`` row reports the warning recovery_pending (TODO(#26): the error envelope has no
-    # warnings today).
+def check_free(
+    inv: Invocation, conn: sqlite3.Connection, p: Proposal, now: datetime | None = None
+) -> None:
+    """Steps 2 and 3 of ``accept``, ``undo`` and ``reject --dry-run``: an ``applies`` row or a
+    live lease is ``already_running``.
+
+    A dry run that finds an ``applies`` row (a crashed apply) says ``recovery_pending`` on standard
+    error before it exits (docs/interface.md, Apply recovery): the error envelope has no warnings
+    slot and ``--quiet`` does not silence it.
+    """
+    # Recovery has run before this (``run``, never under --dry-run).
     busy = conn.execute(
         "SELECT EXISTS (SELECT 1 FROM applies WHERE proposal_id = ?)", (p.id,)
     ).fetchone()[0]
-    if busy or leases.is_live_in(conn, p.id, gateway.now()):
+    if busy and inv.dry_run:
+        inv.warn("warning: recovery_pending")
+    if busy or leases.is_live_in(conn, p.id, gateway.now() if now is None else now):
         raise CliError("refused.already_running")
 
 
@@ -722,7 +731,7 @@ def run(inv: Invocation, action: str, execute: Executor) -> int:
             raise CliError("not_found")
         with db, db.read() as conn:
             p = _load(conn, ref)
-            _check_free(conn, p)
+            check_free(inv, conn, p)
             _check_state(action, p)
             state = statedir.StateDir(db.path.parent)
             try:
@@ -744,7 +753,7 @@ def run(inv: Invocation, action: str, execute: Executor) -> int:
             inv.note(note)
         with db.read() as conn:
             p = _load(conn, ref)
-            _check_free(conn, p)
+            check_free(inv, conn, p)
             _check_state(action, p)
         derived = _attempt(db, p, inv, None, lambda: derive(action, p, cfg, ctx, state, budget))
         return _confirm_and_hand_off(inv, action, execute, db, state, p, cfg, budget, derived)

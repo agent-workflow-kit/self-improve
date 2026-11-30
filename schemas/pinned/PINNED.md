@@ -9,10 +9,11 @@ the copy was taken from and what was changed.
 - Tag: v0.45.2 (the documented minimum, see the interface Overview). The fake
   `claude-session --version` prints this version.
 - Files under `claude-session/cli/`: `error.json`, `exec-dry-run.json`, `kinds.json`,
-  `outcome.json`, `resume.json`, `start.json`, `status.json`.
+  `outcome.json`, `resume.json`, `start.json`, `status.json`, `stop.json`.
 - Relaxations: none. Every file is byte-identical to the tag.
-- Not pinned yet: `stop.json` (owned by #26) and `forget.json` (owned by #28). The fake's
-  stop and forget documents follow the sibling's current schemas but are not validated here.
+- Not pinned yet: `forget.json` (owned by #28). The fake's forget document follows the
+  sibling's current schema but is not validated here. `stop.json` is pinned (issue #26) and the
+  fake's stop documents are validated against it.
 
 ### claude-session `permission-profiles.json` (fragment)
 

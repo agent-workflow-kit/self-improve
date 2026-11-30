@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import argparse
 import sqlite3
-from datetime import datetime
 
-from .. import config, gateway, idgrammar, leases, proposals, retention, store
+from .. import applyflow, config, gateway, idgrammar, proposals, retention, store
 from ..errors import CliError
 from ..proposals import Proposal
 from .base import STATE_CHANGING, Command, Invocation
@@ -32,23 +31,11 @@ def _load(conn: sqlite3.Connection, ref: str) -> Proposal:
     return found
 
 
-def _check_free(conn: sqlite3.Connection, p: Proposal, now: datetime) -> None:
-    """The dry-run twin of the compare-and-set's lease and ``applies`` conditions."""
-    # TODO(#26): recovery_pending warning on the already_running error of a dry run (the error
-    # envelope carries no warnings today; docs/interface.md Apply recovery requires it for an
-    # ``applies`` row).
-    busy = conn.execute(
-        "SELECT EXISTS (SELECT 1 FROM applies WHERE proposal_id = ?)", (p.id,)
-    ).fetchone()[0]
-    if busy or leases.is_live_in(conn, p.id, now):
-        raise CliError("refused.already_running")
-
-
 def run(inv: Invocation) -> int:
     retention.check_decision_ids(inv.decision_ids)  # exit 2 wins over an unsafe config (exit 20)
     config.load(strict=True)
     ref: str = inv.args.proposal_id
-    # TODO(#26, #32): apply and lease recovery runs here first (never under --dry-run).
+    # TODO(#32): apply and lease recovery runs here first (never under --dry-run).
     if inv.dry_run:
         db = store.open_store(read_only=True)
         if db is None:
@@ -56,7 +43,7 @@ def run(inv: Invocation) -> int:
         with db, db.read() as conn:
             p = _load(conn, ref)
             _check_state(p)
-            _check_free(conn, p, gateway.now())
+            applyflow.check_free(inv, conn, p, gateway.now())
         document = {"dry_run": True, "proposal_id": p.id, "state": p.state, "to": "rejected"}
         if inv.json:
             inv.emit(document)

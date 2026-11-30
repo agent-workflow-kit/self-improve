@@ -189,8 +189,9 @@ def test_reject_dry_run_sees_lease_and_applies(
     leases.acquire(db, "sp-aaaaaaaa")
     add_applies(db, "sp-bbbbbbbb")
     for pid in ("sp-aaaaaaaa", "sp-bbbbbbbb"):
-        code, doc, _ = cli(capsys, "reject", pid, "--dry-run")
+        code, doc, err = cli(capsys, "reject", pid, "--dry-run")
         assert code == 20 and doc["error"]["details"]["reason"] == "already_running"
+        assert ("recovery_pending" in err) == (pid == "sp-bbbbbbbb")  # only a crashed apply
 
 
 def test_reject_dry_run_creates_nothing(
@@ -841,3 +842,27 @@ def test_concurrent_prunes_never_double_count(
 
 
 _ = (os, stat)
+
+
+@pytest.mark.parametrize(("command", "state"), [("accept", "ready"), ("undo", "applied"),
+                                                ("reject", "ready")])  # fmt: skip
+@pytest.mark.parametrize("quiet", [False, True])
+def test_every_dry_run_that_finds_an_applies_row_says_recovery_pending(
+    db: store.Store, capsys: pytest.CaptureFixture[str], command: str, state: str, quiet: bool
+) -> None:
+    raw(db, "sp-bbbbbbbb", state)
+    add_applies(db, "sp-bbbbbbbb")
+    extra = ["--quiet"] if quiet else []
+    code, doc, err = cli(capsys, command, "sp-bbbbbbbb", "--dry-run", *extra)
+    assert code == 20 and doc["error"]["details"]["reason"] == "already_running"
+    assert "recovery_pending" in err  # --quiet does not silence it: the envelope has no slot
+
+
+@pytest.mark.parametrize(("command", "state"), [("accept", "ready"), ("undo", "applied")])
+def test_a_dry_run_blocked_by_a_lease_alone_prints_no_recovery_warning(
+    db: store.Store, capsys: pytest.CaptureFixture[str], command: str, state: str
+) -> None:
+    raw(db, "sp-aaaaaaaa", state)
+    leases.acquire(db, "sp-aaaaaaaa")
+    code, _doc, err = cli(capsys, command, "sp-aaaaaaaa", "--dry-run")
+    assert code == 20 and "recovery_pending" not in err

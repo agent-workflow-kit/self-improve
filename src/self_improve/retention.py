@@ -147,7 +147,7 @@ def run(db: Store, windows: Windows, actor: Actor | None, *, decision_ids: list[
             return report
         when = gateway.now()
         # Apply recovery first (local import: ``apply`` uses this module's log helper).
-        # TODO(#26, #32): recovery of drafting and edit leases runs here too.
+        # TODO(#28, #32): recovery of drafting and edit leases runs here too.
         from . import apply, statedir
 
         recovery = apply.recover(db, statedir.StateDir(db.path.parent))

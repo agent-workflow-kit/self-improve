@@ -1469,3 +1469,121 @@ def test_corrupt_candidate_json_is_not_retryable_on_output(db: store.Store) -> N
     with pytest.raises(CliError) as exc:
         proposals.to_object(proposals.get(db.conn, "sp-aaaaaaaa"))  # type: ignore[arg-type]
     _assert_permanent_corrupt(exc)
+
+
+# --- runs (issue #26) --------------------------------------------------------------------------
+
+SID = "cs-abcdefgh"
+TOKEN = "t" * 24
+
+
+def run_rows(db: store.Store) -> list[tuple[Any, ...]]:
+    return db.conn.execute(
+        "SELECT proposal_id, run_number, kind, run_token, csession_id, state, outcome, end_reason,"
+        " artifact_sha256 FROM runs ORDER BY run_number"
+    ).fetchall()
+
+
+def test_record_run_stores_the_session_and_the_open_row_together(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "drafting")
+    lease = leases.acquire(db, "sp-aaaaaaaa")
+    with db.write() as tx:
+        proposals.record_run(
+            tx, "sp-aaaaaaaa", kind="draft", run=1, run_token=TOKEN, csession_id=SID, lease=lease
+        )
+    got = db.conn.execute("SELECT csession_id, runs, state FROM proposals").fetchone()
+    assert tuple(got) == (SID, 1, "drafting")
+    assert run_rows(db) == [("sp-aaaaaaaa", 1, "draft", TOKEN, SID, "open", None, None, None)]
+
+
+def test_record_run_is_fenced_on_the_lease_and_writes_nothing_without_it(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "drafting")
+    lease = leases.acquire(db, "sp-aaaaaaaa")
+    stale = leases.Lease(
+        lease.object_id, "0" * 32, lease.holder_pid, lease.holder_start, lease.expires_at
+    )
+    with pytest.raises(CliError) as exc, db.write() as tx:
+        proposals.record_run(
+            tx, "sp-aaaaaaaa", kind="draft", run=1, run_token=TOKEN, csession_id=SID, lease=stale
+        )
+    assert reason(exc) == "already_running"
+    assert run_rows(db) == []
+    assert db.conn.execute("SELECT csession_id, runs FROM proposals").fetchone()[0] is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [{"kind": "other"}, {"run": 0}, {"run": 1001}, {"run": True}, {"csession_id": "cs-x"},
+     {"csession_id": SID + "\n"}, {"run_token": "short"}, {"run_token": "x" * 24 + "\n"}],
+)  # fmt: skip
+def test_record_run_refuses_bad_values_before_writing(db: store.Store, bad: dict[str, Any]) -> None:
+    raw(db, "sp-aaaaaaaa", "drafting")
+    lease = leases.acquire(db, "sp-aaaaaaaa")
+    args: dict[str, Any] = {"kind": "draft", "run": 1, "run_token": TOKEN, "csession_id": SID}
+    with pytest.raises(ValueError), db.write() as tx:
+        proposals.record_run(tx, "sp-aaaaaaaa", **{**args, **bad}, lease=lease)
+    assert run_rows(db) == []
+
+
+def test_a_draft_run_needs_drafting_and_an_edit_run_needs_an_open_state(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "ready")
+    lease = leases.acquire(db, "sp-aaaaaaaa")
+    with pytest.raises(CliError) as exc, db.write() as tx:
+        proposals.record_run(
+            tx, "sp-aaaaaaaa", kind="draft", run=1, run_token=TOKEN, csession_id=SID, lease=lease
+        )
+    assert reason(exc) == "not_ready"
+    db.conn.execute("UPDATE proposals SET csession_id = ?, runs = 1", (SID,))
+    with db.write() as tx:
+        proposals.record_run(
+            tx, "sp-aaaaaaaa", kind="edit", run=2, run_token=TOKEN, csession_id=SID, lease=lease
+        )
+    assert db.conn.execute("SELECT runs FROM proposals").fetchone()[0] == 2
+    other = "cs-bcdefghi"
+    with pytest.raises(ValueError), db.write() as tx:
+        proposals.record_run(
+            tx, "sp-aaaaaaaa", kind="edit", run=3, run_token=TOKEN, csession_id=other, lease=lease
+        )
+
+
+def test_a_run_is_recorded_once(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "drafting")
+    lease = leases.acquire(db, "sp-aaaaaaaa")
+    args: dict[str, Any] = {"kind": "draft", "run": 1, "run_token": TOKEN, "csession_id": SID}
+    with db.write() as tx:
+        proposals.record_run(tx, "sp-aaaaaaaa", **args, lease=lease)
+    with pytest.raises(ValueError), db.write() as tx:
+        proposals.record_run(tx, "sp-aaaaaaaa", **args, lease=lease)
+
+
+def test_close_run_closes_only_an_open_row_with_closed_names(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "drafting")
+    lease = leases.acquire(db, "sp-aaaaaaaa")
+    with db.write() as tx:
+        proposals.record_run(
+            tx, "sp-aaaaaaaa", kind="draft", run=1, run_token=TOKEN, csession_id=SID, lease=lease
+        )
+        proposals.close_run(tx, "sp-aaaaaaaa", 1, state="exited", outcome="done",
+                            end_reason="normal", artifact_sha256="a" * 64)  # fmt: skip
+        proposals.close_run(tx, "sp-aaaaaaaa", 1, state="killed", outcome="killed",
+                            end_reason="stopped")  # fmt: skip
+    assert run_rows(db)[0][5:] == ("exited", "done", "normal", "a" * 64)
+    with pytest.raises(ValueError), db.write() as tx:
+        proposals.close_run(tx, "sp-aaaaaaaa", 1, state="exited", outcome="done",
+                            end_reason="normal", artifact_sha256="nope")  # fmt: skip
+
+
+def test_unrecord_run_takes_an_edit_run_back(db: store.Store) -> None:
+    raw(db, "sp-aaaaaaaa", "ready")
+    db.conn.execute("UPDATE proposals SET csession_id = ?, runs = 1", (SID,))
+    lease = leases.acquire(db, "sp-aaaaaaaa")
+    with db.write() as tx:
+        proposals.record_run(
+            tx, "sp-aaaaaaaa", kind="edit", run=2, run_token=TOKEN, csession_id=SID, lease=lease
+        )
+    with db.write() as tx:
+        proposals.unrecord_run(tx, "sp-aaaaaaaa", 2, lease=lease)
+    assert db.conn.execute("SELECT runs FROM proposals").fetchone()[0] == 1
+    assert run_rows(db) == []
+    with pytest.raises(ValueError), db.write() as tx:
+        proposals.unrecord_run(tx, "sp-aaaaaaaa", 1, lease=lease)

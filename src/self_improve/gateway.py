@@ -26,7 +26,7 @@ import subprocess
 import sys
 import termios
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -96,6 +96,8 @@ def run(
     grace: float = DEFAULT_GRACE,
     cwd: str | None = None,
     env: dict[str, str] | None = None,
+    tick: Callable[[], None] | None = None,
+    tick_seconds: float = 30.0,
 ) -> CallResult:
     """Run ``argv`` without a shell, in its own process group, and capture bounded output.
 
@@ -118,11 +120,17 @@ def run(
     - A clean exit is final: background descendants that outlive a clean call are not killed
       (only a timeout, the output cap or an exception kill the group). ``env=None`` inherits
       this process's environment, so callers pass an explicit minimal ``env``.
+    - ``tick`` (optional) is called in the calling thread about every ``tick_seconds`` while the
+      child runs (a lease renewal during a long call). An exception from it is an exception after
+      spawn: the group is killed and reaped and the exception propagates.
     """
     if not argv or not all(isinstance(a, str) for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
     _check_seconds("timeout", timeout)
     _check_seconds("grace", grace)
+    _check_seconds("tick_seconds", tick_seconds)
+    if tick is not None and tick_seconds <= 0:
+        raise ValueError("tick_seconds must be positive")
     try:
         stdin_bytes = None if stdin is None else stdin.encode("utf-8")
         proc = subprocess.Popen(
@@ -141,13 +149,20 @@ def run(
         return _not_started(argv, f"{type(exc).__name__}: {reason}")
     out: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
     deadline = time.monotonic() + timeout
+    last_tick = time.monotonic()
+
+    def pump_tick() -> None:
+        nonlocal last_tick
+        assert tick is not None
+        tick()
+        last_tick = time.monotonic()
+
+    pump_tick_or_none = None if tick is None else pump_tick
+
     try:
-        state = _pump(proc, stdin_bytes, out, max_output, deadline)
+        state = _pump(proc, stdin_bytes, out, max_output, deadline, pump_tick_or_none, tick_seconds)
         if state == "done":
-            try:
-                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                state = "timeout"
+            state = _wait_ticking(proc, deadline, pump_tick_or_none, tick_seconds, last_tick)
         if state == "timeout" and _leader_state(proc.pid, proc) != "running":
             state = "done"  # the child exited as the deadline passed: not a timeout
             _pump(proc, None, out, max_output, time.monotonic() + DRAIN_SECONDS)
@@ -175,6 +190,32 @@ def run(
     )
 
 
+def _wait_ticking(
+    proc: subprocess.Popen[bytes],
+    deadline: float,
+    tick: Callable[[], None] | None,
+    tick_seconds: float,
+    last_tick: float,
+) -> str:
+    """Wait for the child after both pipes hit EOF: ``done`` or ``timeout``. ``tick`` still runs
+    every ``tick_seconds`` (a child may close its pipes and keep running)."""
+    next_tick = last_tick + tick_seconds  # the pump's last tick, not a fresh interval
+    while True:
+        now = time.monotonic()
+        remaining = max(0.0, deadline - now)
+        wait = remaining if tick is None else min(remaining, max(0.0, next_tick - now))
+        try:
+            proc.wait(timeout=wait)
+            return "done"
+        except subprocess.TimeoutExpired:
+            pass
+        if time.monotonic() >= deadline:
+            return "timeout"
+        if tick is not None and time.monotonic() >= next_tick:
+            tick()
+            next_tick = time.monotonic() + tick_seconds
+
+
 def _not_started(argv: list[str], error: str) -> CallResult:
     return CallResult(tuple(argv), None, "", "", error=error)
 
@@ -185,6 +226,8 @@ def _pump(
     out: dict[str, bytearray],
     max_output: int,
     deadline: float,
+    tick: Callable[[], None] | None = None,
+    tick_seconds: float = 30.0,
 ) -> str:
     """Feed stdin and read both streams until EOF; return done, timeout or truncated."""
     sel = selectors.DefaultSelector()
@@ -199,12 +242,19 @@ def _pump(
         if stream is not None and not stream.closed:
             os.set_blocking(stream.fileno(), False)
             sel.register(stream, selectors.EVENT_READ, name)
+    next_tick = time.monotonic() + tick_seconds
     try:
         while sel.get_map():
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 return "timeout"
-            for key, _ in sel.select(remaining):
+            if tick is not None and now >= next_tick:
+                tick()
+                next_tick = time.monotonic() + tick_seconds
+                continue
+            wait = remaining if tick is None else min(remaining, max(0.0, next_tick - now))
+            for key, _ in sel.select(wait):
                 if key.data == "stdin":
                     try:
                         sent = os.write(key.fd, pending[:_CHUNK])
@@ -249,17 +299,21 @@ def _kill_group(proc: subprocess.Popen[bytes], grace: float) -> None:
         return  # reaped elsewhere: the group id may belong to someone else now
     _signal_group(pgid, signal.SIGTERM)
     end = time.monotonic() + grace
-    if hasattr(os, "waitid"):
-        state = _leader_state(pgid, proc)
-        while time.monotonic() < end and state == "running":
-            time.sleep(0.01)
+    reaped = False
+    try:
+        if hasattr(os, "waitid"):
             state = _leader_state(pgid, proc)
-        if state == "reaped":
-            return
-    else:
-        while (left := end - time.monotonic()) > 0:
-            time.sleep(min(0.01, left))
-    _signal_group(pgid, signal.SIGKILL)
+            while time.monotonic() < end and state == "running":
+                time.sleep(0.01)
+                state = _leader_state(pgid, proc)
+            reaped = state == "reaped"
+        else:
+            while (left := end - time.monotonic()) > 0:
+                time.sleep(min(0.01, left))
+    finally:
+        # a signal during the wait must still end the group (the leader is not reaped here)
+        if not reaped:
+            _signal_group(pgid, signal.SIGKILL)
 
 
 def _signal_group(pgid: int, sig: signal.Signals) -> None:

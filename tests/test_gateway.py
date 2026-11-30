@@ -232,6 +232,43 @@ def test_an_exception_after_spawn_kills_the_group_and_propagates(
             os.kill(seen[0], signal.SIGKILL)
 
 
+def test_tick_runs_while_the_child_runs_and_stops_with_it() -> None:
+    ticks: list[int] = []
+    code = "import time; time.sleep(0.6)"
+    r = gateway.run(py(code), timeout=30, tick=lambda: ticks.append(1), tick_seconds=0.1)
+    assert r.ok and 2 <= len(ticks) <= 12
+
+
+def test_tick_is_not_called_when_it_is_not_given_or_the_child_is_quick() -> None:
+    ticks: list[int] = []
+    assert gateway.run(py("pass"), timeout=30, tick=lambda: ticks.append(1), tick_seconds=30).ok
+    assert ticks == []
+
+
+def test_a_tick_that_raises_leaves_no_child_behind(tmp_path: Path) -> None:
+    marker = tmp_path / "pid"
+    code = f"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(120)"
+
+    def tick() -> None:
+        if marker.exists() and marker.read_text():
+            raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError):
+        gateway.run(py(code), timeout=60, grace=0.2, tick=tick, tick_seconds=0.1)
+    pid = int(marker.read_text())
+    try:
+        assert pid_dead(pid), "the child leaked after the tick raised"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("nan"), float("inf"), True])
+def test_a_bad_tick_interval_is_a_programmer_error(bad: object) -> None:
+    with pytest.raises(ValueError):
+        gateway.run(py("pass"), timeout=5, tick=lambda: None, tick_seconds=bad)  # type: ignore[arg-type]
+
+
 MEMBER = """
 import signal, subprocess, sys
 child = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"
@@ -539,3 +576,68 @@ def test_file_lock_created_under_a_restrictive_umask_is_0600(tmp_path: Path) -> 
     assert lock.stat().st_mode & 0o777 == 0o600
     with gateway.file_lock(lock, timeout=1.0):  # reusable
         pass
+
+
+def test_a_child_that_closes_its_pipes_and_keeps_running_still_gets_ticks() -> None:
+    ticks: list[int] = []
+    code = "import os, time; os.close(1); os.close(2); time.sleep(0.8)"
+    r = gateway.run(py(code), timeout=30, tick=lambda: ticks.append(1), tick_seconds=0.1)
+    assert r.ok and len(ticks) >= 2
+
+
+def test_a_tick_that_raises_after_the_pipes_closed_kills_the_group(tmp_path: Path) -> None:
+    marker = tmp_path / "pid"
+    code = (
+        f"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); "
+        "os.close(1); os.close(2); time.sleep(120)"
+    )
+
+    def tick() -> None:
+        if marker.exists() and marker.read_text():
+            raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError):
+        gateway.run(py(code), timeout=60, grace=0.2, tick=tick, tick_seconds=0.1)
+    pid = int(marker.read_text())
+    try:
+        assert pid_dead(pid), "the child leaked after the tick raised"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_second_signal_during_the_grace_wait_still_kills_the_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent: list[int] = []
+    real = gateway._signal_group
+    code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"
+    proc = subprocess.Popen(py(code), start_new_session=True)
+    try:
+        time.sleep(0.5)  # let the child install its handler
+        with monkeypatch.context() as m:
+            m.setattr(
+                gateway, "_signal_group", lambda pgid, sig: (sent.append(sig), real(pgid, sig))
+            )
+
+            def interrupted(_s: float) -> None:
+                raise KeyboardInterrupt
+
+            m.setattr(gateway.time, "sleep", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                gateway._kill_group(proc, 5.0)
+        assert sent == [signal.SIGTERM, signal.SIGKILL]
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_the_first_tick_after_the_pipes_close_is_not_delayed_a_whole_interval() -> None:
+    stamps: list[float] = []
+    code = "import os, time; time.sleep(0.9); os.close(1); os.close(2); time.sleep(1.0)"
+    r = gateway.run(
+        py(code), timeout=30, tick=lambda: stamps.append(time.monotonic()), tick_seconds=0.5
+    )
+    assert r.ok
+    gaps = [b - a for a, b in zip(stamps, stamps[1:], strict=False)]
+    assert gaps and max(gaps) < 0.8  # an interval is 0.5; ~2x would be ~1.0

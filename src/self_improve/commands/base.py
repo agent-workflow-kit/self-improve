@@ -54,6 +54,11 @@ class Invocation:
         """Print result text on standard output."""
         print(text, file=sys.stdout)
 
+    def warn(self, text: str) -> None:
+        """A warning on standard error that ``--quiet`` does not silence (for the errors whose
+        envelope has no ``warnings`` slot, e.g. ``recovery_pending`` of a dry run)."""
+        print(text, file=sys.stderr)
+
     def note(self, text: str) -> None:
         """Print progress or diagnostics on standard error (silenced by ``--quiet``)."""
         if not self.quiet:

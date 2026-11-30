@@ -829,6 +829,7 @@ class Plan:
     permission_profile: str | None
     repo: str | None
     cwd: str
+    run: int
     sandbox_mode: str
     sandbox_lowered: bool
     origins: dict[str, str]
@@ -861,6 +862,8 @@ def parse_plan(document: object) -> Plan:
     _need(fail is None or _TOKEN_RE.fullmatch(fail) is not None)
     cwd = _str(_get(document, "cwd"))
     assert cwd is not None
+    run = _get(document, "run")
+    _need(isinstance(run, int) and not isinstance(run, bool) and run >= 1)
     mode = _str(_get(document, "mode"))
     sandbox_mode = _str(_get(_get(document, "sandbox"), "mode"))
     mcp = _str(_get(profile, "mcp"))
@@ -873,6 +876,7 @@ def parse_plan(document: object) -> Plan:
         permission_profile=_str(_get(document, "permission_profile"), null=True),
         repo=_str(_get(document, "repo"), null=True),
         cwd=cwd,
+        run=run,
         sandbox_mode=sandbox_mode,
         sandbox_lowered=_bool(_get(document, "sandbox_lowered")),
         origins=dict(origins),
@@ -910,11 +914,20 @@ def _origins_ok(origins: dict[str, str], resume: bool) -> bool:
 
 
 def settings_ok(
-    plan: Plan, launch: Launch, *, resume: bool, csession_dir: str | None = None
+    plan: Plan,
+    launch: Launch,
+    *,
+    resume: bool,
+    csession_dir: str | None = None,
+    run: int | None = None,
 ) -> bool:
-    """The ``ok`` expression of docs/interface.md (Draft launch item 2), clause by clause."""
-    if resume and csession_dir is None:
-        raise ValueError("a resume check needs csession_dir")
+    """The ``ok`` expression of docs/interface.md (Draft launch item 2), clause by clause.
+
+    A resume check also needs ``run``: the run number this tool recorded (``runs + 1``); a plan
+    for another run number fails closed.
+    """
+    if resume and (csession_dir is None or run is None):
+        raise ValueError("a resume check needs csession_dir and run")
     return (
         # plan.tools is post-denial: claude-session drops denied names, so a draft.tools name the
         # profile denies never matches here (propose and validate refuse such a name up front,
@@ -941,6 +954,7 @@ def settings_ok(
             not resume
             or (
                 csession_dir is not None
+                and plan.run == run
                 and os.path.realpath(plan.cwd)
                 == os.path.realpath(os.path.join(csession_dir, "work"))
             )
@@ -963,6 +977,7 @@ def check_plan(
     *,
     resume: bool,
     csession_dir: str | None = None,
+    run: int | None = None,
 ) -> LaunchPlan:
     """The decision table of item 2 on one finished dry run (exit code and printed document)."""
     if returncode not in (0, 12, 20):
@@ -987,7 +1002,7 @@ def check_plan(
         raise _failed("claude_session_error")
     if plan.would_fail is not None:
         raise _failed("launch_settings_mismatch", end_reason=plan.would_fail)
-    if not settings_ok(plan, launch, resume=resume, csession_dir=csession_dir):
+    if not settings_ok(plan, launch, resume=resume, csession_dir=csession_dir, run=run):
         raise _failed("launch_settings_mismatch")
     return LaunchPlan(plan.cwd)
 
@@ -1058,14 +1073,17 @@ class LaunchGate:
             raise self._start
         return self._start
 
-    def resume_plan(self, csession_id: str, csession_dir: str) -> LaunchPlan:
+    def resume_plan(self, csession_id: str, csession_dir: str, run: int) -> LaunchPlan:
         """The resume check of an ``edit`` (``claude-session resume <id> --dry-run --json`` with
-        the full flag set; exit 10 is ``session_gone``)."""
+        the full flag set; exit 10 is ``session_gone``). ``run`` is the run number this tool will
+        record (``runs + 1``): a plan for another number is ``launch_settings_mismatch``."""
         if _SESSION_ID_RE.fullmatch(csession_id) is None:
             raise ValueError("csession_id must be a claude-session id")
-        return self._run(csession_id, csession_dir)
+        return self._run(csession_id, csession_dir, run)
 
-    def _run(self, csession_id: str | None, csession_dir: str | None) -> LaunchPlan:
+    def _run(
+        self, csession_id: str | None, csession_dir: str | None, run: int | None = None
+    ) -> LaunchPlan:
         resume = csession_id is not None
         try:
             placeholders = _Placeholders(self.state, ("prompt.md", *DEFAULT_INPUTS))
@@ -1095,11 +1113,16 @@ class LaunchGate:
         if resume and result.returncode == 10:
             raise CliError("refused.session_gone")
         return check_plan(
-            result.returncode, result.stdout, self.launch, resume=resume, csession_dir=csession_dir
+            result.returncode,
+            result.stdout,
+            self.launch,
+            resume=resume,
+            csession_dir=csession_dir,
+            run=run,
         )
 
 
 # --- extension point --------------------------------------------------------------------------
 # Staging of request.json, the target, the context files and the prompt file: ``staging.py`` and
 # ``prompt.py`` (issue #25); they build their flags through ``launch_flags`` above.
-# TODO(#26): start, adopt and collect (reuses launch_flags and LaunchGate.start_plan).
+# Start, adopt and collect (issue #26): ``session.py`` (reuses launch_flags and the gate).
