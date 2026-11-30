@@ -32,7 +32,8 @@ Recovery of a leftover session by the stored id and run is ``recovery.py``; the 
 --purge`` is ``sessioncleanup.py`` (``forget_session`` is the one call).
 The ``pre-draft`` hook, ``--again`` promotion (inside ``proposals.transition``) and the
 ``post-attention`` hook-point are the hand-off's (``commands.cmd_propose``), around ``draft_step``.
-TODO(#37): the scan deadline (pass a ``Launch`` with the shorter timeout).
+``scan`` passes a ``Launch`` with the shorter timeout (``min(draft.timeout, time left)``) and a
+``tick`` that renews its own lease with every heartbeat (issue #37).
 ``edit`` (``revise.revise_step``) calls ``run_session`` with ``kind="edit"`` and stores the result.
 """
 
@@ -192,12 +193,16 @@ def map_outcome(outcome: csdocs.Outcome, proposal_id: str) -> Failure | None:
 class _Heartbeat:
     """Renews the lease from inside a waiting call (``gateway.run(tick=...)``)."""
 
-    def __init__(self, db: Store, lease: leases.Lease) -> None:
-        self.db, self.lease = db, lease
+    def __init__(
+        self, db: Store, lease: leases.Lease, outer: Callable[[], None] | None = None
+    ) -> None:
+        self.db, self.lease, self.outer = db, lease, outer
 
     def __call__(self) -> None:
         if leases.renew(self.db, self.lease) is None:
             raise LeaseLost
+        if self.outer is not None:
+            self.outer()  # the caller's own lease (``scan``'s); raises ``LeaseLost``
 
 
 def _call(
@@ -339,6 +344,8 @@ class Job:
     csession_id: str | None = None
     csession_dir: str | None = None
     """An edit's stored session: both are needed for ``kind="edit"``."""
+    tick: Callable[[], None] | None = None
+    """Renews an outer lease (``scan``'s) with every heartbeat; raises ``LeaseLost``."""
 
     @property
     def proposal_id(self) -> str:
@@ -579,7 +586,7 @@ def run_session(job: Job) -> Collected:
     """
     if job.kind == "edit" and (job.csession_id is None or job.csession_dir is None):
         raise ValueError("an edit run needs the stored session")
-    heartbeat = _Heartbeat(job.db, job.lease)
+    heartbeat = _Heartbeat(job.db, job.lease, job.tick)
     progress = _Progress()
     try:
         return _run(job, heartbeat, progress)
@@ -915,7 +922,7 @@ def draft_step(prepared: prepare.Prepared) -> None:
         staged.write_prompt("draft", candidate=prepared.candidate)
         job = Job(
             prepared.db, prepared.lease, prepared.launch, prepared.gate, staged, "draft",
-            prepared.labels,
+            prepared.labels, tick=prepared.tick,
         )  # fmt: skip
         try:
             collected = run_session(job)

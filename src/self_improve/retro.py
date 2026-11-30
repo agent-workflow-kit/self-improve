@@ -465,3 +465,78 @@ def read_candidate(
     if snapshot is None:
         raise CliError("not_found", retro_id=retro_id, candidate_id=candidate_id)
     return Candidate(retro_id, retro.key, candidate_id, snapshot)
+
+
+# --- scan's reads -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Listed:
+    """The used fields of one ``retro list`` row (``scan`` decides supersession from them)."""
+
+    id: str
+    superseded: bool
+
+
+def list_done() -> tuple[list[Listed], bool]:
+    """``retro list --state done --limit 1000 --json`` for ``scan``: ``(rows, truncated)``, oldest
+    first. The pinned document lists newest first, so the rows are reversed. A row that does not
+    match the pinned shape (id, state, key, superseded) is ignored, so one bad row cannot stop the
+    others; a document without ``retros`` and ``truncated`` is ``session_audit_error``. A repeated
+    id keeps its first row.
+    """
+    listed = _call(
+        ["retro", "list", "--state", "done", "--limit", str(LIST_LIMIT), "--json"],
+        timeout=CALL_TIMEOUT,
+        max_bytes=LIST_MAX_BYTES,
+    )
+    if listed.timed_out or listed.truncated or listed.returncode != 0:
+        raise _failed("session_audit_error")
+    try:
+        document = _document(listed, max_bytes=LIST_MAX_BYTES)
+        items = _array(_field(document, "retros"), 0, LIST_LIMIT)
+        truncated = _field(document, "truncated")
+        _need(isinstance(truncated, bool))
+    except _Mismatch:
+        raise _failed("session_audit_error") from None
+    rows: list[Listed] = []
+    seen: set[str] = set()
+    for item in items:
+        try:
+            _need(isinstance(item, dict))
+            state = _field(item, "state")
+            _need(isinstance(state, str) and state == "done")
+            _matching(_field(item, "key"), _SHA256)
+            superseded = _field(item, "superseded")
+            _need(isinstance(superseded, bool))
+            retro_id = _matching(_field(item, "id"), idgrammar.RETRO_ID_RE)
+        except _Mismatch:
+            continue
+        if retro_id in seen:
+            continue
+        seen.add(retro_id)
+        rows.append(Listed(retro_id, superseded))
+    rows.reverse()
+    return rows, truncated
+
+
+def show_done(retro_id: str) -> Retro:
+    """``retro show`` alone, for ``scan`` (the list row already decided supersession).
+
+    Exit 10 ``not_found`` for an unknown or deleted retro, ``retro_not_done`` for one that is not
+    ``done`` any more, ``session_audit_error`` for every other failure.
+    """
+    if idgrammar.RETRO_ID_RE.fullmatch(retro_id) is None:
+        raise ValueError("retro_id must be a full session-audit retro id")
+    shown = _call(
+        ["retro", "show", retro_id, "--json"], timeout=CALL_TIMEOUT, max_bytes=SHOW_MAX_BYTES
+    )
+    _check_exit(shown, retro_id=retro_id, unknown_is_not_found=True)
+    try:
+        found = _parse_show(_document(shown, max_bytes=SHOW_MAX_BYTES))
+        _need(found.id == retro_id)
+    except _Mismatch:
+        raise _failed("session_audit_error") from None
+    if found.state != "done":
+        raise _not_done(retro_id)
+    return found
