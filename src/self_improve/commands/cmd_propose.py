@@ -1,15 +1,49 @@
-"""``propose``: draft proposals for one retro's candidates."""
+"""``propose``: draft proposals for one retro's candidates, up to the model step.
+
+``docs/interface.md`` (propose, Order of checks) is normative. This module runs steps 1 to 10
+for every selected candidate: flags and config, versions, the retro and the candidate, the dedupe
+lookup, target resolution, the target checks, the secret screen, context files, the launch plan
+check and the one transaction that inserts the row, reserves the slot and takes the lease. It
+stores ``unresolved`` and ``refused`` rows itself (no model runs for them) and hands a
+``drafting`` row to ``model_step`` (steps 11 to 14, issues #25, #26 and #29).
+
+Fail closed: a target or an explicit context file with a secret, outside its tier or failing a
+check is refused before any session starts; an explicit context failure exits 20 before any row
+exists. Nothing the retro, a hint or a file contains is echoed: output carries ids, closed
+words, and paths escaped through ``render``.
+"""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+from dataclasses import dataclass, field
 from typing import Any
 
-from .. import idgrammar
+from .. import (
+    config,
+    draft,
+    gateway,
+    idgrammar,
+    leases,
+    parse,
+    prepare,
+    proposals,
+    render,
+    resolve,
+    retention,
+    retro,
+    statedir,
+    store,
+    targets,
+)
 from ..errors import CliError, usage
-from .base import STATE_CHANGING, Command, not_implemented
+from .base import STATE_CHANGING, Command, Invocation
 
-MAX_CONTEXT_FILES = 4
+MAX_CONTEXT_FILES = prepare.MAX_CONTEXT_FILES
+MAX_USER_LABELS = 60
+"""A proposal holds at most 64 labels; four are the tool's own."""
+SYSTEM_LABELS = ("owner=self-improve", "kind=improve")
 
 
 def configure(parser: argparse.ArgumentParser, _common: argparse.ArgumentParser) -> None:
@@ -49,7 +83,508 @@ def check(args: argparse.Namespace) -> None:
 
 def error_document(error: CliError) -> dict[str, Any]:
     """``propose --json`` prints its result object even on a non-zero exit."""
+    result = getattr(error, "propose_result", None)
+    if isinstance(result, dict):
+        return result
     return {"proposals": [], "skipped": [], "warnings": [], "error": error.body()}
+
+
+# --- the model step (a seam) ------------------------------------------------------------------
+
+
+def _model_step_missing(prepared: prepare.Prepared) -> None:
+    """Stands in until the drafting stage lands: the row fails closed, nothing is started.
+
+    TODO(#25): stage ``request.json``, the target and the context files, and the prompt file.
+    TODO(#26): start, adopt and collect the session (reuses ``prepared.gate``).
+    TODO(#29): the ``pre-draft`` hook, artifact validation, ``--again`` promotion and the
+    ``post-attention`` hook; this function is replaced by the real step.
+    """
+    with prepared.db.write() as tx:
+        proposals.transition(
+            tx, prepared.row.id, "draft_failed", lease=prepared.lease, reason="session_not_started"
+        )
+    leases.release(prepared.db, prepared.lease)
+    raise CliError(
+        "failed.session_not_started", "The drafting step is not available in this version."
+    )
+
+
+model_step: prepare.ModelStep = _model_step_missing
+"""The hand-off; tests and the drafting stage replace it."""
+
+
+def check_draft_tools(cfg: config.Config) -> None:
+    """Refuse a ``draft.tools`` name the permission profile denies (``config_invalid``).
+
+    TODO(#8): call ``validatechecks.denied_tools`` once ``validate`` lands. Until then the launch
+    plan check fails closed on such a name (``launch_settings_mismatch``, exit 12, no row).
+    """
+    del cfg
+
+
+# --- one call ---------------------------------------------------------------------------------
+
+
+class _Launch:
+    """Skill preflight, profile read and launch plan check: run once per call, failure included."""
+
+    def __init__(self, cfg: config.Config, skill: str, model: str | None) -> None:
+        self.cfg, self.skill, self.model = cfg, skill, model
+        self._result: tuple[draft.Launch, draft.LaunchGate] | CliError | None = None
+
+    def ready(self) -> tuple[draft.Launch, draft.LaunchGate]:
+        if self._result is None:
+            try:
+                pre = draft.skill_preflight(self.cfg, self.skill)
+                profile = draft.read_profile(
+                    draft.profile_path(self.cfg, pre), bundled=pre.bundled
+                )
+                launch = draft.launch_of(self.cfg, pre, profile, model=self.model)
+                gate = draft.LaunchGate(launch, statedir.ensure_state_dir())
+                gate.start_plan()
+                self._result = (launch, gate)
+            except CliError as exc:
+                self._result = exc
+        if isinstance(self._result, CliError):
+            raise self._result
+        return self._result
+
+
+@dataclass
+class Call:
+    args: argparse.Namespace
+    cfg: config.Config
+    tctx: resolve.TargetContext
+    screen: prepare.Screen
+    db: store.Store | None
+    retro: retro.Retro
+    flag_path: str | None
+    context_paths: tuple[str, ...]
+    explicit: tuple[prepare.ContextFile, ...]
+    labels: list[str]
+    launch: _Launch
+    budget: parse.ParseBudget
+    inv: Invocation
+    dry_run: bool
+
+
+@dataclass
+class Outcome:
+    candidate_id: str
+    action: str = "existing"
+    """``draft``, ``unresolved``, ``refused`` or ``existing`` (the dry-run vocabulary)."""
+    row: proposals.Proposal | None = None
+    error: CliError | None = None
+    target_path: str | None = None
+    tier: str | None = None
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass
+class Result:
+    outcomes: list[Outcome] = field(default_factory=list)
+    skipped: list[dict[str, str]] = field(default_factory=list)
+
+
+def _normalize(args: argparse.Namespace, home: str) -> tuple[str | None, tuple[str, ...]]:
+    cwd = gateway.cwd()
+    flag = (
+        None
+        if args.target is None
+        else targets.normalize_target(args.target, home=home, cwd=cwd, field="--target")
+    )
+    paths = tuple(
+        targets.normalize_target(p, home=home, cwd=cwd, field="--context-file")
+        for p in args.context_file
+    )
+    if len(set(paths)) != len(paths):
+        raise usage("--context-file", "A context file was given twice.")
+    if flag is not None and flag in paths:
+        raise usage("--context-file", "The target cannot also be a context file.")
+    return flag, paths
+
+
+def _labels(args: argparse.Namespace) -> list[str]:
+    if len(args.label) > MAX_USER_LABELS:
+        raise usage("--label", "Too many --label flags.")
+    return list(args.label)
+
+
+def _system_labels(retro_id: str, candidate_id: str) -> list[str]:
+    return [f"retro={retro_id}", f"candidate={candidate_id}", *SYSTEM_LABELS]
+
+
+def _select(args: argparse.Namespace, found: retro.Retro) -> list[str]:
+    if not args.all:
+        return list(args.candidate)
+    ids: list[str] = []
+    for item in found.candidates:
+        cid = item["id"]
+        if not isinstance(cid, str) or idgrammar.CANDIDATE_RE.fullmatch(cid) is None:
+            raise CliError("failed.session_audit_error")
+        ids.append(cid)
+    if len(ids) > retro.CANDIDATES_MAX:
+        raise CliError("failed.session_audit_error")
+    if not ids:
+        raise CliError("nothing_to_do.no_candidates")
+    return sorted(ids, key=lambda c: int(c[1:]))
+
+
+def _prior_source(call: Call, candidate_id: str, path: str) -> str | None:
+    """The ``source`` of the newest row of this candidate for ``path`` (an ``--again`` reuse)."""
+    if call.db is None:
+        return None
+    with call.db.read() as conn:
+        row = conn.execute(
+            "SELECT source FROM proposals WHERE retro_id = ? AND candidate_id = ? AND "
+            "target_path = ? ORDER BY created_at DESC, id DESC LIMIT 1",
+            (call.retro.id, candidate_id, path),
+        ).fetchone()
+    return None if row is None else row[0]
+
+
+def _opener(
+    call: Call,
+    snapshot: dict[str, Any],
+    path: str,
+    resolved_path: str | None,
+    candidate_id: str,
+) -> tuple[str, Any]:
+    """``(source, opener)`` for the target ``path`` the lookup chose."""
+    tctx = call.tctx
+    if call.flag_path is not None and path == call.flag_path:
+        return "flag", lambda: resolve.resolve_flag(tctx, path)
+    if resolved_path is not None and path == resolved_path:
+
+        def through_config() -> resolve.Resolved:
+            found = resolve.resolve_hint(tctx, snapshot["target_class"], snapshot["target_hint"])
+            if isinstance(found, resolve.Unresolved):
+                raise prepare.refused_error("missing")
+            return found
+
+        return "config", through_config
+    prior = _prior_source(call, candidate_id, path)
+    if prior == "config":
+        # The entry that named this file no longer names it: refuse rather than widen.
+        def unconfigured() -> resolve.Resolved:
+            raise prepare.refused_error(resolve.UNCONFIGURED_RULE)
+
+        return "config", unconfigured
+    return ("resolve" if prior == "resolve" else "flag"), lambda: resolve.resolve_flag(tctx, path)
+
+
+def _lookup(
+    call: Call, candidate_id: str, target: str | None, resolved: str | None
+) -> proposals.Decision:
+    if call.db is None:  # --dry-run before the store exists: nothing to find
+        return proposals.Decision(
+            "create", target=target if target is not None else resolved, again=call.args.again
+        )
+    return proposals.lookup(
+        call.db,
+        call.retro.id,
+        candidate_id,
+        target=target,
+        resolved=resolved,
+        again=call.args.again,
+    )
+
+
+def _log(call: Call, row: proposals.Proposal) -> None:
+    if not retention.log_entered(row, call.inv.actor, call.inv.decision_ids):
+        call.inv.note("warning: the log record could not be written")
+
+
+def _candidate(call: Call, candidate_id: str) -> Outcome:
+    """Steps 4 to 10 for one candidate. Raises ``CliError`` for the candidate's failure."""
+    snapshot = call.retro.snapshot(candidate_id)
+    if snapshot is None:
+        raise CliError("not_found", retro_id=call.retro.id, candidate_id=candidate_id)
+    matched = resolve.match_hint(call.tctx, snapshot["target_class"], snapshot["target_hint"])
+    resolved_path = None if isinstance(matched, resolve.Unresolved) else matched[1]
+    # Step 5: the dedupe lookup (a live drafting match is already_running; another is returned).
+    decision = _lookup(call, candidate_id, call.flag_path, resolved_path)
+    if decision.kind == "existing":
+        assert decision.proposal is not None
+        return _existing(decision.proposal)
+    path = decision.target
+    info: proposals.TargetInfo | None = None
+    refusal: CliError | None = None
+    opened: resolve.Resolved | None = None
+    context: tuple[prepare.ContextFile, ...] = ()
+    warnings: tuple[str, ...] = ()
+    if path is not None:
+        # Steps 6 and 7: the checks, the tier, the secret screen, the bytes read once.
+        source, opener = _opener(call, snapshot, path, resolved_path, candidate_id)
+        try:
+            opened = prepare.checked_target(call.tctx, opener, call.screen)
+        except CliError as exc:
+            if not prepare.is_refusal(exc):
+                raise
+            refusal = exc
+        if refusal is not None:
+            info = proposals.TargetInfo(
+                path,
+                "refused",
+                source,  # type: ignore[arg-type]
+                context_paths=call.context_paths,
+                refused_reason=str(refusal.details["reason"]),
+                refusal=prepare.refusal_object(refusal),
+            )
+        else:
+            assert opened is not None
+            info = proposals.TargetInfo(
+                path,
+                opened.tier,  # type: ignore[arg-type]
+                source,  # type: ignore[arg-type]
+                sha256=opened.opened.identity.sha256,
+                size=opened.opened.identity.size,
+                context_paths=call.context_paths,
+            )
+            auto, warnings = prepare.automatic_context(
+                call.tctx, call.screen, opened.path, call.explicit
+            )
+            context = (*call.explicit, *auto)
+    drafts = info is not None and refusal is None
+    if call.dry_run:
+        if drafts:
+            call.launch.ready()  # step 8
+        action = "draft" if drafts else ("refused" if refusal is not None else "unresolved")
+        return Outcome(
+            candidate_id,
+            action,
+            target_path=None if info is None else info.path,
+            tier=None if info is None else info.tier,
+            warnings=warnings,
+        )
+    launch = gate = None
+    if drafts:
+        launch, gate = call.launch.ready()  # step 8 (once per call, failure included)
+    # Step 10: one transaction: re-check, slot, insert, lease.
+    assert call.db is not None
+    made = proposals.propose(
+        call.db,
+        retro_id=call.retro.id,
+        retro_key=call.retro.key,
+        candidate_id=candidate_id,
+        candidate=snapshot,
+        target=call.flag_path,
+        resolved=resolved_path,
+        info=info,
+        again=call.args.again,
+        labels=[*_system_labels(call.retro.id, candidate_id), *call.labels],
+        slot=proposals.SlotPolicy("manual", call.cfg.get("limits.drafts_per_day")),
+    )
+    row = made.proposal
+    if made.kind == "existing":
+        return _existing(row)
+    _log(call, row)
+    if row.state != "drafting":
+        out = Outcome(candidate_id, row.state, row, warnings=warnings)
+        if row.state == "refused" and refusal is not None:
+            out.error = refusal
+        return out
+    assert made.lease is not None and opened is not None and launch is not None and gate is not None
+    prepared = prepare.Prepared(
+        db=call.db,
+        row=row,
+        lease=made.lease,
+        candidate=snapshot,
+        resolved=opened,
+        context=context,
+        warnings=warnings,
+        launch=launch,
+        gate=gate,
+        cfg=call.cfg,
+        budget=call.budget,
+        labels=tuple(call.labels),
+        model=call.args.model,
+    )
+    return _hand_off(call, prepared)
+
+
+def _existing(row: proposals.Proposal) -> Outcome:
+    data = row.data
+    return Outcome("", "existing", row, target_path=data["target_path"], tier=data["tier"])
+
+
+def _hand_off(call: Call, prepared: prepare.Prepared) -> Outcome:
+    """Steps 11 to 14 belong to ``model_step``; a signal fails the row as ``interrupted``."""
+    out = Outcome(prepared.row.data["candidate_id"], "draft", warnings=prepared.warnings)
+    try:
+        model_step(prepared)
+    except CliError as exc:
+        out.error = exc
+    except BaseException:
+        _interrupted(prepared)
+        raise
+    with call.db.read() as conn:  # type: ignore[union-attr]
+        out.row = proposals.get(conn, prepared.row.id)
+    if out.row is not None and out.row.state != "drafting":
+        _log(call, out.row)
+    return out
+
+
+def _interrupted(prepared: prepare.Prepared) -> None:
+    """A signal during a first draft: ``failed`` (``interrupted``); the slot stays used."""
+    with contextlib.suppress(Exception):
+        with prepared.db.write() as tx:
+            proposals.transition(
+                tx, prepared.row.id, "draft_failed", lease=prepared.lease, reason="interrupted"
+            )
+        leases.release(prepared.db, prepared.lease)
+
+
+def execute(call: Call, candidates: list[str]) -> Result:
+    """Every selected candidate, in order. The first ``daily_limit`` ends the attempts: it is
+    that candidate's error and every later candidate is skipped (``daily_limit``)."""
+    result = Result()
+    for index, cid in enumerate(candidates):
+        try:
+            out = _candidate(call, cid)
+        except CliError as exc:
+            out = Outcome(cid, "error", error=exc)
+        except ValueError:
+            out = Outcome(cid, "error", error=CliError("internal"))
+        if not out.candidate_id:
+            out.candidate_id = cid
+        result.outcomes.append(out)
+        if out.error is not None and out.error.details.get("reason") == "daily_limit":
+            result.skipped = [
+                {"candidate": later, "reason": "daily_limit"} for later in candidates[index + 1 :]
+            ]
+            break
+    return result
+
+
+# --- output -----------------------------------------------------------------------------------
+
+
+def _first_error(result: Result) -> CliError | None:
+    return next((o.error for o in result.outcomes if o.error is not None), None)
+
+
+def _proposal_object(out: Outcome) -> dict[str, Any]:
+    assert out.row is not None
+    obj = proposals.to_object(out.row)
+    obj["warnings"] = list(out.warnings)
+    return obj
+
+
+def _result_document(result: Result, error: CliError | None) -> dict[str, Any]:
+    stored = [o for o in result.outcomes if o.row is not None]
+    warnings = ["context_skipped"] if any("context_skipped" in o.warnings for o in stored) else []
+    return {
+        "proposals": [_proposal_object(o) for o in stored],
+        "skipped": result.skipped,
+        "warnings": warnings,
+        "error": None if error is None else error.body(),
+    }
+
+
+def _launch_document(call: Call, skill: str) -> dict[str, Any]:
+    return {
+        "skill": skill,
+        "mode": "headless",
+        "sandbox": call.cfg.get("draft.sandbox"),
+        "tools": list(call.cfg.get("draft.tools")),
+    }
+
+
+def _dry_run_document(call: Call, result: Result, skill: str) -> dict[str, Any]:
+    skipped = any("context_skipped" in o.warnings for o in result.outcomes)
+    warnings = ["context_skipped"] if skipped else []
+    return {
+        "dry_run": True,
+        "candidates": [
+            {
+                "candidate_id": o.candidate_id,
+                "target_path": o.target_path,
+                "tier": o.tier,
+                "action": o.action,
+            }
+            for o in result.outcomes
+        ],
+        "launch": _launch_document(call, skill),
+        "warnings": warnings,
+    }
+
+
+def _say_result(inv: Invocation, result: Result) -> None:
+    for out in result.outcomes:
+        if out.row is None:
+            continue
+        d = out.row.data
+        reason = f" ({d['reason']})" if d["reason"] else ""
+        inv.say(render.escape_line(f"{out.row.id} {d['candidate_id']} {d['state']}{reason}"))
+    for item in result.skipped:
+        inv.say(render.escape_line(f"{item['candidate']} skipped ({item['reason']})"))
+
+
+def _say_dry_run(inv: Invocation, result: Result) -> None:
+    for out in result.outcomes:
+        where = "-" if out.target_path is None else render.escape_line(out.target_path)
+        inv.say(f"{out.candidate_id} {out.action} {where} {out.tier or '-'}")
+
+
+# --- the command ------------------------------------------------------------------------------
+
+
+def run(inv: Invocation) -> int:
+    args = inv.args
+    retention.check_decision_ids(inv.decision_ids)  # exit 2 wins over an unsafe config (exit 20)
+    # Step 1: flags, config, paths.
+    cfg = config.load(strict=True)
+    skill = draft.check_skill_flag(args.skill, cfg)
+    check_draft_tools(cfg)
+    labels = _labels(args)
+    tctx = resolve.build_context(cfg)
+    flag_path, context_paths = _normalize(args, tctx.home)
+    db: store.Store | None = None
+    try:
+        if inv.dry_run:
+            db = store.open_store(read_only=True)  # creates nothing
+        else:
+            db = store.open_store()
+            # TODO(#26, #32): apply and lease recovery runs here first (never under --dry-run).
+        # Step 3: versions.
+        draft.check_version()
+        retro.check_version()
+        # Step 4: the retro (once per call), then every selected candidate.
+        found = retro.read_retro(args.retro_id, allow_superseded=args.allow_superseded)
+        candidates = _select(args, found)
+        screen = prepare.Screen.of(cfg)
+        explicit = prepare.explicit_context(tctx, screen, context_paths)
+        call = Call(
+            args=args, cfg=cfg, tctx=tctx, screen=screen, db=db, retro=found,
+            flag_path=flag_path, context_paths=context_paths, explicit=explicit,
+            labels=labels, launch=_Launch(cfg, skill, args.model),
+            budget=parse.ParseBudget(), inv=inv, dry_run=inv.dry_run,
+        )  # fmt: skip
+        result = execute(call, candidates)
+    finally:
+        if db is not None:
+            db.close()
+    error = _first_error(result)
+    if inv.dry_run:
+        if error is not None:
+            raise error
+        document = _dry_run_document(call, result, skill)
+        if inv.json:
+            inv.emit(document)
+        else:
+            _say_dry_run(inv, result)
+        return 0
+    document = _result_document(result, error)
+    if inv.json and error is None:
+        inv.emit(document)
+    elif not inv.json:
+        _say_result(inv, result)
+    if error is not None:
+        error.propose_result = document  # type: ignore[attr-defined]
+        raise error
+    return 0
 
 
 COMMAND = Command(
@@ -57,8 +592,7 @@ COMMAND = Command(
     help="draft proposals for a retro's candidates",
     order=10,
     configure=configure,
-    # TODO(#20): the order of checks up to the model step; TODO(#29): pre-draft hook, limits.
-    run=not_implemented(20),
+    run=run,
     flags=STATE_CHANGING,
     check=check,
     error_document=error_document,
