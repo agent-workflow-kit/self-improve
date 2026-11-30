@@ -636,6 +636,7 @@ def test_closed_sets_match_the_schemas() -> None:
     assert tuple(enums["warning"]["enum"]) == render.WARNINGS
     assert set(render.WARNINGS) <= set(enums["output_warning"]["enum"])
     assert tuple(enums["tier"]["enum"]) == render.TIERS
+    assert tuple(enums["plan_tier"]["enum"]) == render.PLAN_TIERS
     assert tuple(enums["state"]["enum"]) == idgrammar.STATES
 
 
@@ -663,14 +664,20 @@ def test_a_forged_tier_is_refused() -> None:
         render.confirmation_summary(forged, 1, 1, [], PLAN)
     with pytest.raises(ValueError):
         render.review_view(view_for("ready", tier=forged))
-    for tier in render.TIERS:
+    for tier in render.PLAN_TIERS:
         assert render.confirmation_summary(tier, 0, 0, [], PLAN).startswith(f"tier {tier}; ")
+
+
+def test_a_refused_tier_has_no_confirmation_summary() -> None:
+    with pytest.raises(ValueError):
+        render.confirmation_summary("refused", 0, 0, [], PLAN)
+    assert "tier: refused" in render.review_view(view_for("refused", tier="refused"))
 
 
 def test_confirmation_summary() -> None:
     line = render.confirmation_summary("ordinary", 3, 1, ["retro_redacted"], PLAN)
     assert line == "tier ordinary; +3 -1; warnings: retro_redacted; plan ce403cb092bf"
-    assert render.confirmation_summary("refused", 0, 0, [], PLAN).count("warnings: none") == 1
+    assert render.confirmation_summary("sensitive", 0, 0, [], PLAN).count("warnings: none") == 1
     with pytest.raises(ValueError):
         render.confirmation_summary("ordinary", 0, 0, ["nope"], PLAN)
     with pytest.raises(ValueError):

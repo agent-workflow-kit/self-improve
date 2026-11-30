@@ -79,6 +79,9 @@ WARNINGS = (
 TIERS = ("ordinary", "sensitive", "refused")
 """The closed tier names (``schemas/defs.json`` ``tier``)."""
 
+PLAN_TIERS = ("ordinary", "sensitive")
+"""The tiers a plan can have (``schemas/defs.json`` ``plan_tier``); a refused target has no plan."""
+
 _NEEDS_ESCAPE = re.compile(r"[^ -\[\]-~]")
 _TOKEN = re.compile(r"\\(?:[\\trs]|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})")
 _FIXED = {"\\": "\\\\", "\t": "\\t", "\r": "\\r", "\n": "\\x0a"}
@@ -350,7 +353,7 @@ def confirmation_summary(
     """The one line directly above the prompt: tier, ``+added -removed``, warnings and the first
     12 hex characters of the plan hash."""
     _check_warnings(warnings)
-    if tier not in TIERS:
+    if tier not in PLAN_TIERS:
         raise ValueError(f"unknown tier {tier!r}")
     if not re.fullmatch(r"[0-9a-f]{12,64}", plan_sha256):
         raise ValueError("plan_sha256 must be lowercase hex")
