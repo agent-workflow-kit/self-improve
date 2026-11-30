@@ -26,8 +26,8 @@ Run numbers: ``Staged.run`` is claude-session's run number (a new session is run
 an outcome object); an edit run it refused before allocating (exit 10, 20, 2, ...) is taken back
 (``proposals.unrecord_run``) after a ``status`` shows ``current_run`` below it.
 
-TODO(#27): artifact validation (``artifact_step``) reads ``Collected.artifact`` (claude-session's
-frozen copy) with the staged ``run_token`` and target hash, and applies the success rule.
+Artifact validation (``artifact.py``, issue #27) reads ``Collected.artifact`` (claude-session's
+frozen copy) with the staged ``run_token`` and target hash and stores the outcome.
 TODO(#28): recovery of leftover sessions by the stored id and run, retry of ``forget --purge``
 (``cleanup_session`` is best effort) and the pin of ``forget.json``.
 TODO(#29): the ``pre-draft`` hook, ``--again`` promotion, ``post-attention`` and the scan
@@ -44,7 +44,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from . import csdocs, draft, gateway, leases, prepare, proposals, staging
+from . import artifact, csdocs, draft, gateway, leases, prepare, proposals, staging
 from .errors import CliError
 from .statedir import StateDir
 from .store import Store, format_ts
@@ -347,16 +347,19 @@ class Job:
 @dataclass(frozen=True)
 class Collected:
     """A run that finished ``done`` with the sandbox as required. The artifact is claude-session's
-    frozen copy (``csdocs.Artifact``): to be opened and validated by ``artifact_step``."""
+    frozen copy (``csdocs.Artifact``, ``None`` with ``implicit`` or no artifact): opened and
+    validated by ``artifact_step`` (``artifact.py``)."""
 
     csession_id: str
     csession_dir: str
     run: int
     run_token: str
-    artifact: csdocs.Artifact
+    artifact: csdocs.Artifact | None
     end_reason: str
     cost_usd: float | None
     num_turns: int | None
+    implicit: bool = False
+    """The report is implicit or names no artifact: ``artifact_step`` stores ``no_artifact``."""
 
 
 @dataclass
@@ -479,8 +482,10 @@ def _close(
 
 def _sandbox_and_artifact(
     job: Job, status: csdocs.Status, outcome: csdocs.Outcome
-) -> csdocs.Artifact | None:
-    """The frozen artifact of a ``done`` run, or ``None`` when the run may not be read.
+) -> tuple[csdocs.Artifact | None, bool] | None:
+    """``(frozen artifact or None, implicit)`` of a ``done`` run, or ``None`` when the run may not
+    be read at all. An implicit report or one without an artifact is returned as such: Artifact
+    validation step 1 stores ``no_artifact`` for it.
 
     Under ``draft.sandbox: required`` a run whose sandbox was not active is never read.
     """
@@ -496,14 +501,21 @@ def _sandbox_and_artifact(
         or status.outcome != "done"
         or report is None
         or report.status != "done"
-        or report.implicit
-        or report.artifact is None
     ):
         return None
     mine = outcome.report.artifact if outcome.report is not None else None
-    if mine is not None and mine.sha256 != report.artifact.sha256:
+    theirs = report.artifact
+    if (mine is None) != (theirs is None):  # an artifact on one side only: fail closed
         return None
-    return report.artifact
+    if (
+        mine is not None
+        and theirs is not None
+        and (mine.sha256 != theirs.sha256 or mine.name != theirs.name)
+    ):
+        return None
+    if report.implicit or report.artifact is None:
+        return None, True
+    return report.artifact, False
 
 
 def run_session(job: Job) -> Collected:
@@ -626,13 +638,14 @@ def _run(job: Job, heartbeat: _Heartbeat, progress: _Progress) -> Collected:
         raise SessionFailure(failure, cost_usd=cost, num_turns=turns)
     assert outcome is not None
     seen = _status(heartbeat, csession_id, staged.run)
-    artifact = None if seen is None else _sandbox_and_artifact(job, seen, outcome)
-    if seen is None or artifact is None:
+    found = None if seen is None else _sandbox_and_artifact(job, seen, outcome)
+    if seen is None or found is None:
         raise SessionFailure(claude_session_error(outcome), cost_usd=None, num_turns=None)
-    _close(job, progress, None, outcome.state, outcome, artifact)
+    artifact, implicit = found
+    _close(job, progress, None, outcome.state, outcome, None if implicit else artifact)
     return Collected(
         csession_id, csession_dir, staged.run, staged.run_token, artifact, outcome.end_reason,
-        seen.cost_usd, seen.num_turns,
+        seen.cost_usd, seen.num_turns, implicit,
     )  # fmt: skip
 
 
@@ -794,22 +807,9 @@ final state (``ready`` or ``no_change``) with ``proposals.transition``. May rais
 after it stored the row's final state. The lease is released by ``draft_step``."""
 
 
-def _artifact_missing(
-    prepared: prepare.Prepared, staged: staging.Staged, collected: Collected
-) -> None:
-    """Stands in until artifact validation lands: the row fails closed (nothing is read)."""
-    del staged, collected
-    with prepared.db.write() as tx:
-        proposals.transition(
-            tx, prepared.row.id, "draft_failed", lease=prepared.lease, reason="artifact_invalid"
-        )
-    raise _error(
-        "failed.artifact_invalid", "Artifact validation is not available in this version."
-    )  # TODO(#27, #29): replaced by the validation and the success rule
-
-
-artifact_step: ArtifactStep = _artifact_missing
-"""The seam of issues #27 and #29; tests and the validation stage replace it."""
+artifact_step: ArtifactStep = artifact.artifact_step
+"""The artifact validation of issue #27 (``artifact.py``); tests replace it. TODO(#29): the success
+rule around it (``--again`` promotion, ``post-attention``)."""
 
 
 def _keep_session(db: Store, proposal_id: str) -> bool:

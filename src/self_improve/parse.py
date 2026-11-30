@@ -97,8 +97,8 @@ def _check_text(text: str, max_bytes: int) -> None:
         raise ParseError("text holds a NUL byte")
 
 
-def _json_depth_prescan(text: str) -> None:
-    """Refuse bracket nesting over ``MAX_DEPTH`` outside strings, in one linear pass."""
+def _json_depth_prescan(text: str, max_depth: int = MAX_DEPTH) -> None:
+    """Refuse bracket nesting over ``max_depth`` outside strings, in one linear pass."""
     depth = 0
     in_string = False
     escaped = False
@@ -114,8 +114,8 @@ def _json_depth_prescan(text: str) -> None:
             in_string = True
         elif ch == "[" or ch == "{":
             depth += 1
-            if depth > MAX_DEPTH:
-                raise ParseError(f"JSON nesting depth is over {MAX_DEPTH}")
+            if depth > max_depth:
+                raise ParseError(f"JSON nesting depth is over {max_depth}")
         elif ch == "]" or ch == "}":
             depth -= 1
 
@@ -140,8 +140,8 @@ def _json_float(text: str) -> float:
     return value
 
 
-def _json_load(text: str) -> Any:
-    _json_depth_prescan(text)
+def _json_load(text: str, max_depth: int = MAX_DEPTH) -> Any:
+    _json_depth_prescan(text, max_depth)
     return json.loads(
         text,
         object_pairs_hook=_json_pairs,
@@ -209,6 +209,18 @@ def _walk_check(tree: object) -> None:
         if count > MAX_NODES:
             raise ParseError(f"more than {MAX_NODES} nodes")
         stack.extend((kid, depth) for kid in kids)
+
+
+def load_strict_json(text: str, *, max_depth: int) -> Any:
+    """Strict JSON for a model artifact: no duplicate key, no ``NaN`` or infinity (a number that
+    overflows is one), bracket depth at most ``max_depth``. Any failure, an integer over Python's
+    digit limit included, is a ``ParseError``. The caller bounds the text length."""
+    try:
+        return _json_load(text, max_depth)
+    except ParseError:
+        raise
+    except (ValueError, RecursionError):
+        raise ParseError("the text is not strict JSON") from None
 
 
 def parse_text(kind: str, text: str, *, max_bytes: int) -> Any:
@@ -493,7 +505,7 @@ def zone_is_valid(lines: list[str], *, max_bytes: int = DEFAULT_MAX_BYTES) -> bo
 
 
 # propose creates one ParseBudget per command and carries it in ``prepare.Prepared.budget``
-# (passing it to edit.apply_pairs is TODO(#27) in cmd_propose).
+# (artifact.py passes it to edit.apply_pairs).
 # TODO(#31): wiring: edit creates one ParseBudget per command, as propose does.
 # The markdown line-form rule (mdrule.py) consumes frontmatter_zone, FENCE, FM_LINE and
 # zone_is_valid.

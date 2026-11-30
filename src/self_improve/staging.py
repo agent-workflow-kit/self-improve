@@ -38,7 +38,7 @@ and ``launch_flags`` and then ``Staged.cleanup()`` in a ``finally``. ``run`` her
 ``request.json`` / ``inputs/<run>/`` must equal claude-session's run number: a first draft is
 run 1 (``session`` refuses a ``start`` that says otherwise) and an edit is ``runs + 1`` (a run
 claude-session allocated and refused to launch still counts; see ``session.py``).
-TODO(#27): artifact validation reads ``Staged.run_token`` and ``Staged.target.sha256``.
+Artifact validation (``artifact.py``) reads ``Staged.run_token`` and ``Staged.target.sha256``.
 """
 
 from __future__ import annotations
