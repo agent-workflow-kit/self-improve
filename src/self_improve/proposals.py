@@ -997,18 +997,80 @@ def adopt_resolved(
 # --- Retention --------------------------------------------------------------------------------
 
 
+_TS_GLOB = (
+    "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]"
+    ".[0-9][0-9][0-9][0-9][0-9][0-9]Z"
+)
+"""The exact shape of ``store.format_ts`` (``TS_FORMAT``): 27 characters, digits in fixed places."""
+
+
+def _well_formed(column: str) -> str:
+    """SQL that is true only for a stored timestamp in the ``format_ts`` shape and a real date
+    (``0000-00-00T...`` has the shape but is not one). Text comparison against a cutoff is only
+    meaningful for such values: a garbage value must never make a row removable or expirable.
+    """
+    head = f"substr({column}, 1, 19)"
+    return f"({column} GLOB '{_TS_GLOB}' AND datetime({head}) = replace({head}, 'T', ' '))"
+
+
+def retention_cutoffs(
+    *, proposals_seconds: int, backups_seconds: int, open_seconds: int, now: datetime
+) -> tuple[str, str, str]:
+    """The three retention cutoffs as stored-timestamp text: ``(closed, applied, open)``.
+
+    The one place the windows are validated and turned into cutoffs.
+    """
+    closed = _seconds(proposals_seconds, "proposals_seconds")
+    kept = max(closed, _seconds(backups_seconds, "backups_seconds"))
+    opened = _seconds(open_seconds, "open_seconds")
+    return (
+        format_ts(now - timedelta(seconds=closed)),
+        format_ts(now - timedelta(seconds=kept)),
+        format_ts(now - timedelta(seconds=opened)),
+    )
+
+
+def removable_where() -> str:
+    """The one SQL condition for a row past its retention (parameters: ``removable_params``).
+
+    Used by ``removable_ids`` and by the delete's in-transaction re-check, so the scan and the
+    delete cannot drift. A row with a missing or malformed timestamp never matches, nor does a
+    row with an ``applies`` row (the live lease is checked by the caller).
+    """
+    return (
+        f"((state IN ({_marks(len(CLOSED_STATES))}) AND {_well_formed('finished_at')}"
+        " AND finished_at < ?)"
+        f" OR (state = 'applied' AND {_well_formed('applied_at')} AND applied_at < ?))"
+        " AND NOT EXISTS (SELECT 1 FROM applies WHERE proposal_id = proposals.id)"
+    )
+
+
+def removable_params(closed_cutoff: str, applied_cutoff: str) -> tuple[str, ...]:
+    """The parameters of ``removable_where``: the closed states, then the two cutoffs."""
+    return (*CLOSED_STATES, closed_cutoff, applied_cutoff)
+
+
+def expirable_where() -> str:
+    """The one SQL condition for an open row past ``retention.open`` (parameters: the
+    ``OPEN_STATES``, then the open cutoff). A malformed ``updated_at`` never expires a row."""
+    return (
+        f"state IN ({_marks(len(OPEN_STATES))}) AND {_well_formed('updated_at')} AND updated_at < ?"
+    )
+
+
 def expire_open(db: Store, *, open_seconds: int, now: datetime | None = None) -> list[str]:
     """``retention.open``: reject (``expired``) the open rows not updated for ``open_seconds``.
 
     Rows with a live lease or an ``applies`` row are skipped (a free writer). Returns the ids.
     """
     when = now or gateway.now()
-    cutoff = format_ts(when - timedelta(seconds=_seconds(open_seconds, "open_seconds")))
+    cutoff = retention_cutoffs(
+        proposals_seconds=0, backups_seconds=0, open_seconds=open_seconds, now=when
+    )[2]
     done: list[str] = []
     with db.write() as tx:
         found = tx.execute(
-            "SELECT id FROM proposals WHERE state IN (" + _marks(len(OPEN_STATES)) + ")"
-            " AND updated_at < ? ORDER BY id",
+            f"SELECT id FROM proposals WHERE {expirable_where()} ORDER BY id",
             (*OPEN_STATES, cutoff),
         ).fetchall()
         for (pid,) in found:
@@ -1029,21 +1091,20 @@ def removable_ids(
 
     Closed states: ``retention.proposals`` after ``finished_at``. ``applied``:
     ``max(retention.proposals, retention.backups)`` after ``applied_at``. Open states and
-    ``drafting`` never. Rows with a live lease or an ``applies`` row are left out.
+    ``drafting`` never. Rows with a live lease or an ``applies`` row, or with a malformed
+    timestamp, are left out.
     """
     when = now or gateway.now()
-    closed = _seconds(proposals_seconds, "proposals_seconds")
-    kept = max(closed, _seconds(backups_seconds, "backups_seconds"))
-    closed_cutoff = format_ts(when - timedelta(seconds=closed))
-    applied_cutoff = format_ts(when - timedelta(seconds=kept))
+    closed_cutoff, applied_cutoff, _ = retention_cutoffs(
+        proposals_seconds=proposals_seconds,
+        backups_seconds=backups_seconds,
+        open_seconds=0,
+        now=when,
+    )
     with db.read() as conn:
         found = conn.execute(
-            "SELECT id FROM proposals WHERE ((state IN ("
-            + _marks(len(CLOSED_STATES))
-            + ") AND finished_at < ?) OR (state = 'applied' AND applied_at < ?))"
-            " AND NOT EXISTS (SELECT 1 FROM applies WHERE proposal_id = proposals.id)"
-            " ORDER BY id",
-            (*CLOSED_STATES, closed_cutoff, applied_cutoff),
+            f"SELECT id FROM proposals WHERE {removable_where()} ORDER BY id",
+            removable_params(closed_cutoff, applied_cutoff),
         ).fetchall()
         return [r[0] for r in found if not leases.is_live_in(conn, r[0], when)]
 
