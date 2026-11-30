@@ -600,7 +600,11 @@ def cas_proposal(
     if row is None:
         raise CliError("not_found")
     if row[0] not in idgrammar.STATES:  # a tampered row: fail closed, never echo its text
-        raise CliError("failed.store_unwritable", "The state store holds an unrecognized state.")
+        raise CliError(
+            "failed.store_unwritable",
+            "The state store holds an unrecognized state.",
+            retryable=False,
+        )
     if fenced_out or lease_blocked:
         raise CliError("refused.already_running")
     if lease_free:
