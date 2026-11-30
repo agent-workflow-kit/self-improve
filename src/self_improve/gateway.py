@@ -24,7 +24,7 @@ import stat as stat_module
 import subprocess
 import termios
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -93,6 +93,8 @@ def run(
     grace: float = DEFAULT_GRACE,
     cwd: str | None = None,
     env: dict[str, str] | None = None,
+    tick: Callable[[], None] | None = None,
+    tick_seconds: float = 30.0,
 ) -> CallResult:
     """Run ``argv`` without a shell, in its own process group, and capture bounded output.
 
@@ -115,11 +117,17 @@ def run(
     - A clean exit is final: background descendants that outlive a clean call are not killed
       (only a timeout, the output cap or an exception kill the group). ``env=None`` inherits
       this process's environment, so callers pass an explicit minimal ``env``.
+    - ``tick`` (optional) is called in the calling thread about every ``tick_seconds`` while the
+      child runs (a lease renewal during a long call). An exception from it is an exception after
+      spawn: the group is killed and reaped and the exception propagates.
     """
     if not argv or not all(isinstance(a, str) for a in argv):
         raise ValueError("argv must be a non-empty list of strings")
     _check_seconds("timeout", timeout)
     _check_seconds("grace", grace)
+    _check_seconds("tick_seconds", tick_seconds)
+    if tick is not None and tick_seconds <= 0:
+        raise ValueError("tick_seconds must be positive")
     try:
         stdin_bytes = None if stdin is None else stdin.encode("utf-8")
         proc = subprocess.Popen(
@@ -139,7 +147,7 @@ def run(
     out: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
     deadline = time.monotonic() + timeout
     try:
-        state = _pump(proc, stdin_bytes, out, max_output, deadline)
+        state = _pump(proc, stdin_bytes, out, max_output, deadline, tick, tick_seconds)
         if state == "done":
             try:
                 proc.wait(timeout=max(0.0, deadline - time.monotonic()))
@@ -182,6 +190,8 @@ def _pump(
     out: dict[str, bytearray],
     max_output: int,
     deadline: float,
+    tick: Callable[[], None] | None = None,
+    tick_seconds: float = 30.0,
 ) -> str:
     """Feed stdin and read both streams until EOF; return done, timeout or truncated."""
     sel = selectors.DefaultSelector()
@@ -196,12 +206,19 @@ def _pump(
         if stream is not None and not stream.closed:
             os.set_blocking(stream.fileno(), False)
             sel.register(stream, selectors.EVENT_READ, name)
+    next_tick = time.monotonic() + tick_seconds
     try:
         while sel.get_map():
-            remaining = deadline - time.monotonic()
+            now = time.monotonic()
+            remaining = deadline - now
             if remaining <= 0:
                 return "timeout"
-            for key, _ in sel.select(remaining):
+            if tick is not None and now >= next_tick:
+                tick()
+                next_tick = time.monotonic() + tick_seconds
+                continue
+            wait = remaining if tick is None else min(remaining, max(0.0, next_tick - now))
+            for key, _ in sel.select(wait):
                 if key.data == "stdin":
                     try:
                         sent = os.write(key.fd, pending[:_CHUNK])

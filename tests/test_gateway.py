@@ -232,6 +232,43 @@ def test_an_exception_after_spawn_kills_the_group_and_propagates(
             os.kill(seen[0], signal.SIGKILL)
 
 
+def test_tick_runs_while_the_child_runs_and_stops_with_it() -> None:
+    ticks: list[int] = []
+    code = "import time; time.sleep(0.6)"
+    r = gateway.run(py(code), timeout=30, tick=lambda: ticks.append(1), tick_seconds=0.1)
+    assert r.ok and 2 <= len(ticks) <= 12
+
+
+def test_tick_is_not_called_when_it_is_not_given_or_the_child_is_quick() -> None:
+    ticks: list[int] = []
+    assert gateway.run(py("pass"), timeout=30, tick=lambda: ticks.append(1), tick_seconds=30).ok
+    assert ticks == []
+
+
+def test_a_tick_that_raises_leaves_no_child_behind(tmp_path: Path) -> None:
+    marker = tmp_path / "pid"
+    code = f"import os, time; open({str(marker)!r}, 'w').write(str(os.getpid())); time.sleep(120)"
+
+    def tick() -> None:
+        if marker.exists() and marker.read_text():
+            raise RuntimeError("stop")
+
+    with pytest.raises(RuntimeError):
+        gateway.run(py(code), timeout=60, grace=0.2, tick=tick, tick_seconds=0.1)
+    pid = int(marker.read_text())
+    try:
+        assert pid_dead(pid), "the child leaked after the tick raised"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("nan"), float("inf"), True])
+def test_a_bad_tick_interval_is_a_programmer_error(bad: object) -> None:
+    with pytest.raises(ValueError):
+        gateway.run(py("pass"), timeout=5, tick=lambda: None, tick_seconds=bad)  # type: ignore[arg-type]
+
+
 MEMBER = """
 import signal, subprocess, sys
 child = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"

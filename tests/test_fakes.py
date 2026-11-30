@@ -29,13 +29,13 @@ DOCUMENT_STEPS = [
     (CS, "status", ["status", "cs-abcdefgh", "--json"], PIN + "status.json"),
     (CS, "resume", ["resume", "cs-abcdefgh", "--json"], PIN + "resume.json"),
     (CS, "resume_dry_run", RESUME_DRY, PIN + "exec-dry-run.json"),
+    (CS, "stop", ["stop", "cs-abcdefgh", "--grace", "5s", "--json"], PIN + "stop.json"),
     (SA, "retro_list", ["retro", "list", "--json"], "pinned/retro-list.json"),
     (SA, "retro_show", ["retro", "show", "ra-abcdefgh", "--json"], "pinned/retro-show.json"),
 ]  # fmt: skip
-# stop and forget print the real documents (claude-session schemas/cli/stop.json and forget.json),
-# which are not pinned yet: their later issues pin them (todo markers in the fake).
+# forget prints the real document (claude-session schemas/cli/forget.json), which is not pinned
+# yet: #28 pins it (todo marker in the fake).
 PLAIN_STEPS = [
-    (CS, "stop", ["stop", "cs-abcdefgh", "--grace", "5s", "--json"]),
     (CS, "forget", ["forget", "cs-abcdefgh", "--purge", "--json"]),
 ]
 ENVELOPE = PIN + "error.json"

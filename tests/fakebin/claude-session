@@ -262,7 +262,7 @@ def start_doc(run: int = 1) -> dict:
 
 
 def stop_doc(run: int = 1, dry: bool = False, ended: bool = True) -> dict:
-    # todo(#26): pin stop.json and validate the fake stop document
+    # validated against the pinned stop.json (tests/test_fakes.py, tests/test_csdocs.py)
     return {
         "csession_id": SESSION,
         "run": run,
