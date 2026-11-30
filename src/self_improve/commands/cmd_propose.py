@@ -8,16 +8,20 @@ stores ``unresolved`` and ``refused`` rows itself (no model runs for them) and h
 ``drafting`` row to ``model_step`` (steps 11 to 14, issues #25, #26 and #29).
 
 Fail closed: a target or an explicit context file with a secret, outside its tier or failing a
-check is refused before any session starts; an explicit context failure exits 20 before any row
-exists. Nothing the retro, a hint or a file contains is echoed: output carries ids, closed
-words, and paths escaped through ``render``.
+check is refused before any session starts; an explicit context failure exits 20 for the
+candidates that reach step 7 and stores no row for them. Nothing the retro, a hint or a file
+contains is echoed: output carries ids, closed words, and paths escaped through ``render``.
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
+import os
+import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .. import (
@@ -115,22 +119,34 @@ model_step: prepare.ModelStep = _model_step_missing
 
 
 def check_draft_tools(cfg: config.Config) -> None:
-    """Refuse a ``draft.tools`` name the permission profile denies (``config_invalid``).
+    """Refuse a ``draft.tools`` name the permission profile denies (``config_invalid``, exit 2).
 
-    TODO(#8): call ``validatechecks.denied_tools`` once ``validate`` lands. Until then the launch
-    plan check fails closed on such a name (``launch_settings_mismatch``, exit 12, no row).
+    Same condition and shape as ``validate``'s ``config`` check; it runs with the config checks,
+    before any retro read or row, also under ``--dry-run``.
     """
-    del cfg
+    if draft.denied_draft_tools(cfg):
+        raise CliError(
+            "config_invalid",
+            "draft.tools names a tool the permission profile denies.",
+            field="draft.tools",
+        )
 
 
 # --- one call ---------------------------------------------------------------------------------
 
 
 class _Launch:
-    """Skill preflight, profile read and launch plan check: run once per call, failure included."""
+    """Skill preflight, profile read and launch plan check: run once per call, failure included.
 
-    def __init__(self, cfg: config.Config, skill: str, model: str | None) -> None:
-        self.cfg, self.skill, self.model = cfg, skill, model
+    Under ``--dry-run`` nothing is written to the state directory: it is only checked when it
+    exists, and the plan check's placeholder files live in a private temporary directory that is
+    removed again.
+    """
+
+    def __init__(
+        self, cfg: config.Config, skill: str, model: str | None, *, dry_run: bool = False
+    ) -> None:
+        self.cfg, self.skill, self.model, self.dry_run = cfg, skill, model, dry_run
         self._result: tuple[draft.Launch, draft.LaunchGate] | CliError | None = None
 
     def ready(self) -> tuple[draft.Launch, draft.LaunchGate]:
@@ -139,9 +155,53 @@ class _Launch:
                 pre = draft.skill_preflight(self.cfg, self.skill)
                 profile = draft.read_profile(draft.profile_path(self.cfg, pre), bundled=pre.bundled)
                 launch = draft.launch_of(self.cfg, pre, profile, model=self.model)
-                gate = draft.LaunchGate(launch, statedir.ensure_state_dir())
-                gate.start_plan()
+                if self.dry_run:
+                    statedir.existing_state_dir()  # the safety checks only; creates nothing
+                    gate = self._private_gate(launch)
+                else:
+                    gate = draft.LaunchGate(launch, statedir.ensure_state_dir())
+                    gate.start_plan()
                 self._result = (launch, gate)
+            except CliError as exc:
+                self._result = exc
+        if isinstance(self._result, CliError):
+            raise self._result
+        return self._result
+
+    @staticmethod
+    def _private_gate_dirs() -> tuple[str, str]:
+        root = tempfile.mkdtemp(prefix="self-improve-dry-")  # 0700
+        scratch = os.path.join(root, "tmp")
+        os.mkdir(scratch, 0o700)
+        return root, scratch
+
+    def _private_gate(self, launch: draft.Launch) -> draft.LaunchGate:
+        root, scratch = self._private_gate_dirs()
+        gate = draft.LaunchGate(launch, statedir.StateDir(Path(root)))
+        try:
+            gate.start_plan()
+        except CliError:
+            pass  # cached in the gate and raised again by the caller's start_plan()
+        finally:
+            for path in (scratch, root):
+                with contextlib.suppress(OSError):
+                    os.rmdir(path)
+        gate.start_plan()  # raises the cached failure, if any
+        return gate
+
+
+class _Explicit:
+    """The explicit ``--context-file`` files: opened once per call, at the first candidate that
+    reaches step 7 with a target that passed its checks; the files or the failure are cached."""
+
+    def __init__(self, tctx: resolve.TargetContext, screen: prepare.Screen, paths: tuple[str, ...]):
+        self.tctx, self.screen, self.paths = tctx, screen, paths
+        self._result: tuple[prepare.ContextFile, ...] | CliError | None = None
+
+    def files(self) -> tuple[prepare.ContextFile, ...]:
+        if self._result is None:
+            try:
+                self._result = prepare.explicit_context(self.tctx, self.screen, self.paths)
             except CliError as exc:
                 self._result = exc
         if isinstance(self._result, CliError):
@@ -159,7 +219,7 @@ class Call:
     retro: retro.Retro
     flag_path: str | None
     context_paths: tuple[str, ...]
-    explicit: tuple[prepare.ContextFile, ...]
+    explicit: _Explicit
     labels: list[str]
     launch: _Launch
     budget: parse.ParseBudget
@@ -215,7 +275,7 @@ def _system_labels(retro_id: str, candidate_id: str) -> list[str]:
 
 def _select(args: argparse.Namespace, found: retro.Retro) -> list[str]:
     if not args.all:
-        return list(args.candidate)
+        return sorted(set(args.candidate), key=lambda c: int(c[1:]))
     ids: list[str] = []
     for item in found.candidates:
         cid = item["id"]
@@ -307,6 +367,8 @@ def _candidate(call: Call, candidate_id: str) -> Outcome:
         assert decision.proposal is not None
         return _existing(decision.proposal)
     path = decision.target
+    if path is not None and path in call.context_paths:
+        raise usage("--context-file", "The target cannot also be a context file.")
     info: proposals.TargetInfo | None = None
     refusal: CliError | None = None
     opened: resolve.Resolved | None = None
@@ -340,10 +402,11 @@ def _candidate(call: Call, candidate_id: str) -> Outcome:
                 size=opened.opened.identity.size,
                 context_paths=call.context_paths,
             )
+            explicit = call.explicit.files()  # step 7: exit 20 for this candidate, no row
             auto, warnings = prepare.automatic_context(
-                call.tctx, call.screen, opened.path, call.explicit
+                call.tctx, call.screen, opened.path, explicit
             )
-            context = (*call.explicit, *auto)
+            context = (*explicit, *auto)
     drafts = info is not None and refusal is None
     if call.dry_run:
         if drafts:
@@ -377,29 +440,34 @@ def _candidate(call: Call, candidate_id: str) -> Outcome:
     row = made.proposal
     if made.kind == "existing":
         return _existing(row)
-    _log(call, row)
     if row.state != "drafting":
+        _log(call, row)
         out = Outcome(candidate_id, row.state, row, warnings=warnings)
         if row.state == "refused" and refusal is not None:
             out.error = refusal
         return out
     assert made.lease is not None and opened is not None and launch is not None and gate is not None
-    prepared = prepare.Prepared(
-        db=call.db,
-        row=row,
-        lease=made.lease,
-        candidate=snapshot,
-        resolved=opened,
-        context=context,
-        warnings=warnings,
-        launch=launch,
-        gate=gate,
-        cfg=call.cfg,
-        budget=call.budget,
-        labels=tuple(call.labels),
-        model=call.args.model,
-    )
-    return _hand_off(call, prepared)
+    lease = made.lease
+
+    def build() -> prepare.Prepared:
+        assert call.db is not None
+        return prepare.Prepared(
+            db=call.db,
+            row=row,
+            lease=lease,
+            candidate=snapshot,
+            resolved=opened,
+            context=context,
+            warnings=warnings,
+            launch=launch,
+            gate=gate,
+            cfg=call.cfg,
+            budget=call.budget,
+            labels=tuple(call.labels),
+            model=call.args.model,
+        )
+
+    return _hand_off(call, row, lease, warnings, build)
 
 
 def _existing(row: proposals.Proposal) -> Outcome:
@@ -407,31 +475,54 @@ def _existing(row: proposals.Proposal) -> Outcome:
     return Outcome("", "existing", row, target_path=data["target_path"], tier=data["tier"])
 
 
-def _hand_off(call: Call, prepared: prepare.Prepared) -> Outcome:
-    """Steps 11 to 14 belong to ``model_step``; a signal fails the row as ``interrupted``."""
-    out = Outcome(prepared.row.data["candidate_id"], "draft", warnings=prepared.warnings)
+def _hand_off(
+    call: Call,
+    row: proposals.Proposal,
+    lease: leases.Lease,
+    warnings: tuple[str, ...],
+    build: Callable[[], prepare.Prepared],
+) -> Outcome:
+    """Everything after the commit of step 10 up to the end of ``model_step`` (steps 11 to 14).
+
+    The row is ``drafting`` and leased from the commit on, so every failure in here ends it
+    ``failed``: a signal as ``interrupted``, any other exception as ``session_not_started``
+    (that candidate's ``internal`` error). A ``CliError`` of ``model_step`` itself is trusted to
+    have finished the row. The reserved slot stays used.
+    """
+    out = Outcome(row.data["candidate_id"], "draft", warnings=warnings)
+    started = False
     try:
+        _log(call, row)
+        prepared = build()
+        started = True
         model_step(prepared)
     except CliError as exc:
-        out.error = exc
-    except BaseException:
-        _interrupted(prepared)
+        if started:
+            out.error = exc
+        else:
+            _fail_row(call, row, lease, "session_not_started")
+            out.error = CliError("internal")
+    except Exception:
+        _fail_row(call, row, lease, "session_not_started")
+        out.error = CliError("internal")
+    except BaseException:  # SignalExit, KeyboardInterrupt, SystemExit: the process is ending
+        _fail_row(call, row, lease, "interrupted")
         raise
     with call.db.read() as conn:  # type: ignore[union-attr]
-        out.row = proposals.get(conn, prepared.row.id)
+        out.row = proposals.get(conn, row.id)
     if out.row is not None and out.row.state != "drafting":
         _log(call, out.row)
     return out
 
 
-def _interrupted(prepared: prepare.Prepared) -> None:
-    """A signal during a first draft: ``failed`` (``interrupted``); the slot stays used."""
+def _fail_row(call: Call, row: proposals.Proposal, lease: leases.Lease, reason: str) -> None:
+    """``drafting`` to ``failed`` and release the lease; never raises (the original error wins)."""
+    assert call.db is not None
     with contextlib.suppress(Exception):
-        with prepared.db.write() as tx:
-            proposals.transition(
-                tx, prepared.row.id, "draft_failed", lease=prepared.lease, reason="interrupted"
-            )
-        leases.release(prepared.db, prepared.lease)
+        with call.db.write() as tx:
+            proposals.transition(tx, row.id, "draft_failed", lease=lease, reason=reason)
+    with contextlib.suppress(Exception):
+        leases.release(call.db, lease)
 
 
 def execute(call: Call, candidates: list[str]) -> Result:
@@ -443,7 +534,7 @@ def execute(call: Call, candidates: list[str]) -> Result:
             out = _candidate(call, cid)
         except CliError as exc:
             out = Outcome(cid, "error", error=exc)
-        except ValueError:
+        except Exception:  # a bug in one candidate must not lose the rows of the others
             out = Outcome(cid, "error", error=CliError("internal"))
         if not out.candidate_id:
             out.candidate_id = cid
@@ -553,11 +644,11 @@ def run(inv: Invocation) -> int:
         found = retro.read_retro(args.retro_id, allow_superseded=args.allow_superseded)
         candidates = _select(args, found)
         screen = prepare.Screen.of(cfg)
-        explicit = prepare.explicit_context(tctx, screen, context_paths)
+        explicit = _Explicit(tctx, screen, context_paths)
         call = Call(
             args=args, cfg=cfg, tctx=tctx, screen=screen, db=db, retro=found,
             flag_path=flag_path, context_paths=context_paths, explicit=explicit,
-            labels=labels, launch=_Launch(cfg, skill, args.model),
+            labels=labels, launch=_Launch(cfg, skill, args.model, dry_run=inv.dry_run),
             budget=parse.ParseBudget(), inv=inv, dry_run=inv.dry_run,
         )  # fmt: skip
         result = execute(call, candidates)

@@ -899,7 +899,7 @@ def propose(
         _validate_target(decision, info)
         if decision.kind == "adopt":
             assert decision.proposal is not None and info is not None
-            return _adopt(tx, decision.proposal, info, slot, when)
+            return _adopt(tx, decision.proposal, info, slot, when, clean)
         refused = info is not None and info.refused_reason is not None
         runs_model = info is not None and not refused
         state = "refused" if refused else ("drafting" if runs_model else "unresolved")
@@ -944,9 +944,23 @@ def _adopt(
     info: TargetInfo,
     slot: SlotPolicy | None,
     when: datetime,
+    labels: Sequence[str] = (),
 ) -> Proposed:
-    """``U`` moves to the key of its target in this transaction and is drafted (or refused)."""
+    """``U`` moves to the key of its target in this transaction and is drafted (or refused).
+
+    ``labels`` (the caller's ``--label`` values, already checked) are merged into the row's
+    labels in this transaction, deduplicated, at most 64 (else exit 2 ``--label``).
+    """
     fields = _target_fields(info)
+    if labels:
+        merged = list(_json_column(unresolved.data["labels"], list))
+        merged += [label for label in labels if label not in merged]
+        if len(merged) > _LABEL_MAX:
+            raise idgrammar.usage("--label", "Too many labels.")
+        tx.execute(
+            "UPDATE proposals SET labels = ? WHERE id = ?",
+            (json.dumps(merged, separators=(",", ":")), unresolved.id),
+        )
     if info.refused_reason is not None:
         transition(
             tx,

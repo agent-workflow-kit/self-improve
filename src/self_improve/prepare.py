@@ -39,6 +39,8 @@ SKILL_FILE = "SKILL.md"
 MAX_REFERENCE_ENTRIES = 4096
 """Directory entries looked at in ``references/``; more means the automatic context is skipped."""
 MAX_NAME_BYTES = 255
+MAX_LOOKAHEAD = 8
+"""Automatic context files looked at beyond the cap to decide ``context_truncated``."""
 _READ_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 CONTEXT_TIER_RULE = "context_tier"
@@ -147,8 +149,11 @@ def _open_context(
     except CliError as exc:
         if not is_refusal(exc):
             raise
-        # A context file is never a target: a plugin-cache path has no ``plugin_cache`` exit here
+        # A context file is never a target: a plugin-cache path has no ``plugin_cache`` exit here,
+        # and every tier refusal is ``context_tier``; only a target check names its own rule.
         rule = exc.details.get("rule") if exc.details.get("reason") == "refused_target" else None
+        if isinstance(exc, resolve.TierRefusal) or rule == "tier_input_invalid":
+            rule = None
         raise refused_error(str(rule or CONTEXT_TIER_RULE)) from None
     if resolved.tier != "ordinary":
         raise refused_error(CONTEXT_TIER_RULE)
@@ -235,7 +240,8 @@ def automatic_context(
 
     Sorted by name, after the explicit files, at most ``MAX_CONTEXT_FILES`` in all. A file that
     fails the tier, a check, the screen or the cap is skipped (``context_skipped``); files that
-    do not fit are dropped (``context_truncated``). Never raises for a file.
+    do not fit are dropped (``context_truncated``, only when a dropped file would have passed).
+    Never raises for a file.
     """
     if posixpath.basename(target_path) != SKILL_FILE:
         return (), ()
@@ -245,22 +251,32 @@ def automatic_context(
     room = MAX_CONTEXT_FILES - len(explicit)
     found: list[ContextFile] = []
     skipped = truncated = False
+    looked_ahead = 0
     for name in names:
         path = posixpath.join(posixpath.dirname(target_path), REFERENCES_DIR, name)
         if path in taken:
             continue
-        if len(found) >= room:
-            truncated = True
-            break
+        full = len(found) >= room
+        if full:
+            # Beyond the cap: warn only when a later file would really have been accepted, and
+            # look at no more than MAX_LOOKAHEAD of them.
+            looked_ahead += 1
+            if looked_ahead > MAX_LOOKAHEAD:
+                break
         if targets.path_error(path) is not None:
-            skipped = True
+            skipped = skipped or not full
             continue
         try:
-            found.append(_open_context(ctx, screen, path, explicit=False))
+            opened = _open_context(ctx, screen, path, explicit=False)
         except CliError as exc:
             if not is_refusal(exc):
                 raise
-            skipped = True
+            skipped = skipped or not full
+            continue
+        if full:
+            truncated = True
+            break
+        found.append(opened)
     if skipped:
         warnings.append(WARNING_SKIPPED)
     if truncated:
