@@ -78,7 +78,7 @@ def test_a_resolved_proposal_moves_to_the_key_and_is_drafted(
     code, doc, _ = resolve(capsys, unresolved, "--target", str(path))
     assert code == 0 and doc["id"] == unresolved and doc["state"] == "no_change"
     assert doc["target"]["path"] == str(path) and doc["target"]["tier"] == "ordinary"
-    assert doc["source"] == "flag"
+    assert doc["source"] == "resolve"
     valid(doc)
     (seen,) = step.seen
     assert seen.row.id == unresolved and seen.resolved.opened.target.text == "# Demo\nBody.\n"
@@ -87,6 +87,27 @@ def test_a_resolved_proposal_moves_to_the_key_and_is_drafted(
     key = proposals.dedupe_key(RETRO, "c1", str(path))
     assert count("SELECT count(*) FROM proposals WHERE dedupe_key = ?", key) == 1
     assert count("SELECT count(*) FROM leases") == 0
+
+
+def test_a_resolved_row_keeps_source_resolve_in_show_and_list_and_on_again(
+    unresolved: str, step: Step, work: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = skill(work)
+    code, doc, _ = resolve(capsys, unresolved, "--target", str(path))
+    assert code == 0 and doc["source"] == "resolve"
+    assert rows("source") == [("resolve",)]
+    for argv, schema in (
+        (["show", unresolved, "--json"], "cli/show.json"),
+        (["list", "--json"], "cli/list.json"),
+    ):
+        capsys.readouterr()
+        assert main(argv) == 0
+        shown = json.loads(capsys.readouterr().out)
+        assert schemacheck.errors(shown, schema) == []
+    # --again on the same key reuses the prior source ("resolve") through the opener
+    code, doc, _ = cli(capsys, RETRO, "--candidate", "c1", "--again")
+    assert code == 0 and doc["proposals"][0]["id"] != unresolved
+    assert sorted(r[0] for r in rows("source")) == ["resolve", "resolve"]
 
 
 def test_a_prefix_of_the_id_resolves_and_context_files_are_stored(
@@ -138,8 +159,9 @@ def test_only_an_unresolved_proposal_can_be_resolved(
     assert code == 20 and out["error"]["details"] == {
         "reason": "not_ready",
         "state": "ready" if state == "ready" else state,
-        "expected": "unresolved",
+        "expected": ["unresolved"],
     }
+    assert schemacheck.errors(out, "cli/error.json") == []
     assert rows("id, state, reason") == before
 
 
@@ -194,6 +216,30 @@ def test_an_existing_proposal_is_returned_before_the_target_is_read(
     path.write_text(SECRET)  # a target that would now be refused is never read
     code, out, _ = resolve(capsys, unresolved, "--target", str(path))
     assert code == 0 and out["id"] == existing
+
+
+def test_the_target_is_never_opened_when_the_key_already_has_a_proposal(
+    unresolved: str,
+    step: Step,
+    work: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from self_improve import resolve as resolve_mod
+
+    path = skill(work)
+    existing = with_existing(capsys, path, unresolved)
+    opened: list[str] = []
+    real = resolve_mod.resolve_flag
+
+    def spy(tctx: Any, p: str) -> Any:
+        opened.append(p)
+        return real(tctx, p)
+
+    monkeypatch.setattr(resolve_mod, "resolve_flag", spy)
+    code, out, _ = resolve(capsys, unresolved, "--target", str(path))
+    assert code == 0 and out["id"] == existing
+    assert opened == []  # the keyed lookup came first: the target was not read
 
 
 def test_a_live_proposal_for_the_key_is_already_running_and_changes_nothing(

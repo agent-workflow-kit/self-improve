@@ -295,12 +295,28 @@ def test_a_lease_taken_over_during_the_hook_stops_it_and_runs_no_model(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr(leases, "RENEW_SECONDS", 1)
-    monkeypatch.setattr(leases, "renew", lambda db, lease: None)
+    real = leases.renew
+
+    def taken_over(db: Any, lease: Any) -> Any:
+        # another holder really takes the lease: its token replaces ours in the store
+        with db.write() as tx:
+            tx.execute(
+                "UPDATE leases SET token = ?, holder_pid = ? WHERE object_id = ?",
+                ("other-holder-token", 1, lease.object_id),
+            )
+        return real(db, lease)  # the real renew finds the token changed and returns None
+
+    monkeypatch.setattr(leases, "renew", taken_over)
     hook_config("sleep 30", timeout=60)
     started = time.monotonic()
     code, doc, _, _ = propose(capsys, work)
     assert time.monotonic() - started < 20
     assert code == 1 and step.seen == []
+    # the fence: this process neither writes the row (no `failed`) nor releases the new lease
+    assert rows("state, reason") == [("drafting", None)]
+    with store.open_store() as db:
+        tokens = [r[0] for r in db.conn.execute("SELECT token FROM leases")]
+    assert tokens == ["other-holder-token"]
 
 
 def test_a_signal_during_the_hook_fails_the_row_as_interrupted(

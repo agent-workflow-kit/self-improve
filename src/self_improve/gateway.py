@@ -37,6 +37,7 @@ DEFAULT_MAX_OUTPUT = 8 * 1024 * 1024
 DEFAULT_GRACE = 2.0
 """Seconds between the group SIGTERM and the group SIGKILL."""
 DRAIN_SECONDS = 1.0
+_LEADER_POLL_SECONDS = 0.05
 """Time allowed to collect what a killed child had already written."""
 TTY_PATH = "/dev/tty"
 
@@ -259,7 +260,12 @@ def _pump(
     tick_seconds: float = 30.0,
     cut: set[str] | None = None,
 ) -> str:
-    """Feed stdin and read both streams until EOF; return done, timeout or truncated."""
+    """Feed stdin and read both streams until EOF; return done, timeout or truncated.
+
+    In cut mode (``cut`` is not None) the pump also watches the leader: once it has exited, the
+    pipes are drained for at most ``DRAIN_SECONDS`` and the pump returns ``done`` even if a
+    background descendant still holds them open (what it writes later is not read).
+    """
     sel = selectors.DefaultSelector()
     pending = memoryview(stdin_bytes or b"")
     if proc.stdin is not None:
@@ -273,10 +279,16 @@ def _pump(
             os.set_blocking(stream.fileno(), False)
             sel.register(stream, selectors.EVENT_READ, name)
     next_tick = time.monotonic() + tick_seconds
+    drain_end: float | None = None
     try:
         while sel.get_map():
             now = time.monotonic()
             remaining = deadline - now
+            if cut is not None:
+                if drain_end is None and _leader_state(proc.pid, proc) != "running":
+                    drain_end = now + DRAIN_SECONDS
+                if drain_end is not None and now >= drain_end:
+                    return "done"
             if remaining <= 0:
                 return "timeout"
             if tick is not None and now >= next_tick:
@@ -284,6 +296,8 @@ def _pump(
                 next_tick = time.monotonic() + tick_seconds
                 continue
             wait = remaining if tick is None else min(remaining, max(0.0, next_tick - now))
+            if cut is not None:
+                wait = min(wait, _LEADER_POLL_SECONDS)
             for key, _ in sel.select(wait):
                 if key.data == "stdin":
                     try:

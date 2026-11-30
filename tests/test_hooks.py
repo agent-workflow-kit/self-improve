@@ -98,14 +98,33 @@ def test_a_shell_that_cannot_start_vetoes(monkeypatch: pytest.MonkeyPatch) -> No
     assert (result.verdict, result.cause) == ("veto", "not_started")
 
 
-def test_a_hook_that_exits_cleanly_leaving_a_child_on_its_pipes_still_continues(
-    tmp_path: Path,
+def test_a_result_without_a_return_code_vetoes_even_without_an_error(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The gateway waits for the pipes up to the timeout, then a clean exit is final."""
+    def odd(argv: list[str], **_kw: Any) -> gateway.CallResult:
+        return gateway.CallResult(tuple(argv), None, "", "")
+
+    monkeypatch.setattr(gateway, "run", odd)
+    result = run(spec("exit 0"))
+    assert (result.verdict, result.cause) == ("veto", "not_started")
+
+
+@pytest.mark.parametrize(
+    ("code", "verdict", "cause"),
+    [(0, "continue", "ok"), (1, "veto", "exit"), (13, "escalate", "exit")],
+)
+def test_a_hook_that_exits_leaving_a_child_on_its_pipes_returns_promptly(
+    tmp_path: Path, code: int, verdict: str, cause: str
+) -> None:
+    """Once the hook itself has exited the call drains the pipes for a moment and returns, with
+    the hook's own verdict; it does not wait out the hook timeout for the background child."""
     pid_file = tmp_path / "bg.pid"
+    started = time.monotonic()
     try:
-        result = run(spec(f"child {pid_file}; exit 0", timeout=0.8))
-        assert (result.verdict, result.cause) == ("continue", "ok")
+        result = run(spec(f"child {pid_file}; exit {code}", timeout=30.0))
+        elapsed = time.monotonic() - started
+        assert (result.verdict, result.cause) == (verdict, cause)
+        assert elapsed < 10.0  # far under the 30 s hook timeout (drain is ~1 s)
     finally:
         try:
             os.kill(int(pid_file.read_text()), signal.SIGKILL)

@@ -73,7 +73,6 @@ This plan implements [`interface.md`](interface.md) (the single normative source
 **Goal**: Run one isolated headless draft and store a validated proposal.
 **Success Criteria**: The skill preflight, launch plan check (first draft assertions, including the `file:<sha256 prefix>` profile label check), staging, prompt and start-and-adopt sequence work with the fakes and, in the live suite, with a real cheap model; the artifact validator enforces every documented check in order; outcome mapping, the sandbox check, cleanup and recovery by stored session id behave per the tables; the bundled skill, marker and profile ship in the wheel.
 **Tests**: scripted fakes for each outcome row; artifact validator negative corpus; recovery after a kill at each point; packaging test for the hidden plugin directory; live: the real round trip, an injected candidate, a vague candidate giving `no_change` (this stage's live gate is the 0.x release gate).
-**Interim behavior (propose, issues #26 and #29)**: `propose` stages, starts, adopts and collects the session (`session.draft_step`, issue #26). Until artifact validation and the hook steps land (#27, #29), a `done` run ends the row `failed` with reason `artifact_invalid` (exit 12), its session is forgotten, its lease is released and the reserved draft slot stays used. `unresolved` and `refused` rows are final and need no model step. The stand-in is replaced by the real step (`session.artifact_step`), not extended.
 **Status**: Not Started
 
 ## Stage 5: Revising drafts

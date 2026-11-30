@@ -1145,7 +1145,7 @@ def _unresolved_row(tx: sqlite3.Connection, proposal_id: str) -> Proposal:
     if row is None:
         raise CliError("not_found")
     if row.state != "unresolved":
-        raise CliError("refused.not_ready", state=row.state, expected="unresolved")
+        raise CliError("refused.not_ready", state=row.state, expected=["unresolved"])
     return row
 
 

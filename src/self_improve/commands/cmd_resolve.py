@@ -83,7 +83,7 @@ def _checked(
         info = proposals.TargetInfo(
             path,
             "refused",
-            "flag",
+            "resolve",
             context_paths=context_paths,
             refused_reason=str(exc.details["reason"]),
             refusal=prepare.refusal_object(exc),
@@ -92,7 +92,7 @@ def _checked(
     info = proposals.TargetInfo(
         path,
         opened.tier,  # type: ignore[arg-type]
-        "flag",
+        "resolve",
         sha256=opened.opened.identity.sha256,
         size=opened.opened.identity.size,
         context_paths=context_paths,

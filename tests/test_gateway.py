@@ -670,6 +670,27 @@ def test_cut_output_still_ends_a_child_that_never_stops_at_the_timeout() -> None
     assert r.timed_out and r.cut and len(r.stdout) == 1000
 
 
+def test_cut_output_returns_after_the_leader_exits_even_if_a_child_holds_the_pipes(
+    tmp_path: Path,
+) -> None:
+    pid_file = tmp_path / "bg.pid"
+    code = (
+        "import os, sys, time\n"
+        "if os.fork() == 0:\n"
+        "    open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(60); os._exit(0)\n"
+        "while not os.path.exists(sys.argv[1]) or not open(sys.argv[1]).read(): time.sleep(0.01)\n"
+        "sys.stdout.write('hi'); sys.stdout.flush(); os._exit(3)"
+    )
+    started = time.monotonic()
+    try:
+        r = gateway.run(py(code, str(pid_file)), timeout=30, max_output=1000, cut_output=True)
+        assert time.monotonic() - started < 10.0  # not the 30 s timeout
+        assert r.returncode == 3 and not r.timed_out and r.stdout == "hi"
+    finally:
+        with contextlib.suppress(ProcessLookupError, ValueError, FileNotFoundError):
+            os.kill(int(pid_file.read_text()), signal.SIGKILL)
+
+
 def test_without_cut_output_an_overflow_still_kills_the_group() -> None:
     r = gateway.run(py("import sys; sys.stdout.write('x' * 5000)"), timeout=30, max_output=1000)
     assert r.truncated and not r.cut
