@@ -46,6 +46,10 @@ LIST_DONE_MAX_BYTES = 64 * 1024 * 1024
 """``list_done`` only: each row of the unkeyed ``--state done --limit 1000`` list carries its
 ``scope.sessions`` (up to 500 full ids), so the cap of the keyed list would be exceeded by a
 few hundred large retros."""
+LIST_DONE_MAX_NODES = 2_000_000
+"""``list_done`` only: the node cap of its parse (every other parse keeps ``parse.MAX_NODES``,
+100 000). One row has about 1100 nodes (500 session ids plus its fields), so 1000 rows need about
+1.1 million; 2 million leaves headroom. Depth limits are unchanged."""
 VERSION_MAX_BYTES = 4096
 LIST_LIMIT = 1000
 
@@ -133,12 +137,14 @@ def check_version() -> tuple[int, int, int]:
     return version
 
 
-def _document(result: gateway.CallResult, *, max_bytes: int) -> dict[str, Any]:
+def _document(
+    result: gateway.CallResult, *, max_bytes: int, max_nodes: int = parse.MAX_NODES
+) -> dict[str, Any]:
     """The JSON object a successful call printed, or ``session_audit_error``."""
     if not result.ok or not result.stdout.strip():
         raise _failed("session_audit_error")
     try:
-        document = parse.parse_text("json", result.stdout, max_bytes=max_bytes)
+        document = parse.parse_text("json", result.stdout, max_bytes=max_bytes, max_nodes=max_nodes)
     except parse.ParseError:
         raise _failed("session_audit_error") from None
     if not isinstance(document, dict):
@@ -497,7 +503,7 @@ def list_done() -> tuple[list[Listed], bool]:
     if listed.timed_out or listed.truncated or listed.returncode != 0:
         raise _failed("session_audit_error")
     try:
-        document = _document(listed, max_bytes=LIST_DONE_MAX_BYTES)
+        document = _document(listed, max_bytes=LIST_DONE_MAX_BYTES, max_nodes=LIST_DONE_MAX_NODES)
         items = _array(_field(document, "retros"), 0, LIST_LIMIT)
         truncated = _field(document, "truncated")
         _need(isinstance(truncated, bool))

@@ -817,3 +817,34 @@ def test_list_done_still_rejects_output_over_its_own_cap(
     with pytest.raises(CliError) as exc:
         retro.list_done()
     assert exc.value.details["reason"] == "session_audit_error"
+
+
+def _many_rows_listing(rows: int) -> dict[str, Any]:
+    ids = ["s"] * 500
+    return {
+        "doc": {
+            "retros": [row(scope={**row()["scope"], "sessions": ids}) for _ in range(rows)],
+            "truncated": False,
+        }
+    }
+
+
+def test_list_done_accepts_over_the_default_node_cap_that_the_keyed_list_rejects(
+    fake_script: FakeScript,
+) -> None:
+    fake_script.script("session-audit", "retro_list", _many_rows_listing(300))
+    rows, truncated = retro.list_done()
+    assert [r.id for r in rows] == [RETRO] and truncated is False
+    fake_script.script("session-audit", "retro_show", {"doc": {"candidates": [_cand()]}})
+    assert raises(RETRO, "c1").value.details["reason"] == "session_audit_error"
+
+
+def test_list_done_still_rejects_output_over_its_own_node_cap(
+    fake_script: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert retro.LIST_DONE_MAX_NODES == 2_000_000
+    monkeypatch.setattr(retro, "LIST_DONE_MAX_NODES", 150_000)
+    fake_script.script("session-audit", "retro_list", _many_rows_listing(400))
+    with pytest.raises(CliError) as exc:
+        retro.list_done()
+    assert exc.value.details["reason"] == "session_audit_error"
