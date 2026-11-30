@@ -18,7 +18,7 @@ Accept order step 13 on (docs/interface.md, Accept order and Apply recovery), fo
 Every syscall goes through ``gateway`` (a test injects a fault at any single step). Nothing here
 runs ``git``, ``patch`` or a shell. Recovery is wired into ``accept``, ``undo``, ``prune``,
 ``propose`` and ``reject`` through ``recovery.recover_all`` (which adds the recovery of drafting
-sessions); TODO(#29, #31, #37): the same call at the start of ``resolve``, ``edit`` and ``scan``
+sessions); TODO(#31, #37): the same call at the start of ``edit`` and ``scan`` (``resolve`` has it)
 when those commands exist. A ``BaseException`` (a signal, a test's simulated crash) is
 never caught below ``execute``: the intent row stays and ``recover`` settles it at the next
 command, from the files on disk and the audit records only.

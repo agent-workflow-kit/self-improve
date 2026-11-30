@@ -3,9 +3,11 @@
 ``docs/interface.md`` (propose, Order of checks) is normative. This module runs steps 1 to 10
 for every selected candidate: flags and config, versions, the retro and the candidate, the dedupe
 lookup, target resolution, the target checks, the secret screen, context files, the launch plan
-check and the one transaction that inserts the row, reserves the slot and takes the lease. It
-stores ``unresolved`` and ``refused`` rows itself (no model runs for them) and hands a
-``drafting`` row to ``model_step`` (steps 11 to 14, issues #25, #26 and #29).
+check and the one transaction that inserts the row, reserves the slot (the daily limit) and takes
+the lease. It stores ``unresolved`` and ``refused`` rows itself (no model runs for them) and hands
+a ``drafting`` row to ``_hand_off``: step 11 the ``pre-draft`` hooks, steps 12 and 13 the
+``model_step`` (stage, run, validate, store, ``--again`` promotion), step 14 the ``post-attention``
+hook-point. ``cmd_resolve`` reuses the hand-off.
 
 Fail closed: a target or an explicit context file with a secret, outside its tier or failing a
 check is refused before any session starts; an explicit context failure exits 20 for the
@@ -17,17 +19,16 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import os
-import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
 from .. import (
+    audit,
     config,
     draft,
     gateway,
+    hooks,
     idgrammar,
     leases,
     parse,
@@ -38,6 +39,7 @@ from .. import (
     resolve,
     retention,
     retro,
+    scratch,
     session,
     statedir,
     store,
@@ -98,9 +100,9 @@ def error_document(error: CliError) -> dict[str, Any]:
 # --- the model step (a seam) ------------------------------------------------------------------
 
 model_step: prepare.ModelStep = session.draft_step
-"""The hand-off: stage, start, adopt and collect (``session.draft_step``). TODO(#29): the
-``pre-draft`` hook, artifact validation (``session.artifact_step``, #27), ``--again`` promotion
-and ``post-attention`` join it. Tests replace it."""
+"""Steps 12 and 13: stage, start, adopt, collect, validate and store (``session.draft_step``,
+which ends in ``artifact.artifact_step``). The ``--again`` promotion happens inside the transition
+that stores ``ready``. Tests replace it."""
 
 
 def check_draft_tools(cfg: config.Config) -> None:
@@ -153,25 +155,11 @@ class _Launch:
             raise self._result
         return self._result
 
-    @staticmethod
-    def _private_gate_dirs() -> tuple[str, str]:
-        # todo(#29): share one private-dir helper with probe.py and remove the mkdir-failure leak
-        root = tempfile.mkdtemp(prefix="self-improve-dry-")  # 0700
-        scratch = os.path.join(root, "tmp")
-        os.mkdir(scratch, 0o700)
-        return root, scratch
-
     def _private_gate(self, launch: draft.Launch) -> draft.LaunchGate:
-        root, scratch = self._private_gate_dirs()
-        gate = draft.LaunchGate(launch, statedir.StateDir(Path(root)))
-        try:
-            gate.start_plan()
-        except CliError:
-            pass  # cached in the gate and raised again by the caller's start_plan()
-        finally:
-            for path in (scratch, root):
-                with contextlib.suppress(OSError):
-                    os.rmdir(path)
+        with scratch.private_state("self-improve-dry-") as state:
+            gate = draft.LaunchGate(launch, state)
+            with contextlib.suppress(CliError):
+                gate.start_plan()  # a failure is cached in the gate and raised again below
         gate.start_plan()  # raises the cached failure, if any
         return gate
 
@@ -195,6 +183,15 @@ class _Explicit:
         return self._result
 
 
+@dataclass(frozen=True)
+class Hand:
+    """What steps 11 to 14 need of a call (``propose`` and ``resolve`` share them)."""
+
+    db: store.Store
+    cfg: config.Config
+    inv: Invocation
+
+
 @dataclass
 class Call:
     args: argparse.Namespace
@@ -211,6 +208,11 @@ class Call:
     budget: parse.ParseBudget
     inv: Invocation
     dry_run: bool
+
+    @property
+    def hand(self) -> Hand:
+        assert self.db is not None
+        return Hand(self.db, self.cfg, self.inv)
 
 
 @dataclass
@@ -231,7 +233,7 @@ class Result:
     skipped: list[dict[str, str]] = field(default_factory=list)
 
 
-def _normalize(args: argparse.Namespace, home: str) -> tuple[str | None, tuple[str, ...]]:
+def normalize_paths(args: argparse.Namespace, home: str) -> tuple[str | None, tuple[str, ...]]:
     cwd = gateway.cwd()
     flag = (
         None
@@ -335,9 +337,15 @@ def _lookup(
     )
 
 
-def _log(call: Call, row: proposals.Proposal) -> None:
-    if not retention.log_entered(row, call.inv.actor, call.inv.decision_ids):
-        call.inv.note("warning: the log record could not be written")
+def _decision_ids(hand: Hand, hook_ids: tuple[str, ...]) -> list[str]:
+    """The ``--decision-id`` values, then a hook's, without repeats (at most the log's cap)."""
+    merged = list(dict.fromkeys([*hand.inv.decision_ids, *hook_ids]))
+    return merged[: audit.MAX_DECISION_IDS]
+
+
+def _log(hand: Hand, row: proposals.Proposal, hook_ids: tuple[str, ...] = ()) -> None:
+    if not retention.log_entered(row, hand.inv.actor, _decision_ids(hand, hook_ids)):
+        hand.inv.note("warning: the log record could not be written")
 
 
 def _candidate(call: Call, candidate_id: str) -> Outcome:
@@ -427,7 +435,7 @@ def _candidate(call: Call, candidate_id: str) -> Outcome:
     if made.kind == "existing":
         return _existing(row)
     if row.state != "drafting":
-        _log(call, row)
+        _log(call.hand, row)
         out = Outcome(candidate_id, row.state, row, warnings=warnings)
         if row.state == "refused" and refusal is not None:
             out.error = refusal
@@ -453,7 +461,7 @@ def _candidate(call: Call, candidate_id: str) -> Outcome:
             model=call.args.model,
         )
 
-    return _hand_off(call, row, lease, warnings, build)
+    return _hand_off(call.hand, row, lease, warnings, build)
 
 
 def _existing(row: proposals.Proposal) -> Outcome:
@@ -461,8 +469,34 @@ def _existing(row: proposals.Proposal) -> Outcome:
     return Outcome("", "existing", row, target_path=data["target_path"], tier=data["tier"])
 
 
+def _pre_draft(
+    hand: Hand, row: proposals.Proposal, lease: leases.Lease, prepared: prepare.Prepared
+) -> hooks.HookResult:
+    """Step 11: the ``pre-draft`` hooks, with the proposal's lease renewed while they run."""
+
+    def beat() -> None:
+        if leases.renew(hand.db, lease) is None:
+            raise session.LeaseLost
+
+    return hooks.run_pre_draft(
+        hand.cfg,
+        row,
+        candidate=prepared.candidate,
+        tier=prepared.resolved.tier,
+        model=prepared.launch.model,
+        revision=int(row.data["runs"]) + 1,
+        tick=beat,
+    )
+
+
+HOOK_ERRORS = {
+    "veto": ("hook_vetoed", "vetoed.hook_vetoed"),
+    "escalate": ("hook_escalated", "needs_human.hook_escalated"),
+}
+
+
 def _hand_off(
-    call: Call,
+    hand: Hand,
     row: proposals.Proposal,
     lease: leases.Lease,
     warnings: tuple[str, ...],
@@ -472,43 +506,67 @@ def _hand_off(
 
     The row is ``drafting`` and leased from the commit on, so every failure in here ends it
     ``failed``: a signal as ``interrupted``, any other exception as ``session_not_started``
-    (that candidate's ``internal`` error). A ``CliError`` of ``model_step`` itself is trusted to
-    have finished the row. The reserved slot stays used.
+    (that candidate's ``internal`` error). Step 11 runs the ``pre-draft`` hooks first: a veto
+    ends the row ``failed (hook_vetoed)`` and an escalation ``failed (hook_escalated)``, no model
+    runs and the reserved slot stays used. A ``CliError`` of ``model_step`` itself is trusted to
+    have finished the row. Step 14: ``post-attention`` fires (a hook-point, issue #40) when the
+    row ended ``ready`` or ``failed``.
     """
     out = Outcome(row.data["candidate_id"], "draft", warnings=warnings)
     started = False
+    hook_ids: tuple[str, ...] = ()
     try:
-        _log(call, row)
+        _log(hand, row)
         prepared = build()
-        started = True
-        model_step(prepared)
+        verdict = _pre_draft(hand, row, lease, prepared)
+        hook_ids = verdict.decision_ids
+        for warning in verdict.warnings:
+            hand.inv.note(f"warning: {warning}")
+        if verdict.verdict != "continue":
+            reason, error = HOOK_ERRORS[verdict.verdict]
+            _fail_row(hand, row, lease, reason)
+            out.error = CliError(error)
+        else:
+            started = True
+            model_step(prepared)
     except CliError as exc:
         if started:
             out.error = exc
         else:
-            _fail_row(call, row, lease, "session_not_started")
+            _fail_row(hand, row, lease, "session_not_started")
             out.error = CliError("internal")
     except Exception:
-        _fail_row(call, row, lease, "session_not_started")
+        _fail_row(hand, row, lease, "session_not_started")
         out.error = CliError("internal")
     except BaseException:  # SignalExit, KeyboardInterrupt, SystemExit: the process is ending
-        _fail_row(call, row, lease, "interrupted")
+        _fail_row(hand, row, lease, "interrupted")
         raise
-    with call.db.read() as conn:  # type: ignore[union-attr]
+    with hand.db.read() as conn:
         out.row = proposals.get(conn, row.id)
     if out.row is not None and out.row.state != "drafting":
-        _log(call, out.row)
+        _log(hand, out.row, hook_ids)
+        _attention(hand, out.row)
     return out
 
 
-def _fail_row(call: Call, row: proposals.Proposal, lease: leases.Lease, reason: str) -> None:
+ATTENTION_REASONS = {"ready": "proposal_ready", "failed": "draft_failed"}
+
+
+def _attention(hand: Hand, row: proposals.Proposal) -> None:
+    """Step 14: ``post-attention`` for a row that entered ``ready`` or ``failed`` (best effort)."""
+    reason = ATTENTION_REASONS.get(row.state)
+    if reason is not None:
+        with contextlib.suppress(Exception):
+            hooks.fire_post_attention(hand.cfg, row, reason)
+
+
+def _fail_row(hand: Hand, row: proposals.Proposal, lease: leases.Lease, reason: str) -> None:
     """``drafting`` to ``failed`` and release the lease; never raises (the original error wins)."""
-    assert call.db is not None
     with contextlib.suppress(Exception):
-        with call.db.write() as tx:
+        with hand.db.write() as tx:
             proposals.transition(tx, row.id, "draft_failed", lease=lease, reason=reason)
     with contextlib.suppress(Exception):
-        leases.release(call.db, lease)
+        leases.release(hand.db, lease)
 
 
 def execute(call: Call, candidates: list[str]) -> Result:
@@ -558,12 +616,13 @@ def _result_document(result: Result, error: CliError | None) -> dict[str, Any]:
     }
 
 
-def _launch_document(call: Call, skill: str) -> dict[str, Any]:
+def launch_document(cfg: config.Config, skill: str) -> dict[str, Any]:
+    """The ``launch`` object of a dry-run document (``propose`` and ``resolve``)."""
     return {
         "skill": skill,
         "mode": "headless",
-        "sandbox": call.cfg.get("draft.sandbox"),
-        "tools": list(call.cfg.get("draft.tools")),
+        "sandbox": cfg.get("draft.sandbox"),
+        "tools": list(cfg.get("draft.tools")),
     }
 
 
@@ -581,7 +640,7 @@ def _dry_run_document(call: Call, result: Result, skill: str) -> dict[str, Any]:
             }
             for o in result.outcomes
         ],
-        "launch": _launch_document(call, skill),
+        "launch": launch_document(call.cfg, skill),
         "warnings": warnings,
     }
 
@@ -615,7 +674,7 @@ def run(inv: Invocation) -> int:
     check_draft_tools(cfg)
     labels = _labels(args)
     tctx = resolve.build_context(cfg)
-    flag_path, context_paths = _normalize(args, tctx.home)
+    flag_path, context_paths = normalize_paths(args, tctx.home)
     db: store.Store | None = None
     try:
         if inv.dry_run:

@@ -30,8 +30,9 @@ Artifact validation (``artifact.py``, issue #27) reads ``Collected.artifact`` (c
 frozen copy) with the staged ``run_token`` and target hash and stores the outcome.
 Recovery of a leftover session by the stored id and run is ``recovery.py``; the retry of ``forget
 --purge`` is ``sessioncleanup.py`` (``forget_session`` is the one call).
-TODO(#29): the ``pre-draft`` hook, ``--again`` promotion, ``post-attention`` and the scan
-deadline (pass a ``Launch`` with the shorter timeout).
+The ``pre-draft`` hook, ``--again`` promotion (inside ``proposals.transition``) and the
+``post-attention`` hook-point are the hand-off's (``commands.cmd_propose``), around ``draft_step``.
+TODO(#37): the scan deadline (pass a ``Launch`` with the shorter timeout).
 TODO(#31): ``edit`` calls ``run_session`` with ``kind="edit"`` and stores the result.
 """
 
@@ -858,8 +859,9 @@ after it stored the row's final state. The lease is released by ``draft_step``."
 
 
 artifact_step: ArtifactStep = artifact.artifact_step
-"""The artifact validation of issue #27 (``artifact.py``); tests replace it. TODO(#29): the success
-rule around it (``--again`` promotion, ``post-attention``)."""
+"""The artifact validation of issue #27 (``artifact.py``); tests replace it. The success rule
+(``--again`` promotion in the transition that stores ``ready``, then ``post-attention``) is the
+hand-off's, after this step returns (``commands.cmd_propose``)."""
 
 
 def _keep_session(db: Store, proposal_id: str) -> bool:

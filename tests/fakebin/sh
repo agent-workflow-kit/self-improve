@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Fake ``sh`` for the hook tests: ``sh -c "<statements>"`` with statements separated by ``;``.
+
+It stands in for ``/bin/sh`` (tests set ``hooks.SHELL`` to it) because tests may not run the real
+shell. It is a Python process, so it is its own process group leader exactly like a real shell
+started by the gateway. Statements (arguments are ``shlex`` words):
+
+* ``stdin FILE``   write all of standard input to FILE
+* ``argv FILE``    write this program's argv as JSON to FILE
+* ``env FILE``     write the environment as JSON to FILE
+* ``out TEXT``     print TEXT on standard output (no newline added)
+* ``err TEXT``     print TEXT on standard error
+* ``blast N``      write N ``x`` bytes to standard output
+* ``sleep S``      sleep S seconds
+* ``exit N``       exit with status N
+* ``kill SIG``     send SIG (a name such as ``KILL`` or ``TERM``) to this process
+* ``child FILE``   start a background child in the same group that writes its pid to FILE
+* ``touch FILE``   create FILE
+* ``count FILE``   append one line to FILE (how many times a hook ran)
+
+Any other statement exits 127. Without ``-c`` it exits 2.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import signal
+import sys
+import time
+
+
+def main() -> int:
+    if len(sys.argv) != 3 or sys.argv[1] != "-c":
+        return 2
+    for statement in sys.argv[2].split(";"):
+        words = shlex.split(statement)
+        if not words:
+            continue
+        op, args = words[0], words[1:]
+        if op == "stdin":
+            with open(args[0], "wb") as handle:
+                handle.write(sys.stdin.buffer.read())
+        elif op == "argv":
+            with open(args[0], "w") as handle:
+                json.dump(sys.argv, handle)
+        elif op == "env":
+            with open(args[0], "w") as handle:
+                json.dump(dict(os.environ), handle)
+        elif op == "out":
+            sys.stdout.write(args[0] if args else "")
+            sys.stdout.flush()
+        elif op == "err":
+            sys.stderr.write(args[0] if args else "")
+            sys.stderr.flush()
+        elif op == "blast":
+            remaining = int(args[0])
+            while remaining > 0:
+                chunk = min(remaining, 65536)
+                sys.stdout.write("x" * chunk)
+                sys.stdout.flush()
+                remaining -= chunk
+        elif op == "sleep":
+            time.sleep(float(args[0]))
+        elif op == "exit":
+            sys.stdout.flush()
+            return int(args[0])
+        elif op == "kill":
+            sys.stdout.flush()
+            os.kill(os.getpid(), getattr(signal, "SIG" + args[0]))
+            time.sleep(60)
+        elif op == "child":
+            if os.fork() == 0:
+                with open(args[0], "w") as handle:
+                    handle.write(str(os.getpid()))
+                time.sleep(60)
+                os._exit(0)
+            while not os.path.exists(args[0]) or not open(args[0]).read():
+                time.sleep(0.01)
+        elif op == "touch":
+            open(args[0], "a").close()
+        elif op == "count":
+            with open(args[0], "a") as handle:
+                handle.write("x\n")
+        else:
+            return 127
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

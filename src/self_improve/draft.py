@@ -670,7 +670,7 @@ def denied_tools(tools: Iterable[str], deny: Iterable[str]) -> list[str]:
     name in ``draft.tools`` makes the tools clause mismatch on every launch.
 
     ``propose`` (``check_draft_tools``) and ``validate`` call this and exit 2 with field
-    ``draft.tools``. TODO(#29): the ``scan`` preflight does the same (not wired yet)."""
+    ``draft.tools``. TODO(#37): the ``scan`` preflight does the same (not wired yet)."""
     patterns = [d for d in deny if "(" not in d]
     patterns += [name for p in patterns for name in DENY_ALIASES.get(p, ())]
     return [t for t in tools if any(fnmatch.fnmatchcase(t, p) for p in patterns)]

@@ -70,6 +70,8 @@ class CallResult:
     timed_out: bool = False
     truncated: bool = False
     error: str | None = None
+    cut: bool = False
+    """``cut_output`` dropped output beyond the cap; the child was not killed for it."""
 
     @property
     def ok(self) -> bool:
@@ -98,6 +100,7 @@ def run(
     env: dict[str, str] | None = None,
     tick: Callable[[], None] | None = None,
     tick_seconds: float = 30.0,
+    cut_output: bool = False,
 ) -> CallResult:
     """Run ``argv`` without a shell, in its own process group, and capture bounded output.
 
@@ -120,6 +123,9 @@ def run(
     - A clean exit is final: background descendants that outlive a clean call are not killed
       (only a timeout, the output cap or an exception kill the group). ``env=None`` inherits
       this process's environment, so callers pass an explicit minimal ``env``.
+    - ``cut_output=True`` changes the cap from a kill to a cut: bytes beyond ``max_output`` on a
+      stream are read and dropped, the child keeps running (the timeout still applies) and the
+      result says ``cut``. Memory stays bounded by ``max_output`` per stream.
     - ``tick`` (optional) is called in the calling thread about every ``tick_seconds`` while the
       child runs (a lease renewal during a long call). An exception from it is an exception after
       spawn: the group is killed and reaped and the exception propagates.
@@ -150,6 +156,7 @@ def run(
     out: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
     deadline = time.monotonic() + timeout
     last_tick = time.monotonic()
+    cut_streams: set[str] | None = set() if cut_output else None
 
     def pump_tick() -> None:
         nonlocal last_tick
@@ -160,15 +167,36 @@ def run(
     pump_tick_or_none = None if tick is None else pump_tick
 
     try:
-        state = _pump(proc, stdin_bytes, out, max_output, deadline, pump_tick_or_none, tick_seconds)
+        state = _pump(
+            proc, stdin_bytes, out, max_output, deadline, pump_tick_or_none, tick_seconds,
+            cut_streams,
+        )  # fmt: skip
         if state == "done":
             state = _wait_ticking(proc, deadline, pump_tick_or_none, tick_seconds, last_tick)
         if state == "timeout" and _leader_state(proc.pid, proc) != "running":
             state = "done"  # the child exited as the deadline passed: not a timeout
-            _pump(proc, None, out, max_output, time.monotonic() + DRAIN_SECONDS)
+            _pump(
+                proc,
+                None,
+                out,
+                max_output,
+                time.monotonic() + DRAIN_SECONDS,
+                None,
+                30.0,
+                cut_streams,
+            )
         elif state != "done":
             _kill_group(proc, grace)
-            _pump(proc, None, out, max_output, time.monotonic() + DRAIN_SECONDS)
+            _pump(
+                proc,
+                None,
+                out,
+                max_output,
+                time.monotonic() + DRAIN_SECONDS,
+                None,
+                30.0,
+                cut_streams,
+            )
         proc.wait()
     except BaseException:
         _kill_group(proc, grace)
@@ -187,6 +215,7 @@ def run(
         bytes(out["stderr"][:max_output]).decode("utf-8", "replace"),
         timed_out=state == "timeout",
         truncated=state == "truncated",
+        cut=bool(cut_streams),
     )
 
 
@@ -228,6 +257,7 @@ def _pump(
     deadline: float,
     tick: Callable[[], None] | None = None,
     tick_seconds: float = 30.0,
+    cut: set[str] | None = None,
 ) -> str:
     """Feed stdin and read both streams until EOF; return done, timeout or truncated."""
     sel = selectors.DefaultSelector()
@@ -279,7 +309,10 @@ def _pump(
                 buf = out[key.data]
                 buf.extend(data)
                 if len(buf) > max_output:
-                    return "truncated"
+                    if cut is None:
+                        return "truncated"
+                    cut.add(key.data)
+                    del buf[max_output:]
         return "done"
     finally:
         sel.close()
