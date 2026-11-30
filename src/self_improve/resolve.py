@@ -188,9 +188,13 @@ def _decide(ctx: TargetContext, path: str, *, executable: bool) -> targets.TierD
     )
 
 
+class TierRefusal(CliError):
+    """A ``refused_target`` raised by the tier decision (not by a target check)."""
+
+
 def _refuse_if_refused(decision: targets.TierDecision) -> None:
     if decision.tier == "refused":
-        raise CliError("refused.refused_target", rule=decision.rule)
+        raise TierRefusal("refused.refused_target", rule=decision.rule)
 
 
 def _final_tier(ctx: TargetContext, opened: targets.OpenedTarget) -> targets.TierDecision:

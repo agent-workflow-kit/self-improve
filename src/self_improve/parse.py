@@ -492,8 +492,8 @@ def zone_is_valid(lines: list[str], *, max_bytes: int = DEFAULT_MAX_BYTES) -> bo
     return tree is None or isinstance(tree, dict)
 
 
-# TODO(#20): wiring: propose creates one ParseBudget per command and passes it through
-# edit.apply_pairs.
+# propose creates one ParseBudget per command and carries it in ``prepare.Prepared.budget``
+# (passing it to edit.apply_pairs is TODO(#27) in cmd_propose).
 # TODO(#31): wiring: edit creates one ParseBudget per command, as propose does.
 # The markdown line-form rule (mdrule.py) consumes frontmatter_zone, FENCE, FM_LINE and
 # zone_is_valid.
