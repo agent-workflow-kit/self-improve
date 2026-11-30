@@ -7,7 +7,8 @@ relative ``PATH`` entries and relative paths resolved against the call's ``cwd``
 that resolves to nothing is let through (the caller gets the ordinary "not found" error,
 which is harmless); a name containing a separator that resolves to nothing fails closed.
 Installed by an autouse fixture. The one exception to "interpreter and fakes only" is the
-syntax check ``/bin/sh -n`` with exactly that argv (the script is fed on stdin), see
+syntax check ``/bin/sh -n`` with exactly that argv (the script is fed on stdin), allowed through
+every wrapper by one predicate (``is_syntax_check``), see
 ``SYNTAX_CHECK``.
 
 Out of scope, and not caught: a child interpreter (the allowed Python, or ``sh -n`` fed a
@@ -59,8 +60,36 @@ def _resolve(name: str, env: Any, cwd: Any) -> str | None:
     return None
 
 
+SYNTAX_PROGRAM = "/bin/sh"
 SYNTAX_CHECK = ["/bin/sh", "-n"]
 """The only argv that may run ``/bin/sh``: parse stdin without running anything."""
+
+
+def is_syntax_check(program: Any, argv: Any) -> bool:
+    """True only for program ``/bin/sh`` with exactly the argv ``/bin/sh -n``. Every wrapper
+    (``Popen``, ``os.exec*``, ``os.spawn*``, ``os.posix_spawn[p]``) asks this one predicate, so
+    the allowance cannot differ between the spawn paths a Python build happens to use."""
+    if isinstance(argv, (str, bytes)):
+        return False
+    try:
+        return (
+            os.fsdecode(program) == SYNTAX_PROGRAM
+            and [  # type: ignore[arg-type]
+                os.fsdecode(a) for a in argv
+            ]
+            == SYNTAX_CHECK
+        )
+    except TypeError:
+        return False
+
+
+def exec_argv(name: str, rest: tuple[Any, ...]) -> Any:
+    """The argv an exec/spawn function was called with. ``rest`` is the positional arguments
+    after the program path: a sequence for the ``v`` forms and ``posix_spawn[p]``, the
+    arguments themselves (then the env for ``e`` forms) for the ``l`` forms."""
+    if name.startswith(("execl", "spawnl")):
+        return rest[:-1] if name.endswith(("le", "lpe")) else rest
+    return rest[0] if rest else None
 
 
 def exec_env(name: str, rest: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
@@ -99,6 +128,19 @@ def check(file: object, env: Any = None, cwd: Any = None) -> None:
         raise RealExecRefused(f"tests may not exec real binary {name!r} ({resolved})")
 
 
+def wrap(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
+    """``fn`` (an ``os`` exec/spawn function called ``name``) behind the guard."""
+
+    def guarded(file: Any, *a: Any, **k: Any) -> Any:
+        # spawn*/exec* take (mode, path) or (path); posix_spawn takes (path, ...).
+        path, rest = (a[0], a[1:]) if isinstance(file, int) and a else (file, a)
+        if not is_syntax_check(path, exec_argv(name, rest)):
+            check(path, exec_env(name, rest, k))
+        return fn(file, *a, **k)
+
+    return guarded
+
+
 def install(monkeypatch: pytest.MonkeyPatch) -> None:
     real_popen = subprocess.Popen
 
@@ -106,13 +148,12 @@ def install(monkeypatch: pytest.MonkeyPatch) -> None:
         def __init__(self, args: Any, *pargs: Any, **kwargs: Any) -> None:
             if kwargs.get("shell"):
                 raise RealExecRefused("tests may not use a shell")
-            if not kwargs.get("executable") and not isinstance(args, (str, bytes)):
-                if [os.fsdecode(a) for a in args] == SYNTAX_CHECK:
-                    super().__init__(args, *pargs, **kwargs)
-                    return
             argv0 = kwargs.get("executable") or (
                 args if isinstance(args, (str, bytes)) else args[0]
             )
+            if is_syntax_check(argv0, args):
+                super().__init__(args, *pargs, **kwargs)
+                return
             check(argv0, kwargs.get("env"), kwargs.get("cwd"))
             super().__init__(args, *pargs, **kwargs)
 
@@ -122,17 +163,6 @@ def install(monkeypatch: pytest.MonkeyPatch) -> None:
         raise RealExecRefused("tests may not call os.system")
 
     monkeypatch.setattr(os, "system", refuse_system)
-
-    def wrap(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
-        def guarded(file: Any, *a: Any, **k: Any) -> Any:
-            # spawn*/exec* take (mode, path) or (path); posix_spawn takes (path, ...).
-            if isinstance(file, int) and a:
-                check(a[0], exec_env(name, a[1:], k))
-            else:
-                check(file, exec_env(name, a, k))
-            return fn(file, *a, **k)
-
-        return guarded
 
     for name in (
         "execv", "execve", "execvp", "execvpe", "execl", "execle", "execlp", "execlpe",
