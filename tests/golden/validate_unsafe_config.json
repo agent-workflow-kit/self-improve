@@ -1,0 +1,65 @@
+{
+  "checks": [
+    {
+      "name": "config",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "config_safety",
+      "ok": false,
+      "reason": "group_writable"
+    },
+    {
+      "name": "state_dir",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "claude_session",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "session_audit",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "plugin",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "profile",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "skill_preflight",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "crontab",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "env_file",
+      "ok": true,
+      "reason": null
+    }
+  ],
+  "error": {
+    "code": "failed",
+    "message": "The config is unsafe (group_writable): <home>/.config/self-improve/config.yaml"
+  },
+  "ok": false,
+  "pinned": {
+    "claude_session": "0.45.2",
+    "session_audit": "0.30.0"
+  },
+  "unicode_version": "<unicode>",
+  "warnings": []
+}
