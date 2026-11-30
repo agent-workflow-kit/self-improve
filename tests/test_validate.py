@@ -199,7 +199,7 @@ def test_tools_the_custom_profile_denies_are_refused_with_their_aliases(
 
 
 def test_denied_tools_helper() -> None:
-    assert draft.denied_tools(["Read", "Task"], ["Task"]) == ["Task", ]  # fmt: skip
+    assert draft.denied_tools(["Read", "Task"], ["Task"]) == ["Task"]
     assert draft.denied_tools(["Read", "Agent"], ["Task"]) == ["Agent"]
     assert draft.denied_tools(["Read", "Bash"], ["Bash(x:*)"]) == []
     assert draft.denied_tools(["Read", "Write", "MultiEdit"], ["Edit"]) == ["Write", "MultiEdit"]
@@ -236,11 +236,11 @@ def test_profile_deny_aliases_and_wildcards_are_refused(
     assert code == 2 and "draft.tools" in doc["error"]["message"]
 
 
-@pytest.mark.parametrize("deny", ["5", "Read", "{Read: 1}", "null"])
+@pytest.mark.parametrize("deny", ["5", "W", "{W: 1}", "null"])
 def test_a_deny_that_is_not_a_list_names_no_tool(
     good: FakeScript, isolated_environment: Path, capsys: pytest.CaptureFixture[str], deny: str
 ) -> None:
-    custom_profile(isolated_environment, deny, "[Read, Write]")
+    custom_profile(isolated_environment, deny, "[Read, W]")
     code, doc = validate(capsys)
     assert code == 0 and by_name(doc)["config"]["ok"] is True
 
