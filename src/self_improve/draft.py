@@ -24,6 +24,7 @@ All subprocess work goes through ``gateway.run``, called as an attribute so test
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import math
@@ -31,7 +32,7 @@ import os
 import re
 import stat
 import unicodedata
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -633,6 +634,52 @@ def read_profile(path: str, *, bundled: str | None = None) -> Profile:
     return Profile(path, digest)
 
 
+# A deny of one name also covers its aliases (claude-session's ``settings_builder._DENY_ALIASES``,
+# read by path, not imported): Claude Code applies the rules of ``Edit`` to every file-edit tool
+# and treats ``Task`` and ``Agent`` as one tool.
+DENY_ALIASES: dict[str, tuple[str, ...]] = {
+    "Edit": ("Edit", "MultiEdit", "Write", "NotebookEdit"),
+    "Task": ("Task", "Agent"),
+    "Agent": ("Agent", "Task"),
+}
+
+
+def profile_deny_entries(cfg: config.Config) -> list[str]:
+    """The ``permissions.deny`` strings of the configured permission profile (the bundled one
+    when none is configured). Empty when the profile cannot be read or has no list there: the
+    ``profile`` check reports an unreadable one, and a deny that is not a list names nothing."""
+    try:
+        bundled = bundled_plugin_dir()
+        path = profile_path(cfg, Preflight(cfg.get("draft.skill"), (), bundled))
+        profile = read_profile(path, bundled=bundled)
+        data = gateway.read_nofollow(profile.path, PROFILE_MAX_BYTES).data
+        document = json.loads(canonical_profile_bytes(path, data))
+        entries = document["permissions"]["deny"]
+    except (CliError, OSError, KeyError, TypeError, ValueError):
+        return []
+    if not isinstance(entries, list):
+        return []
+    return [e for e in entries if isinstance(e, str)]
+
+
+def denied_tools(tools: Iterable[str], deny: Iterable[str]) -> list[str]:
+    """The names in ``tools`` that claude-session drops under the profile's ``deny`` entries:
+    the entries without a parenthesis are fnmatch patterns on the tool name (``Web*``,
+    ``mcp__*``), widened by ``DENY_ALIASES``. The plan's tools list is post-denial, so such a
+    name in ``draft.tools`` makes the tools clause mismatch on every launch.
+
+    TODO(#20): ``propose`` preflight calls this and exits 2 with field ``draft.tools``.
+    TODO(#29): ``scan`` preflight does the same."""
+    patterns = [d for d in deny if "(" not in d]
+    patterns += [name for p in patterns for name in DENY_ALIASES.get(p, ())]
+    return [t for t in tools if any(fnmatch.fnmatchcase(t, p) for p in patterns)]
+
+
+def denied_draft_tools(cfg: config.Config) -> list[str]:
+    """The ``draft.tools`` names the permission profile denies (see ``denied_tools``)."""
+    return denied_tools(cfg.get("draft.tools"), profile_deny_entries(cfg))
+
+
 def _below(root: str, path: str) -> list[str]:
     """The prefixes of ``path`` strictly below ``root`` (``root`` itself excluded)."""
     parts = path[len(root) :].strip("/").split("/")
@@ -869,9 +916,8 @@ def settings_ok(
     if resume and csession_dir is None:
         raise ValueError("a resume check needs csession_dir")
     return (
-        # todo(#8): config validation must refuse draft.tools names the permission profile denies
-        # (Agent, Task, WebFetch, NotebookEdit, MultiEdit...) because plan.tools is post-denial:
-        # claude-session drops denied bare names and aliases, so such a name never matches here.
+        # plan.tools is post-denial: claude-session drops denied names, so a draft.tools name the
+        # profile denies never matches here (see denied_draft_tools; TODO(#20), TODO(#29)).
         sorted(plan.tools or []) == sorted(launch.tools)
         and plan.implicit_done is False
         and plan.mode == "headless"
@@ -1055,6 +1101,3 @@ class LaunchGate:
 # --- extension point --------------------------------------------------------------------------
 # TODO(#25): staging of request.json, target and context files, and the prompt file.
 # TODO(#26): start, adopt and collect (reuses launch_flags and LaunchGate.start_plan).
-# TODO(#8): `validate` runs check_version, skill_preflight, read_profile and, with --probe, the
-#   plan check through LaunchGate (checks claude_session, plugin, profile, skill_preflight,
-#   launch_plan); the validate skeleton is #8's and is not edited here.

@@ -59,8 +59,6 @@ def uninstall(inv: Invocation) -> int:
 
 
 def run(inv: Invocation) -> int:
-    # TODO(#8): `validate` checks the crontab block state (`crontab`), the env file read from
-    # the block (`envfile.problem`, warning `env_file_unsafe`) and `scan_line_without_enable`.
     return install(inv) if inv.args.cron_action == "install" else uninstall(inv)
 
 
