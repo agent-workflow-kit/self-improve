@@ -5,12 +5,12 @@ check names with ``@check("name")``; ``run`` calls the registered ones in the do
 each on its own: a failure or an unexpected exception in one check never hides another (an
 unexpected exception becomes the failed result ``check_error``). A warning rule is a function
 ``rule(ctx) -> Iterable[str]`` registered with ``@warning``; a check may also hand warnings back in
-its result. Later issues add one entry each (``weaker_apply_guarantee``, the ``--probe`` checks
-``launch_plan`` and ``retro_list``, more scan warnings).
+its result. Later issues add one entry each (more scan warnings); the ``--probe`` checks are in
+``probe``.
 
 ``validate`` is read-only and offline: it opens the store read-only, runs no model, and calls the
-siblings only for ``--version`` (the dry-run plan check is ``--probe``). Output holds fixed
-messages and escaped text only.
+siblings only for ``--version`` (the dry-run plan and the retro list row are ``--probe``). Output
+holds fixed messages and escaped text only.
 """
 
 from __future__ import annotations
@@ -181,8 +181,7 @@ def run(ctx: Context) -> Report:
         code = "config_invalid" if name == "config" else "failed"
         try:
             if fn is None:
-                # TODO(#41): registering the real launch_plan and retro_list checks replaces
-                # this placeholder; a check with no function never passes silently.
+                # A check with no function never passes silently.
                 raise RuntimeError(name)
             result = fn(ctx) or passed(name)
         except CliError as exc:

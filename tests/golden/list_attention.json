@@ -1,0 +1,34 @@
+{
+  "proposals": [
+    {
+      "candidate_id": "c1",
+      "id": "sp-bbbbbbbb",
+      "labels": [],
+      "reason": "claude_session_error",
+      "retro_id": "ra-aaaaaaaa",
+      "revision": 0,
+      "risk": "medium",
+      "state": "failed",
+      "target_path": null,
+      "tier": null,
+      "updated_at": "2026-11-28T12:00:00.000000Z"
+    },
+    {
+      "candidate_id": "c1",
+      "id": "sp-aaaaaaaa",
+      "labels": [
+        "k=v"
+      ],
+      "reason": null,
+      "retro_id": "ra-aaaaaaaa",
+      "revision": 0,
+      "risk": "medium",
+      "state": "ready",
+      "target_path": "/w/a.md",
+      "tier": "ordinary",
+      "updated_at": "2026-06-01T12:00:00.000000Z"
+    }
+  ],
+  "truncated": false,
+  "warnings": []
+}

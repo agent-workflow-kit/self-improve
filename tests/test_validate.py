@@ -565,9 +565,10 @@ def test_config_with_probe_is_still_usage_error(capsys: pytest.CaptureFixture[st
 
 
 def test_probe_only_checks_without_a_registration_fail(
-    good: FakeScript, capsys: pytest.CaptureFixture[str]
+    good: FakeScript, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # TODO(#41): registering the real checks replaces the placeholder failure.
+    for name in ("launch_plan", "retro_list"):
+        monkeypatch.delitem(validatechecks._CHECKS, name)
     code, doc = validate(capsys, "--probe")
     checks = by_name(doc)
     assert code == 12

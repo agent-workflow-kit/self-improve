@@ -1,0 +1,19 @@
+{
+  "proposals": [
+    {
+      "candidate_id": "c1",
+      "id": "sp-dddddddd",
+      "labels": [],
+      "reason": null,
+      "retro_id": "ra-aaaaaaaa",
+      "revision": 0,
+      "risk": "medium",
+      "state": "unresolved",
+      "target_path": null,
+      "tier": null,
+      "updated_at": "2026-06-01T12:00:00.000000Z"
+    }
+  ],
+  "truncated": false,
+  "warnings": []
+}

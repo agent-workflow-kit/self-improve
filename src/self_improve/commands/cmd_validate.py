@@ -1,7 +1,8 @@
 """``validate``: offline checks; ``--probe`` adds live ones.
 
-The checks live in ``validatechecks`` (one registry entry each). The one check that reads the
-retro reader's constants, ``session_audit``, is registered here.
+The checks live in ``validatechecks`` (one registry entry each); the ``--probe`` ones in
+``probe``. The one check that reads the retro reader's constants, ``session_audit``, is
+registered here.
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ import argparse
 import unicodedata
 from typing import Any
 
-from .. import draft, retro, validatechecks
+from .. import draft, probe, retro, validatechecks  # noqa: F401  (probe registers its checks)
 from .base import CONFIG, Command, Invocation
 
 
@@ -26,10 +27,6 @@ def _check_session_audit(_ctx: validatechecks.Context) -> validatechecks.Result:
 
 def _dotted(version: tuple[int, int, int]) -> str:
     return ".".join(str(part) for part in version)
-
-
-# TODO(#41): `--probe` registers the launch_plan (LaunchGate.start_plan, once) and retro_list
-# checks with @validatechecks.check.
 
 
 def document(report: validatechecks.Report) -> dict[str, Any]:
