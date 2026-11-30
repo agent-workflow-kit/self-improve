@@ -493,9 +493,9 @@ def test_opener_must_be_within_the_first_20_lines() -> None:
     assert list(z.zone) == []  # no opener, first line 'x' is not suspect
 
 
-def test_suspect_first_with_a_late_fence_is_not_all_lines() -> None:
+def test_suspect_first_with_a_late_fence_ends_the_zone_at_it() -> None:
     text = "- item\n" + "y\n" * 25 + "---\n"
-    assert list(parse.frontmatter_zone(text).zone) == []
+    assert list(parse.frontmatter_zone(text).zone) == list(range(26))
 
 
 def test_unclosed_opener_makes_the_rest_the_zone() -> None:
@@ -902,3 +902,29 @@ def test_yaml_documents_on_both_sides_of_the_c_loader_threshold_parse_alike() ->
     big = "".join(f"k{i}: v\n" for i in range(parse.YAML_C_LOADER_MAX_INDICATORS + 10))
     assert len(load("yaml", small)) == 10  # type: ignore[arg-type]
     assert len(load("yaml", big)) == parse.YAML_C_LOADER_MAX_INDICATORS + 10  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+@pytest.mark.parametrize("bom", ["", "﻿"])
+def test_blank_lines_before_a_real_opener_do_not_push_it_out_of_the_window(
+    eol: str, bom: str
+) -> None:
+    lines = [bom] + [""] * 29 + ["---", "description: x", "---", "body"]
+    text = eol.join(lines) + eol
+    z = parse.frontmatter_zone(text)
+    assert list(z.zone) == [31]
+    assert z.frozen == frozenset(range(31))
+
+
+def test_suspect_first_line_with_only_a_late_fence_zone_runs_to_that_fence() -> None:
+    lines = ["--- x"] + [f"k{i}: v" for i in range(24)] + ["---", "body"]
+    z = parse.frontmatter_zone("\n".join(lines) + "\n")
+    assert list(z.zone) == list(range(25))
+    assert z.frozen == frozenset({0})
+
+
+def test_a_long_comment_prefix_before_frontmatter_is_the_accepted_cost() -> None:
+    # not covered; live check #43
+    lines = [f"<!-- c{i} -->" for i in range(24)] + ["---", "description: x", "---", "body"]
+    z = parse.frontmatter_zone("\n".join(lines) + "\n")
+    assert list(z.zone) == []

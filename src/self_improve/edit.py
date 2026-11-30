@@ -32,7 +32,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, NamedTuple
 
-from self_improve import hunks, parse, secrets
+from self_improve import hunks, mdrule, parse, secrets
 
 BOM = "﻿"
 RULES = (
@@ -50,9 +50,9 @@ RULES = (
     "diff_too_long",
     secrets.RULE,
     "parse",
+    *mdrule.RULES,
 )
-"""The rules this module can produce. ``frontmatter_key`` and ``exec_or_import_line``
-(TODO(#16)) are added by the issue that owns them."""
+"""The rules this module can produce (``mdrule.RULES``: the markdown line-form rule)."""
 
 TARGET_RULES = ("not_utf8", "nul_byte", "target_too_large", "bare_cr", "mixed_line_endings")
 """Why ``decode_target`` refuses a target (``refused_target`` details.rule at the call site)."""
@@ -393,7 +393,10 @@ def apply_pairs(
     if diff.max_line_bytes > hunks.MAX_HUNK_LINE_BYTES:
         raise InvalidEdit("diff_too_long", f"a hunk line is over {hunks.MAX_HUNK_LINE_BYTES} bytes")
     warnings = ("changed_share_above_half_cap",) if 2 * diff.changed_lines > cap else ()
-    # TODO(#16): the markdown line-form rule (frontmatter_key, exec_or_import_line) runs here.
+    if mdrule.is_markdown(name):  # draft and accept run this same call (an integrity rule)
+        violation = mdrule.check(target.text, post_text, diff)
+        if violation is not None:
+            raise InvalidEdit(violation.rule, violation.detail)
 
     digest = hashlib.sha256(post).hexdigest()
     if expected_post_sha256 is not None and digest != expected_post_sha256:
