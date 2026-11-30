@@ -93,7 +93,12 @@ BODY_ADDED: list[tuple[str, str]] = [
     ("use $1 and ${x}", OK),
     ("！ls", OK),  # fullwidth exclamation mark is not the syntax
     ("＠x", OK),  # fullwidth at sign likewise
-    (" !ls", OK),  # only spaces and tabs count as blanks
+    ("\u00a0!ls", EX),  # any Unicode whitespace before the bang counts
+    ("\u00a0 !ls", EX),
+    ("\u2003!ls", EX),
+    ("\u3000!ls", EX),
+    ("\u2000\t!ls", EX),
+    ("x\u00a0!ls", OK),  # a non-whitespace character before the bang
     ("​!ls", "refused_char"),
     ("⁠@x", "refused_char"),
     ("﻿!ls", "refused_char"),
@@ -332,7 +337,9 @@ CORPUS += [
     # a setext lookalike opener
     row("Title\n---\nbody\n", "body", "other", FK),
     row("Title\n---\nbody\n", "Title", "Heading", FK),
-    row("Title\n---\nbody\n---\nmore\n", "more", "other", OK),
+    row(
+        "Title\n---\nbody\n---\nmore\n", "more", "other", FK
+    ),  # the early-rule zone is not a mapping
     row("Title\n===\nbody\n", "body", "other", OK),
     # a multi-line description cannot be edited (documented cost)
     row("---\ndescription: >\n  folded\n---\nbody\n", "folded", "unfolded", FK),
@@ -390,20 +397,36 @@ CORPUS += [
     row("intro\x85more\n---\nname: x\n---\nbody\n", "more", "mor", FK),
     row("intro\x85more\n---\nname: x\n---\nbody\n", "body", "other", OK),
     row("intro\x85more\n---\nname: x\n---\nbody\n", "body", "body\n!ls", EX),
-    row("---\ndescription: a b\n---\nbody\n", "body", "body 2", OK),
+    row("---\ndescription: a b\n---\nbody\n", "body", "body 2", FK),
     row("---\ndescription: a b\n---\nbody\n", "a b", "c", FK),
     row("---\ndescription: a\x0cb\n---\nbody\n", "description: a\x0cb", "description: c", FK),
     row("# T\nx\x0b!ls\nbody\n", "body", "body 2", OK),
     row("# T\nx\x0b!ls\nbody\n", "x", "y", OK),  # the unchanged fragment is not added
+    row("# T\nx\x0b\u3000y\nbody\n", "\u3000y", "\u3000!ls", EX),
+    row("# T\nx\x85\u00a0y\nbody\n", "\u00a0y", "\u00a0!ls", EX),
     row("# T\nx\x1c@y\nbody\n", "body", "body 2", OK),
     row("# T\nbody\n", "body", "body\n!ls\x00", "refused_char"),
 ]
 
-# --- a pre-existing bad zone does not block an edit that leaves the zone alone ----------------
+# --- a pre-existing bad zone blocks even a body-only edit ----------------
 CORPUS += [
-    row("---\ndescription: a\ndescription: b\n---\nbody\n", "body", "body 2", OK),
-    row("---\ndescription: a: b\n---\nbody\n", "body", "body 2", OK),
+    row("---\ndescription: a\ndescription: b\n---\nbody\n", "body", "body 2", FK),
+    row("---\ndescription: a: b\n---\nbody\n", "body", "body 2", FK),
     row("---\ndescription: a\ndescription: b\n---\nbody\n", "description: a", "description: c", FK),
+]
+# --- the 20-line window cannot be bypassed (round 1) ------------------------------------------
+BLANKS = "\n" * 30
+LATE_SUSPECT = "--- x\n" + "".join(f"key{i}: v\n" for i in range(24)) + "---\nbody\n"
+CORPUS += [
+    row(BLANKS + SK, "name: x", "name: y", FK),
+    row(BLANKS + SK, "name: x", "name: x\nallowed-tools: Bash", FK),
+    row(BLANKS + SK, "Old text", "New text", OK),
+    row(BLANKS + SK, "line one", "line one\n!ls", EX),
+    row(BLANKS.replace("\n", "\r\n") + SK.replace("\n", "\r\n"), "name: x", "name: y", FK),
+    row("﻿" + BLANKS + SK, "name: x", "name: y", FK),
+    row(LATE_SUSPECT, "key3: v", "key3: w", FK),
+    row(LATE_SUSPECT, "key3: v", "key3: v\nallowed-tools: Bash", FK),
+    row(LATE_SUSPECT, "--- x", "--- y", FK),
 ]
 
 
@@ -494,6 +517,9 @@ def test_check_is_a_pure_function_of_the_images_and_the_diff() -> None:
         ("a@b.c", True),
         ("", False),
         ("！x", False),
+        ("\u00a0!x", True),
+        ("\u3000!x", True),
+        ("\u2003\t!x", True),
     ],
 )
 def test_added_line_violation(line: str, refused: bool) -> None:
@@ -631,9 +657,15 @@ CLAUSES: list[tuple[str, str, list[tuple[str, str, str]], list[tuple[str, str, s
         [(SK, "Old text", "a -- b")],
     ),
     (
-        "never add a line that starts with an exclamation mark (after optional blanks)",
-        "must not add a line that starts with an exclamation mark after optional blanks",
-        [(SK, "line one", "line one\n!x"), (SK, "line one", "line one\n \t!x")],
+        "never add a line that starts with an exclamation mark "
+        "(after optional whitespace of any kind)",
+        "must not add a line that starts with an exclamation mark "
+        "after optional whitespace of any kind",
+        [
+            (SK, "line one", "line one\n!x"),
+            (SK, "line one", "line one\n \t!x"),
+            (SK, "line one", "line one\n\u3000!x"),
+        ],
         [(SK, "line one", "line one\nx!")],
     ),
     (

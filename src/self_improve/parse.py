@@ -447,6 +447,8 @@ def frontmatter_zone(text: str) -> FrontmatterZone:
         suspect = probe.lstrip(" \t")[:1] in ("-", ".", "+")
     fences = [i for i, line in enumerate(lines) if FENCE.fullmatch(line)]
     opener = next((i for i in fences if i < FRONTMATTER_OPENER_LINES), None)
+    if opener is None and first is not None and FENCE.fullmatch(lines[first]):
+        opener = first  # blank lines before a real opener cannot push it out of the window
     frozen: set[int] = set()
     if first is not None:
         frozen.add(first)
@@ -455,8 +457,9 @@ def frontmatter_zone(text: str) -> FrontmatterZone:
         closer = next((i for i in fences if i > opener), None)
         end = len(lines) if closer is None else closer
         zone = range(opener + 1, end)
-    elif suspect and not fences:
-        zone = range(len(lines))
+    elif suspect and first is not None:
+        # no opener: from the suspect first line to the first (late) fence line, or to the end
+        zone = range(first if fences else 0, fences[0] if fences else len(lines))
     else:
         zone = range(0)
     return FrontmatterZone(zone=zone, frozen=frozenset(frozen))

@@ -34,7 +34,7 @@ FENCE = parse.FENCE
 FM_LINE = parse.FM_LINE
 EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 """A whole token that is a plain email address; use with ``fullmatch``."""
-_BANG_START = re.compile(r"[ \t]*!")
+_BANG_START = re.compile(r"\s*!")
 _NOT_TOKEN_SEPARATOR = re.compile(r"[^ \t\r\n]+")
 
 
@@ -53,10 +53,11 @@ def is_markdown(name: str) -> bool:
 def added_line_violation(line: str) -> str | None:
     """The reason an added line is refused as ``exec_or_import_line``, or ``None``.
 
-    Refused: a line that starts with ``!`` after spaces or tabs, a line with ``!`` next to a
+    Refused: a line whose characters before the first ``!`` are all Unicode
+    whitespace (any count, none included), a line with ``!`` next to a
     backtick, and a token (a run of characters other than space, tab, CR and LF) with ``@``
     followed by any other character unless the whole token is an email address. Lookalike
-    characters (fullwidth, no-break space, zero width) are not ``!`` or ``@`` and are not matched.
+    characters (fullwidth, zero width) are not ``!`` or ``@`` and are not matched.
     """
     if _BANG_START.match(line):
         return "a line starts with an exclamation mark"
@@ -159,7 +160,7 @@ def check(pre: str, post: str, diff: hunks.Diff) -> Violation | None:
     if before.frozen_text() != after.frozen_text():
         return Violation(FRONTMATTER_KEY, "the frozen lines differ between the images")
     zone = after.zone_lines()
-    if zone != before.zone_lines() and not parse.zone_is_valid(zone):
+    if not parse.zone_is_valid(zone):
         return Violation(
             FRONTMATTER_KEY,
             "the frontmatter zone repeats a key, holds a foreign line break or is not a mapping",
