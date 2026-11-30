@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "refused",
+    "details": {
+      "reason": "refused_target",
+      "rule": "bare_cr"
+    },
+    "message": "The target is refused."
+  }
+}
