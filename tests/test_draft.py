@@ -1170,7 +1170,7 @@ def resume_gate(
     launch, state = parts
     over.setdefault("cwd", "/fake/csession/work")
     fake.script("claude-session", "resume_dry_run", {"doc": good_doc(launch, **over)})
-    return draft.LaunchGate(launch, state).resume_plan(SESSION, "/fake/csession")
+    return draft.LaunchGate(launch, state).resume_plan(SESSION, "/fake/csession", 2)
 
 
 def test_resume_accepts_the_carried_cwd_and_repo_origins(
@@ -1206,6 +1206,15 @@ def test_resume_cwd_origin_must_be_fixed_or_carried(
     assert reason(exc) == (12, "launch_settings_mismatch")
 
 
+@pytest.mark.parametrize("run", [1, 3, 99])
+def test_resume_plan_for_another_run_number_is_a_mismatch(
+    fake_script: FakeScript, gate_parts: tuple[draft.Launch, statedir.StateDir], run: int
+) -> None:
+    with pytest.raises(CliError) as exc:
+        resume_gate(fake_script, gate_parts, run=run)  # the plan says run N, we record run 2
+    assert reason(exc) == (12, "launch_settings_mismatch")
+
+
 def test_resume_cwd_must_be_the_session_work_dir(
     fake_script: FakeScript, gate_parts: tuple[draft.Launch, statedir.StateDir]
 ) -> None:
@@ -1225,7 +1234,7 @@ def test_resume_cwd_is_compared_by_realpath(
     fake_script.script(
         "claude-session", "resume_dry_run", {"doc": good_doc(launch, cwd=str(alias / "work"))}
     )
-    assert draft.LaunchGate(launch, state).resume_plan(SESSION, str(session))
+    assert draft.LaunchGate(launch, state).resume_plan(SESSION, str(session), 2)
     # a work dir that is a symlink elsewhere does not match
     elsewhere = tmp_path / "other"
     elsewhere.mkdir()
@@ -1233,7 +1242,7 @@ def test_resume_cwd_is_compared_by_realpath(
         "claude-session", "resume_dry_run", {"doc": good_doc(launch, cwd=str(elsewhere))}
     )
     with pytest.raises(CliError) as exc:
-        draft.LaunchGate(launch, state).resume_plan(SESSION, str(session))
+        draft.LaunchGate(launch, state).resume_plan(SESSION, str(session), 2)
     assert reason(exc) == (12, "launch_settings_mismatch")
 
 
@@ -1243,7 +1252,7 @@ def test_would_refuse_live_on_resume_is_already_running(
     launch, state = gate_parts
     fake_script.script("claude-session", "resume_dry_run", {"exit": 20})
     with pytest.raises(CliError) as exc:
-        draft.LaunchGate(launch, state).resume_plan(SESSION, "/fake/csession")
+        draft.LaunchGate(launch, state).resume_plan(SESSION, "/fake/csession", 2)
     assert reason(exc) == (20, "already_running")
 
 
@@ -1258,7 +1267,7 @@ def test_other_refusals_on_resume_are_claude_session_error(
         {"exit": 20, "doc": good_doc(launch, would_refuse=refusal)},
     )
     with pytest.raises(CliError) as exc:
-        draft.LaunchGate(launch, state).resume_plan(SESSION, "/fake/csession")
+        draft.LaunchGate(launch, state).resume_plan(SESSION, "/fake/csession", 2)
     assert reason(exc) == (12, "claude_session_error")
 
 
@@ -1268,7 +1277,7 @@ def test_resume_exit_10_is_session_gone(
     launch, state = gate_parts
     fake_script.script("claude-session", "resume_dry_run", {"exit": 10})
     with pytest.raises(CliError) as exc:
-        draft.LaunchGate(launch, state).resume_plan(SESSION, "/fake/csession")
+        draft.LaunchGate(launch, state).resume_plan(SESSION, "/fake/csession", 2)
     assert reason(exc) == (20, "session_gone")
 
 
@@ -1282,7 +1291,7 @@ def test_resume_would_fail_gives_mismatch_with_end_reason(
         {"exit": 12, "doc": good_doc(launch, would_fail="plugin_dir_missing")},
     )
     with pytest.raises(CliError) as exc:
-        draft.LaunchGate(launch, state).resume_plan(SESSION, "/fake/csession")
+        draft.LaunchGate(launch, state).resume_plan(SESSION, "/fake/csession", 2)
     assert exc.value.details["end_reason"] == "plugin_dir_missing"
 
 
@@ -1294,7 +1303,7 @@ def test_resume_is_not_cached_and_needs_a_valid_id(
     assert [c["step"] for c in fake_script.calls("claude-session")] == ["resume_dry_run"] * 2
     launch, state = gate_parts
     with pytest.raises(ValueError):
-        draft.LaunchGate(launch, state).resume_plan("--evil", "/x")
+        draft.LaunchGate(launch, state).resume_plan("--evil", "/x", 2)
 
 
 def test_permission_label_ok() -> None:

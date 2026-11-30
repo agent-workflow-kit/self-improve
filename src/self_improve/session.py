@@ -138,8 +138,9 @@ OUTCOME_ROWS: dict[str, MapRow] = {
     ),  # fmt: skip
     "not-started": MapRow("session_not_started", "failed.session_not_started"),
 }
-"""Item 10 of the interface, one row per claude-session outcome except ``done``. The tests derive
-the same table again from the interface text."""
+"""Item 10 of the interface, one row per claude-session outcome except ``done``.
+``tests/test_session.py`` (``EXEC_ROWS``) restates the table by hand and runs every row end to
+end; a change to the interface table needs both changed together."""
 
 
 def _error(name: str, message: str | None = None, **details: Any) -> CliError:
@@ -366,6 +367,8 @@ class _Progress:
     run: int | None = None
     recorded: bool = False
     closed: bool = False
+    lost: bool = False
+    """The lease was taken over: nothing is written any more (the new holder's to recover)."""
 
 
 def deadline_seconds(launch: draft.Launch) -> float:
@@ -398,7 +401,11 @@ def stop_session(csession_id: str, heartbeat: _Heartbeat | None = None) -> bool:
 
 def cleanup_session(csession_id: str) -> bool:
     """``claude-session forget <id> --purge --json`` (60 s), best effort: never raises for a
-    failed call and never blocks a result (``prune`` retries; TODO(#28))."""
+    failed call and never blocks a result (``prune`` retries).
+
+    TODO(#28): a ``forget --purge`` that exits 12 with ``purged: false`` leaves the session
+    forgotten, so a retry exits 10: the retry must treat exit 10 as already forgotten, parse
+    ``forget.json`` and not loop on ``purged: false``. Deferred: recovery is issue #28's."""
     if csdocs.SESSION_ID_RE.fullmatch(csession_id) is None:
         raise ValueError("csession_id must be a claude-session id")
     result = gateway.run(
@@ -449,8 +456,9 @@ def _close(
     artifact: csdocs.Artifact | None = None,
 ) -> None:
     """Close the open run record (once): with the failure's closed names, or, for a ``done``
-    run, its outcome and the hash of the frozen artifact."""
-    if not progress.recorded or progress.closed or progress.run is None:
+    run, its outcome and the hash of the frozen artifact. It closes by key (proposal and run), so
+    a record whose commit landed just before a signal is closed too; with no row it is a no-op."""
+    if progress.closed or progress.lost or progress.run is None:
         return
     outcome = failure.outcome if failure is not None else None
     end_reason = failure.end_reason if failure is not None else None
@@ -513,13 +521,18 @@ def run_session(job: Job) -> Collected:
     try:
         return _run(job, heartbeat, progress)
     except LeaseLost:
+        progress.lost = True
         raise _error("refused.already_running") from None
     except SessionFailure as exc:
         _settle_failure(job, progress, exc)
         raise
     except BaseException as exc:
-        _abort(job, progress, exc)
+        _abort(job, heartbeat, progress, exc)
         raise
+    finally:
+        if not progress.lost:  # the run ended: its per-run outcome file goes
+            with contextlib.suppress(Exception):
+                _clear_outcome_file(job.gate.state, job.proposal_id)
 
 
 def _settle_failure(job: Job, progress: _Progress, exc: SessionFailure) -> None:
@@ -528,18 +541,36 @@ def _settle_failure(job: Job, progress: _Progress, exc: SessionFailure) -> None:
         _close(job, progress, exc.failure)
 
 
-def _abort(job: Job, progress: _Progress, exc: BaseException) -> None:
-    if progress.csession_id is not None:
-        with contextlib.suppress(Exception):
-            stop_session(progress.csession_id)
-        with contextlib.suppress(Exception):
-            _close(job, progress, None, "unknown")
+def _abort(job: Job, heartbeat: _Heartbeat, progress: _Progress, exc: BaseException) -> None:
+    """End the run after an exception or a signal. Every step runs even when an earlier one is
+    interrupted by a second signal (that signal is raised after the last step). A lost lease
+    ends the steps: nothing is written after a takeover."""
+    pending: BaseException | None = None
+
+    def step(action: Callable[[], object]) -> None:
+        nonlocal pending
+        if progress.lost:
+            return
+        try:
+            action()
+        except LeaseLost:
+            progress.lost = True
+        except Exception:  # noqa: BLE001  (best effort: the original exception propagates)
+            pass
+        except BaseException as signal_exit:  # a second signal: finish the steps, then raise it
+            pending = pending or signal_exit
+
+    csession_id = progress.csession_id
+    if csession_id is not None:
+        step(lambda: _end_unconfirmed(job, heartbeat, progress, csession_id, take_back=False))
+        step(lambda: _close(job, progress, None, "unknown"))
         if job.kind == "draft":  # a first draft that is interrupted ends failed: forget it
-            with contextlib.suppress(Exception):
-                cleanup_session(progress.csession_id)
+            step(lambda: cleanup_session(csession_id))
     if job.kind == "edit" and not isinstance(exc, Exception) and progress.run is not None:
-        with contextlib.suppress(Exception):
-            fail_revision(job.db, job.lease, interrupted(), run=progress.run)
+        run = progress.run
+        step(lambda: fail_revision(job.db, job.lease, interrupted(), run=run))
+    if pending is not None:
+        raise pending
 
 
 def interrupted() -> Failure:
@@ -571,8 +602,7 @@ def _run(job: Job, heartbeat: _Heartbeat, progress: _Progress) -> Collected:
     argv += ["--outcome-file", outcome_path(state, job.proposal_id), "--json"]
     result = _call(argv, deadline_seconds(job.launch), heartbeat, grace=KILL_WAIT, env=env)
     if result.timed_out:
-        with contextlib.suppress(Exception):
-            stop_session(csession_id, heartbeat)
+        _end_unconfirmed(job, heartbeat, progress, csession_id)
         raise SessionFailure(claude_session_error())
     outcome, failure = classify_run(
         step,
@@ -588,12 +618,9 @@ def _run(job: Job, heartbeat: _Heartbeat, progress: _Progress) -> Collected:
             seen = _status(heartbeat, csession_id, staged.run)
             if seen is not None:
                 cost, turns = seen.cost_usd, seen.num_turns
-        elif outcome is None and failure.reason is not None:
-            # no consistent outcome: the run may be live or pending, so end it (exact id)
-            with contextlib.suppress(Exception):
-                stop_session(csession_id, heartbeat)
-        if outcome is None and job.kind == "edit":
-            _take_back_unallocated_run(job, heartbeat, progress)
+        elif outcome is None:
+            # no consistent outcome: the run may be live or pending; end it when it is ours
+            _end_unconfirmed(job, heartbeat, progress, csession_id, stop=failure.reason is not None)
         raise SessionFailure(failure, cost_usd=cost, num_turns=turns)
     assert outcome is not None
     seen = _status(heartbeat, csession_id, staged.run)
@@ -607,21 +634,61 @@ def _run(job: Job, heartbeat: _Heartbeat, progress: _Progress) -> Collected:
     )  # fmt: skip
 
 
-def _take_back_unallocated_run(job: Job, heartbeat: _Heartbeat, progress: _Progress) -> None:
-    """A ``resume`` that printed no outcome may have refused before it allocated its run: when
-    ``status`` shows ``current_run`` below the run we recorded, the run never existed."""
-    assert job.csession_id is not None and progress.run is not None
-    result = _call([PROGRAM, "status", job.csession_id, "--json"], STATUS_TIMEOUT, heartbeat)
+def _stop_quietly(csession_id: str, heartbeat: _Heartbeat | None) -> None:
+    """``stop_session`` that never fails the caller, except for a lost lease (``LeaseLost``)."""
+    try:
+        stop_session(csession_id, heartbeat)
+    except LeaseLost:
+        raise
+    except Exception:  # noqa: BLE001  (best effort)
+        pass
+
+
+def _end_unconfirmed(
+    job: Job,
+    heartbeat: _Heartbeat,
+    progress: _Progress,
+    csession_id: str,
+    *,
+    stop: bool = True,
+    take_back: bool = True,
+) -> None:
+    """A run without a consistent outcome: end it when it is ours.
+
+    A first draft's session is ours alone, so its exact id is stopped. An edit's session is the
+    kept one: ``status`` first, and ``stop`` only when its ``current_run`` is the run we recorded
+    and that run is live. A ``current_run`` below it means claude-session never allocated the run
+    (taken back with ``take_back``); above it, someone else's later run is never stopped.
+    """
+    if job.kind == "draft":
+        if stop:
+            _stop_quietly(csession_id, heartbeat)
+        return
+    run = progress.run
+    if run is None:
+        return
+    result = _call([PROGRAM, "status", csession_id, "--json"], STATUS_TIMEOUT, heartbeat)
     if not result.ok:
         return
     try:
         seen = csdocs.parse_status(result.stdout)
     except csdocs.DocError:
         return
-    if seen.csession_id == job.csession_id and seen.current_run < progress.run:
-        with job.db.write() as tx:
-            proposals.unrecord_run(tx, job.proposal_id, progress.run, lease=job.lease)
-        progress.recorded = False
+    if seen.csession_id != csession_id:
+        return
+    if seen.current_run < run:
+        if take_back:
+            with job.db.write() as tx:
+                proposals.unrecord_run(tx, job.proposal_id, run, lease=job.lease)
+            progress.recorded = False
+        return
+    if (
+        stop
+        and seen.current_run == run
+        and seen.run == run
+        and seen.run_state in csdocs.LIVE_STATES
+    ):
+        _stop_quietly(csession_id, heartbeat)
 
 
 def _dir_matches(plan_cwd: str, csession_dir: str, csession_id: str) -> bool:
@@ -672,12 +739,10 @@ def _start(job: Job, heartbeat: _Heartbeat, progress: _Progress) -> csdocs.Start
         raise SessionFailure(claude_session_error()) from None
     _record(job, progress, started.csession_id, started.run)
     if started.run != staged.run:
-        with contextlib.suppress(Exception):
-            stop_session(started.csession_id, heartbeat)
+        _stop_quietly(started.csession_id, heartbeat)
         raise SessionFailure(claude_session_error())
     if not _dir_matches(plan.cwd, started.csession_dir, started.csession_id):
-        with contextlib.suppress(Exception):
-            stop_session(started.csession_id, heartbeat)  # cancels the pending run
+        _stop_quietly(started.csession_id, heartbeat)  # cancels the pending run
         raise SessionFailure(
             _failure("session_not_started", _error("failed.launch_settings_mismatch"))
         )

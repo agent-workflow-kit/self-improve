@@ -62,6 +62,20 @@ def steps(script: FakeScript) -> list[str]:
     return [c["step"] for c in script.calls("claude-session")]
 
 
+def outcome_file(pid: str) -> Path:
+    return Path(os.environ["XDG_STATE_HOME"]) / "self-improve" / "outcomes" / f"{pid}.json"
+
+
+def leaks(argv: list[str], kw: dict[str, Any], needle: str = HOSTILE) -> list[str]:
+    """Where ``needle`` appears in one ``gateway.run`` call: per argv element, stdin, env."""
+    found = [f"argv[{i}]" for i, a in enumerate(argv) if needle in a]
+    if needle in (kw.get("stdin") or ""):
+        found.append("stdin")
+    env = kw.get("env") or {}
+    found += [f"env[{k}]" for k, v in env.items() if needle in k or needle in v]
+    return found
+
+
 def argv_of(script: FakeScript, step: str) -> list[str]:
     (call,) = [c for c in script.calls("claude-session") if c["step"] == step]
     return call["argv"]
@@ -162,10 +176,18 @@ def test_a_done_run_reaches_the_artifact_step_and_the_session_is_kept(
         stored = db.conn.execute("SELECT artifact_sha256 FROM runs").fetchone()[0]
     assert stored == got.artifact.sha256
     assert lease_count() == 0 and slots() == 1
+    assert not outcome_file(doc["proposals"][0]["id"]).exists()  # per-run file, deleted at the end
+
+
+def test_the_hostile_text_checker_flags_a_planted_leak() -> None:
+    assert leaks(["claude-session", "start", "--x", f"a{HOSTILE}b"], {}) == ["argv[3]"]
+    assert leaks(["claude-session"], {"stdin": HOSTILE}) == ["stdin"]
+    assert leaks(["claude-session"], {"env": {"K": HOSTILE, "P": "ok"}}) == ["env[K]"]
+    assert leaks(["claude-session", "start"], {"env": {"K": "v"}, "stdin": None}) == []
 
 
 def test_the_start_call_carries_every_flag_and_only_validated_values(
-    fake: FakeScript, seam: Seam, work: Path, capsys: pytest.CaptureFixture[str]
+    fake: FakeScript, seam: Seam, work: Path, capsys: pytest.CaptureFixture[str], spy: Spy
 ) -> None:
     set_candidates(fake, {**candidate("c1"), "proposal": HOSTILE, "target_hint": HOSTILE})
     code, doc, _ = propose(capsys, work, "--label", "k=v")
@@ -184,7 +206,10 @@ def test_the_start_call_carries_every_flag_and_only_validated_values(
     inputs = flag("--input-file")
     assert [os.path.basename(p) for p in inputs] == ["request.json", "target.md"]
     for call in fake.calls():
-        assert HOSTILE not in json.dumps(call["argv"]) + call["stdin"]
+        assert all(HOSTILE not in a for a in call["argv"]) and HOSTILE not in call["stdin"]
+    assert {spy.step(a) for a, _ in spy.calls} >= {"start", "exec", "status"}
+    for call_argv, kw in spy.calls:
+        assert leaks(call_argv, kw) == [], call_argv
     # the staged files are removed again when the run ends
     assert not os.path.exists(prompt) and not os.path.exists(inputs[0])
 
@@ -297,6 +322,7 @@ def test_every_outcome_row_maps_to_its_exit_reason_and_state(
     assert doc["proposals"][0]["state"] == "failed" and doc["proposals"][0]["reason"] == stored
     assert seam.seen == [] and lease_count() == 0 and slots() == 1
     assert row("csession_id, runs") == (ID, 1)
+    assert not outcome_file(pid).exists()
     (closed,) = run_rows()
     assert closed[:3] == (1, "draft", ID) and closed[3] != "open" and closed[4] == token
     # a failed row's session is forgotten (purged), never kept
@@ -401,6 +427,7 @@ def test_the_outcome_file_is_read_when_stdout_is_empty(
     status, doc, _ = propose(capsys, work)
     assert status == 18 and doc["error"]["details"]["reason"] == "session_failed"
     assert len(pid_holder) == 1
+    assert not Path(pid_holder[0]).exists()
 
 
 def test_a_leftover_outcome_file_is_removed_before_a_run_starts(
@@ -566,7 +593,7 @@ def test_a_signal_during_the_run_stops_the_session_and_fails_the_row_interrupted
 
     def renew(_db: Any, lease: Any) -> Any:
         count.append(1)
-        if len(count) > 2:
+        if len(count) == 3:
             raise sigexit.SignalExit(143)
         return lease
 
@@ -574,6 +601,7 @@ def test_a_signal_during_the_run_stops_the_session_and_fails_the_row_interrupted
     fake.script("claude-session", "exec", {"delay": 8})
     path = skill(work)
     assert main(["propose", RETRO, "--candidate", "c1", "--target", str(path)]) == 143
+    assert not list((Path(os.environ["XDG_STATE_HOME"]) / "self-improve" / "outcomes").iterdir())
     assert row("state, reason, csession_id") == ("failed", "interrupted", ID)
     assert argv_of(fake, "stop") == ["stop", ID, "--grace", "5s", "--json"]
     assert steps(fake).index("stop") > steps(fake).index("exec")
@@ -714,3 +742,129 @@ def test_each_call_has_its_documented_timeout_and_a_bounded_output(
     assert timeouts["forget"] == 60.0
     for argv, kw in spy.calls:
         assert kw.get("max_output") is not None, argv
+
+
+def test_a_second_signal_during_the_abort_still_closes_the_run_and_forgets_the_session(
+    fake: FakeScript, seam: Seam, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(leases, "RENEW_SECONDS", 0.2)
+    count: list[int] = []
+
+    def renew(_db: Any, lease: Any) -> Any:
+        count.append(1)
+        if len(count) == 3:
+            raise sigexit.SignalExit(143)
+        if "stop" in steps(fake):
+            raise sigexit.SignalExit(130)  # the second signal, while stop runs
+        return lease
+
+    monkeypatch.setattr(leases, "renew", renew)
+    fake.script("claude-session", "exec", {"delay": 8})
+    fake.script("claude-session", "stop", {"delay": 5})
+    path = skill(work)
+    assert main(["propose", RETRO, "--candidate", "c1", "--target", str(path)]) == 130
+    assert run_rows()[0][3] != "open"
+    assert "forget" in steps(fake)
+    assert lease_count() == 0 and seam.seen == []
+
+
+def test_a_lease_taken_over_during_the_abort_writes_nothing(
+    fake: FakeScript, seam: Seam, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(leases, "RENEW_SECONDS", 0.2)
+    count: list[int] = []
+
+    def renew(_db: Any, lease: Any) -> Any:
+        count.append(1)
+        if len(count) == 3:
+            raise sigexit.SignalExit(143)
+        return None if "stop" in steps(fake) else lease
+
+    monkeypatch.setattr(leases, "renew", renew)
+    fake.script("claude-session", "exec", {"delay": 8})
+    fake.script("claude-session", "stop", {"delay": 5})
+    path = skill(work)
+    assert main(["propose", RETRO, "--candidate", "c1", "--target", str(path)]) == 143
+    assert run_rows()[0][3] == "open" and "forget" not in steps(fake)
+
+
+def test_a_lease_taken_over_during_the_deadline_stop_writes_nothing(
+    fake: FakeScript, seam: Seam, work: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    monkeypatch.setattr(session, "deadline_seconds", lambda _launch: 0.6)
+    monkeypatch.setattr(session, "KILL_WAIT", 1.0)
+    monkeypatch.setattr(leases, "RENEW_SECONDS", 0.2)
+    real = leases.renew
+    monkeypatch.setattr(
+        leases, "renew", lambda db, lease: None if "stop" in steps(fake) else real(db, lease)
+    )
+    fake.script("claude-session", "exec", {"delay": 8})
+    fake.script("claude-session", "stop", {"delay": 5})
+    code, doc, _ = propose(capsys, work)
+    assert code == 20 and doc["error"]["details"]["reason"] == "already_running"
+    assert run_rows()[0][3] == "open" and "forget" not in steps(fake)
+    assert row("state") == ("drafting",)
+
+
+def test_a_signal_between_the_commit_and_the_recorded_flag_still_closes_the_run(
+    fake: FakeScript, seam: Seam, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Hit(session._Progress):
+        def __setattr__(self, name: str, value: Any) -> None:
+            if name == "recorded" and value is True:
+                raise sigexit.SignalExit(143)
+            super().__setattr__(name, value)
+
+    monkeypatch.setattr(session, "_Progress", Hit)
+    path = skill(work)
+    assert main(["propose", RETRO, "--candidate", "c1", "--target", str(path)]) == 143
+    assert run_rows()[0][3] != "open"
+    assert "exec" not in steps(fake) and "stop" in steps(fake)
+
+
+MARK = "MARKER-8c1f-never-echoed"
+
+
+def _everything_stored() -> str:
+    """The database dump and every file below the state directory (the log included)."""
+    parts: list[str] = []
+    with store.open_store() as db:
+        parts += [line for line in db.conn.iterdump()]
+    root = Path(os.environ["XDG_STATE_HOME"])
+    for path in root.rglob("*"):
+        if path.is_file() and not path.is_symlink() and path.suffix not in (".db", ".sqlite"):
+            parts.append(path.read_bytes().decode("utf-8", "replace"))
+    return "\n".join(parts)
+
+
+def _marked(doc: dict[str, Any]) -> dict[str, Any]:
+    return {"message": MARK, "report": {"reason": MARK, "summary": MARK}, **doc}
+
+
+@pytest.mark.parametrize("scenario", ["outcome", "done", "start-envelope", "exec-envelope"])
+def test_text_claude_session_prints_is_never_echoed_or_stored(
+    fake: FakeScript, seam: Seam, work: Path, capsys: pytest.CaptureFixture[str], scenario: str
+) -> None:
+    status_doc = {"run": {"message": MARK, "report": {"reason": MARK, "summary": MARK}}}
+    envelope = {"error": {"message": MARK, "hint": MARK}}
+    fake.script("claude-session", "status", {"doc": status_doc, "stderr": MARK})
+    if scenario == "outcome":
+        fake.script(
+            "claude-session", "exec",
+            {"outcome": "failed", "doc": _marked({}), "stderr": MARK},
+        )  # fmt: skip
+    elif scenario == "start-envelope":
+        fake.script("claude-session", "start", {"exit": 12, "doc": envelope, "stderr": MARK})
+    elif scenario == "exec-envelope":
+        fake.script("claude-session", "exec", {"exit": 20, "doc": envelope, "stderr": MARK})
+    else:
+        fake.script("claude-session", "exec", {"doc": _marked({}), "stderr": MARK})
+    capsys.readouterr()
+    path = skill(work)
+    main(["propose", RETRO, "--candidate", "c1", "--target", str(path), "--json"])
+    out = capsys.readouterr()
+    assert MARK not in out.out and MARK not in out.err
+    assert MARK not in _everything_stored()
+    # the scripted text really was printed by the fake, so the check is not vacuous
+    assert any(c["step"] in ("status", "exec", "start") for c in fake.calls("claude-session"))

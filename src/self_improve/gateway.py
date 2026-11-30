@@ -149,10 +149,7 @@ def run(
     try:
         state = _pump(proc, stdin_bytes, out, max_output, deadline, tick, tick_seconds)
         if state == "done":
-            try:
-                proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired:
-                state = "timeout"
+            state = _wait_ticking(proc, deadline, tick, tick_seconds)
         if state == "timeout" and _leader_state(proc.pid, proc) != "running":
             state = "done"  # the child exited as the deadline passed: not a timeout
             _pump(proc, None, out, max_output, time.monotonic() + DRAIN_SECONDS)
@@ -178,6 +175,31 @@ def run(
         timed_out=state == "timeout",
         truncated=state == "truncated",
     )
+
+
+def _wait_ticking(
+    proc: subprocess.Popen[bytes],
+    deadline: float,
+    tick: Callable[[], None] | None,
+    tick_seconds: float,
+) -> str:
+    """Wait for the child after both pipes hit EOF: ``done`` or ``timeout``. ``tick`` still runs
+    every ``tick_seconds`` (a child may close its pipes and keep running)."""
+    next_tick = time.monotonic() + tick_seconds
+    while True:
+        now = time.monotonic()
+        remaining = max(0.0, deadline - now)
+        wait = remaining if tick is None else min(remaining, max(0.0, next_tick - now))
+        try:
+            proc.wait(timeout=wait)
+            return "done"
+        except subprocess.TimeoutExpired:
+            pass
+        if time.monotonic() >= deadline:
+            return "timeout"
+        if tick is not None and time.monotonic() >= next_tick:
+            tick()
+            next_tick = time.monotonic() + tick_seconds
 
 
 def _not_started(argv: list[str], error: str) -> CallResult:
@@ -263,17 +285,21 @@ def _kill_group(proc: subprocess.Popen[bytes], grace: float) -> None:
         return  # reaped elsewhere: the group id may belong to someone else now
     _signal_group(pgid, signal.SIGTERM)
     end = time.monotonic() + grace
-    if hasattr(os, "waitid"):
-        state = _leader_state(pgid, proc)
-        while time.monotonic() < end and state == "running":
-            time.sleep(0.01)
+    reaped = False
+    try:
+        if hasattr(os, "waitid"):
             state = _leader_state(pgid, proc)
-        if state == "reaped":
-            return
-    else:
-        while (left := end - time.monotonic()) > 0:
-            time.sleep(min(0.01, left))
-    _signal_group(pgid, signal.SIGKILL)
+            while time.monotonic() < end and state == "running":
+                time.sleep(0.01)
+                state = _leader_state(pgid, proc)
+            reaped = state == "reaped"
+        else:
+            while (left := end - time.monotonic()) > 0:
+                time.sleep(min(0.01, left))
+    finally:
+        # a signal during the wait must still end the group (the leader is not reaped here)
+        if not reaped:
+            _signal_group(pgid, signal.SIGKILL)
 
 
 def _signal_group(pgid: int, sig: signal.Signals) -> None:

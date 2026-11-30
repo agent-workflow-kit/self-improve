@@ -35,6 +35,16 @@ from .test_session import (
 )
 
 
+def live_run(current: int = 2, run: int | None = None) -> dict[str, Any]:
+    """A ``status`` document of a run that is still working (an exec/resume that has not ended)."""
+    return {
+        "current_run": current,
+        "state": "working",
+        "run": {"run": current if run is None else run, "state": "working", "report": None,
+                "outcome": None, "end_reason": None, "exit_code": None},
+    }  # fmt: skip
+
+
 class Edit:
     """A ``ready``-ish proposal with a kept session, and a ``Job`` for its second run."""
 
@@ -205,10 +215,45 @@ def test_the_resume_deadline_stops_the_exact_session(
     monkeypatch.setattr(session, "deadline_seconds", lambda _launch: 0.6)
     monkeypatch.setattr(session, "KILL_WAIT", 1.0)
     fake.script("claude-session", "resume", {"delay": 8})
+    fake.script("claude-session", "status", {"doc": live_run(2)})
     with pytest.raises(session.SessionFailure) as exc:
         session.run_session(edit.job())
     assert exc.value.failure.reason == "claude_session_error"
+    assert steps(fake)[-2:] == ["status", "stop"]
+    last = [c for c in fake.calls("claude-session") if c["step"] == "status"][-1]
+    assert last["argv"] == ["status", ID, "--json"]
     assert argv_of(fake, "stop") == ["stop", ID, "--grace", "5s", "--json"]
+
+
+@pytest.mark.parametrize(
+    "doc",
+    [
+        {},  # current_run 1: claude-session never allocated run 2
+        live_run(3),  # someone else's later run
+        {"current_run": 2, "run": {"run": 2}},  # run 2 exists but is final
+    ],
+)
+def test_a_resume_without_an_outcome_does_not_stop_a_run_that_is_not_ours_or_not_live(
+    edit: Edit, fake: FakeScript, monkeypatch: pytest.MonkeyPatch, doc: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(session, "deadline_seconds", lambda _launch: 0.6)
+    monkeypatch.setattr(session, "KILL_WAIT", 1.0)
+    fake.script("claude-session", "resume", {"delay": 8})
+    fake.script("claude-session", "status", {"doc": doc})
+    with pytest.raises(session.SessionFailure):
+        session.run_session(edit.job())
+    assert "stop" not in steps(fake)
+
+
+def test_a_resume_that_printed_nothing_stops_only_the_live_run_we_recorded(
+    edit: Edit, fake: FakeScript
+) -> None:
+    fake.script("claude-session", "resume", {"raw": "", "exit": 1})
+    fake.script("claude-session", "status", {"doc": live_run(2)})
+    with pytest.raises(session.SessionFailure):
+        session.run_session(edit.job())
+    assert argv_of(fake, "stop") == ["stop", ID, "--grace", "5s", "--json"]
+    assert row("runs") == (2,)
 
 
 def test_a_signal_during_a_revision_notes_interrupted_and_stops_the_session(
@@ -219,12 +264,13 @@ def test_a_signal_during_a_revision_notes_interrupted_and_stops_the_session(
 
     def renew(_db: Any, lease: Any) -> Any:
         count.append(1)
-        if len(count) > 2:
+        if len(count) == 3:
             raise sigexit.SignalExit(130)
         return lease
 
     monkeypatch.setattr(leases, "renew", renew)
     fake.script("claude-session", "resume", {"delay": 8})
+    fake.script("claude-session", "status", {"doc": live_run(2)})
     with pytest.raises(sigexit.SignalExit):
         session.run_session(edit.job())
     err = edit.revision_error()
@@ -265,3 +311,102 @@ def test_a_done_revision_with_a_sandbox_that_was_not_active_is_never_read(
     with pytest.raises(session.SessionFailure) as exc:
         session.run_session(edit.job())
     assert exc.value.failure.reason == "claude_session_error"
+
+
+def test_a_signal_during_a_revision_does_not_stop_a_run_that_is_not_ours(
+    edit: Edit, fake: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(leases, "RENEW_SECONDS", 0.2)
+    count: list[int] = []
+
+    def renew(_db: Any, lease: Any) -> Any:
+        count.append(1)
+        if len(count) == 3:
+            raise sigexit.SignalExit(130)
+        return lease
+
+    monkeypatch.setattr(leases, "renew", renew)
+    fake.script("claude-session", "resume", {"delay": 8})
+    fake.script("claude-session", "status", {"doc": {"current_run": 1}})
+    with pytest.raises(sigexit.SignalExit):
+        session.run_session(edit.job())
+    assert "stop" not in steps(fake)
+    assert "status" in steps(fake)
+
+
+def _lose_lease_once_stop_runs(
+    fake: FakeScript, monkeypatch: pytest.MonkeyPatch, first_signal_at: int | None = None
+) -> None:
+    """``renew`` raises a signal at call ``first_signal_at``, and reports the lease taken over as
+    soon as the session ``stop`` has been called."""
+    monkeypatch.setattr(leases, "RENEW_SECONDS", 0.2)
+    count: list[int] = []
+
+    def renew(_db: Any, lease: Any) -> Any:
+        count.append(1)
+        if first_signal_at is not None and len(count) == first_signal_at:
+            raise sigexit.SignalExit(130)
+        return None if "stop" in steps(fake) else lease
+
+    monkeypatch.setattr(leases, "renew", renew)
+
+
+def test_a_lease_taken_over_during_the_deadline_stop_writes_nothing(
+    edit: Edit, fake: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session, "deadline_seconds", lambda _launch: 0.6)
+    monkeypatch.setattr(session, "KILL_WAIT", 1.0)
+    fake.script("claude-session", "resume", {"delay": 8})
+    fake.script("claude-session", "status", {"doc": live_run(2)})
+    fake.script("claude-session", "stop", {"delay": 5})
+    _lose_lease_once_stop_runs(fake, monkeypatch)
+    with pytest.raises(CliError) as exc:
+        session.run_session(edit.job())
+    assert exc.value.details["reason"] == "already_running"
+    assert run_rows()[-1][:4] == (2, "edit", ID, "open")  # not closed after the takeover
+    assert edit.revision_error() is None and row("runs") == (2,)
+
+
+def test_a_lease_taken_over_during_the_abort_writes_nothing(
+    edit: Edit, fake: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake.script("claude-session", "resume", {"delay": 8})
+    fake.script("claude-session", "status", {"doc": live_run(2)})
+    fake.script("claude-session", "stop", {"delay": 5})
+    _lose_lease_once_stop_runs(fake, monkeypatch, first_signal_at=3)
+    with pytest.raises(sigexit.SignalExit):
+        session.run_session(edit.job())
+    assert "stop" in steps(fake)
+    assert run_rows()[-1][:4] == (2, "edit", ID, "open")
+    assert edit.revision_error() is None  # no "interrupted" note either
+
+
+def test_a_second_signal_during_the_abort_still_closes_the_run_and_notes_it(
+    edit: Edit, fake: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(leases, "RENEW_SECONDS", 0.2)
+    count: list[int] = []
+
+    def renew(_db: Any, lease: Any) -> Any:
+        count.append(1)
+        if len(count) == 3:
+            raise sigexit.SignalExit(130)
+        if "stop" in steps(fake):
+            raise sigexit.SignalExit(143)  # the second signal, while stop runs
+        return lease
+
+    monkeypatch.setattr(leases, "renew", renew)
+    fake.script("claude-session", "resume", {"delay": 8})
+    fake.script("claude-session", "status", {"doc": live_run(2)})
+    fake.script("claude-session", "stop", {"delay": 5})
+    with pytest.raises(sigexit.SignalExit) as exc:
+        session.run_session(edit.job())
+    assert exc.value.code == 143  # the later signal propagates, after the steps ran
+    assert run_rows()[-1][3] != "open"
+    err = edit.revision_error()
+    assert err is not None and err["reason"] == "interrupted"
+
+
+def test_the_outcome_file_is_gone_after_a_revision(edit: Edit) -> None:
+    session.run_session(edit.job())
+    assert not Path(session.outcome_path(edit.prepared.gate.state, edit.pid)).exists()
