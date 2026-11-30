@@ -79,6 +79,21 @@ def outcome(run: int = 1, token: str = "done", end_reason: str | None = None) ->
     }
 
 
+def status_labels() -> list[str]:
+    """What the real ``status`` returns: every label of the session as sorted ``key=value`` text,
+    always with ``kind=improve``. The fake keeps no sessions, so they are the ``--label`` values of
+    the last ``start`` it logged (a status call before any start has only ``kind=improve``)."""
+    labels = {"kind=improve"}
+    log = core.load_config().get("log")
+    if log and os.path.exists(log):
+        with open(log, encoding="utf-8") as fh:
+            starts = [json.loads(x) for x in fh if x.strip()]
+        for call in [c for c in starts if c["tool"] == TOOL and c["step"] == "start"][-1:]:
+            argv = call["argv"]
+            labels |= {argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--label"}
+    return sorted(labels)
+
+
 def status(run: int = 1) -> dict:
     return {
         "csession_id": SESSION,
@@ -93,7 +108,7 @@ def status(run: int = 1) -> dict:
         "tainted_at": None,
         "tainted_by_run": None,
         "forked_from": None,
-        "labels": [],
+        "labels": status_labels(),
         "repo": None,
         "mode": "headless",
         "current_run": run,
@@ -262,9 +277,18 @@ def start_doc(run: int = 1) -> dict:
     }
 
 
-def stop_doc(run: int = 1, dry: bool = False, ended: bool = True) -> dict:
+STOP_VARIANTS = ("live", "canceled", "orphan")
+"""What ``stop`` reports (claude-session v0.45.2, stopper.py) when it did something: ``live`` a
+live run stopped by signal, ``canceled`` a pending run (no wrapper) canceled without a signal,
+``orphan`` a dead wrapper with a live child: stop signals the child and records the final state
+itself. A script picks one with ``{"variant": "<name>"}`` on the ``stop`` step."""
+
+
+def stop_doc(
+    run: int = 1, dry: bool = False, ended: bool = True, variant: str | None = None
+) -> dict:
     # validated against the pinned stop.json (tests/test_fakes.py, tests/test_csdocs.py)
-    return {
+    doc = {
         "csession_id": SESSION,
         "run": run,
         "already_final": ended,
@@ -278,6 +302,26 @@ def stop_doc(run: int = 1, dry: bool = False, ended: bool = True) -> dict:
         "end_reason": "normal" if ended else None,
         "recorded_by_stop": False,
     }
+    if variant == "live":
+        doc.update(
+            already_final=False, ended=True, run_exit_code=15, state="killed", outcome="killed",
+            end_reason="stopped",
+            signals=[{"pid": 4241, "role": "wrapper", "signal": "SIGTERM"}],
+        )  # fmt: skip
+    elif variant == "canceled":
+        doc.update(
+            already_final=False, canceled=True, ended=True, run_exit_code=12,
+            state="not-started", outcome="not-started", end_reason="canceled", signals=[],
+        )  # fmt: skip
+    elif variant == "orphan":
+        doc.update(
+            already_final=False, ended=True, run_exit_code=17, state="lost", outcome="lost",
+            end_reason="lost", recorded_by_stop=True,
+            signals=[{"pid": 4243, "role": "child", "signal": "SIGTERM"}],
+        )  # fmt: skip
+    elif variant is not None:
+        raise ValueError(f"unknown stop variant {variant!r}")
+    return doc
 
 
 def forget_doc(dry: bool = False, purge: bool = False, purged: bool = True) -> dict:
@@ -460,6 +504,8 @@ def main(argv: list[str]) -> int:
         )
     step, doc = entry
     spec = core.begin(TOOL, step, argv, stdin)
+    if step == "stop" and spec.get("variant") is not None:
+        doc = stop_doc(run, dry, variant=spec["variant"])
     default_exit = 0
     token = spec.get("outcome")
     if token is not None:

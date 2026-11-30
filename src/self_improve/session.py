@@ -412,16 +412,19 @@ there). ``live``: exit 20, refused because the session is live (stop it first; r
 DONE_FORGET = ("purged", "unpurged", "gone")
 
 
-def forget_session(csession_id: str) -> ForgetOutcome:
+def forget_session(csession_id: str, tick: Callable[[], None] | None = None) -> ForgetOutcome:
     """``claude-session forget <id> --purge --json`` (60 s). Never raises for a failed call and
     never blocks a result; ``prune`` retries what is not in ``DONE_FORGET`` (``forget.json`` of
-    claude-session v0.45.2, ``docs/interface.md`` forget section)."""
+    claude-session v0.45.2, ``docs/interface.md`` forget section). ``tick`` is called about every
+    30 s while the call waits (a lease renewal)."""
     if csdocs.SESSION_ID_RE.fullmatch(csession_id) is None:
         raise ValueError("csession_id must be a claude-session id")
     result = gateway.run(
         [PROGRAM, "forget", csession_id, "--purge", "--json"],
         timeout=FORGET_TIMEOUT,
         max_output=MAX_CALL_OUTPUT,
+        tick=tick,
+        tick_seconds=float(leases.RENEW_SECONDS),
     )
     if result.returncode is None or result.timed_out or result.truncated:
         return "failed"

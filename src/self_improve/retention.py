@@ -139,9 +139,10 @@ def run(
     """A real prune run. A live ``prune`` lease makes it a no-op with the warning
     ``already_running`` (exit 0, design guide 4.3).
 
-    The lease is renewed before each phase (expiry, delete, slot prune, log). When a renewal
-    finds the lease taken over, the run stops at once: no further write and no prune log record,
-    and the report carries ``already_running``.
+    The lease is renewed before each phase (expiry, delete, slot prune, log), before each row and
+    between the calls of a row in the recovery, the session sweep and the run-file sweep. When a
+    renewal finds the lease taken over, the run stops at once: no further write and no prune log
+    record, and the report carries ``already_running``.
     """
     report = Report()
     try:
@@ -173,6 +174,8 @@ def run(
                 return report
         report.recoveries.extend(recovery.recovered)
         report.removed.temp_files += recovery.temp_files
+        report.removed.sessions += recovery.sessions  # forgotten by the recovery of a draft
+        report.removed.session_artifacts += recovery.session_artifacts
         report.warnings.extend(recovery.warnings)
         report.notes.extend(recovery.notes)
         report.expired = proposals.expire_open(db, open_seconds=windows.open, now=when)
@@ -201,7 +204,7 @@ def run(
         _prune_pre_images(db, windows, when, report)
         if not _renew(db, lease, report):
             return report
-        _prune_run_files(db, report)
+        _prune_run_files(db, lease, report)
         if not _renew(db, lease, report):
             return report
         report.log_failed = not _log_run(db, report, actor, decision_ids)
@@ -227,10 +230,14 @@ def _prune_sessions(db: Store, lease: leases.Lease, report: Report) -> set[str] 
     return swept.pending
 
 
-def _prune_run_files(db: Store, report: Report) -> None:
+def _prune_run_files(db: Store, lease: leases.Lease, report: Report) -> None:
     from . import statedir
 
-    removed, incomplete = sessioncleanup.sweep_run_files(db, statedir.StateDir(db.path.parent))
+    removed, incomplete = sessioncleanup.sweep_run_files(
+        db,
+        statedir.StateDir(db.path.parent),
+        lambda: leases.renew(db, lease) is not None,  # before each proposal
+    )
     report.removed.temp_files += removed
     if incomplete and "cleanup_incomplete" not in report.warnings:
         report.warnings.append("cleanup_incomplete")

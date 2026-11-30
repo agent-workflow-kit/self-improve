@@ -13,13 +13,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from self_improve import artifact, csdocs, gateway, leases, proposals, session, store
+from self_improve import (
+    apply,
+    artifact,
+    csdocs,
+    gateway,
+    leases,
+    proposals,
+    recovery,
+    retention,
+    session,
+    store,
+)
 from self_improve.cli import main
 from self_improve.commands import cmd_propose
 
@@ -36,6 +48,7 @@ from .test_propose import (  # noqa: F401  (fixtures)
     set_candidates,
     skill,
     work,
+    write_config,
 )
 from .test_session import ID, Spy, row, run_rows, steps  # noqa: F401
 
@@ -92,11 +105,16 @@ def recover(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, Any, s
     return code, (json.loads(out.out) if out.out.strip() else None), out.err
 
 
+def real_labels(pid: str) -> list[str]:
+    """The labels a real ``status`` shows: all of them, sorted, with ``kind=improve``."""
+    return sorted(["kind=improve", "owner=self-improve", f"proposal={pid}", f"retro={RETRO}"])
+
+
 def status_script(fake: FakeScript, pid: str, *specs: dict[str, Any]) -> None:
     labelled = []
     for spec in specs:
         doc = dict(spec.get("doc", {}))
-        doc.setdefault("labels", ["owner=self-improve", f"proposal={pid}"])
+        doc.setdefault("labels", real_labels(pid))
         labelled.append({**spec, "doc": doc})
     fake.script("claude-session", "status", *labelled)
 
@@ -235,6 +253,7 @@ def test_a_kill_after_the_id_was_stored_stops_a_pending_session_before_failing(
     assert run_rows() == [(1, "draft", ID, "open", None, None)]
     lease_expires(clock)
     status_script(fake, pid, STARTING, KILLED)  # stop cancels the pending run
+    fake.script("claude-session", "stop", {"variant": "canceled"})
     before = calls_so_far(fake)
     code, doc, _ = recover_without_kill(monkeypatch, capsys)
     assert code == 0 and state_row() == ("failed", "runner_lost")
@@ -243,6 +262,7 @@ def test_a_kill_after_the_id_was_stored_stops_a_pending_session_before_failing(
     assert stop["argv"] == ["stop", ID, "--grace", "5s", "--json"]
     assert run_rows() == [(1, "draft", ID, "killed", "killed", "stopped")]
     assert doc["recoveries"][0]["result"] == "runner_lost"
+    assert doc["removed"]["sessions"] == 1  # the forget of recovery is counted by prune
     schemacheck.assert_valid(doc, "cli/prune.json")
 
 
@@ -254,10 +274,13 @@ def test_a_kill_during_the_exec_stops_the_running_session_before_collecting(
     _, pid = propose_and_die(work)
     lease_expires(clock)
     status_script(fake, pid, WORKING, KILLED)
+    fake.script("claude-session", "stop", {"variant": "orphan"})  # a dead wrapper, a live child
     before = calls_so_far(fake)
     code, doc, _ = recover_without_kill(monkeypatch, capsys)
     names = csteps(fake, before)
     assert names.index("stop") < names.index("forget") and names[0] == "status"
+    (stop,) = [c for c in fake.calls("claude-session")[before:] if c["step"] == "stop"]
+    assert stop["argv"] == ["stop", ID, "--grace", "5s", "--json"]
     assert state_row() == ("failed", "runner_lost") and "exec" not in names
 
 
@@ -337,6 +360,39 @@ def test_a_target_that_changed_since_the_run_staged_is_stale(
     status_script(fake, pid, finished_with(artifact_report(tmp_path, pid)))
     code, doc, _ = recover_without_kill(monkeypatch, capsys)
     assert state_row() == ("stale", None) and doc["recoveries"][0]["result"] == "stale"
+
+
+def test_a_changed_target_is_stale_before_any_other_validation_failure(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:  # fmt: skip
+    """Documented order: the stored staged hash is compared first, so a changed target is
+    ``stale`` even when the artifact would also fail an earlier step (here the marker)."""
+    monkeypatch.setattr(session, "artifact_step", lambda *a: (_ for _ in ()).throw(Crash()))
+    path, pid = propose_and_die(work)
+    lease_expires(clock)
+    path.write_text(TEXT + "An edit made while the tool was dead.\n")
+    spec = finished_with(artifact_report(tmp_path, pid, marker="not the marker"))
+    status_script(fake, pid, spec)
+    recover_without_kill(monkeypatch, capsys)
+    assert state_row() == ("stale", None)
+
+
+def test_a_marker_of_the_configured_skill_is_accepted_by_recovery(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:  # fmt: skip
+    """The ``--skill`` flag of the dead call is not stored: the bundled skill's and the configured
+    skill's markers are both accepted."""
+    monkeypatch.setattr(session, "artifact_step", lambda *a: (_ for _ in ()).throw(Crash()))
+    _, pid = propose_and_die(work)
+    lease_expires(clock)
+    write_config(
+        Path(os.environ["HOME"]), "draft:\n  skill: acme:rewrite\n  skill_marker: CONFIGURED\n"
+    )
+    status_script(fake, pid, finished_with(artifact_report(tmp_path, pid, marker="CONFIGURED")))
+    recover_without_kill(monkeypatch, capsys)
+    assert state_row() == ("ready", None)
 
 
 def test_a_gone_target_is_stale_too(
@@ -654,6 +710,7 @@ def test_an_open_edit_run_that_is_running_is_stopped_first_by_its_exact_id(
     edit_row: store.Store, fake: FakeScript, capsys: pytest.CaptureFixture[str]
 ) -> None:
     edit_status(fake, WORKING, KILLED)
+    fake.script("claude-session", "stop", {"variant": "live"})
     recover(capsys)
     names = csteps(fake)
     assert names[:2] == ["status", "stop"]
@@ -854,3 +911,287 @@ def test_status_report_is_the_one_rule_for_the_live_path_and_recovery() -> None:
     doc = fakedocs.status(1)
     doc["current_run"] = 2  # a later run is another run's
     assert session.status_report(csdocs.parse_status(json.dumps(doc)), **kw) is None
+
+
+# --- review round 1 ---------------------------------------------------------------------------
+
+
+def test_an_unpurged_forget_of_recovery_is_counted_and_noted_by_prune(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    kill_at(monkeypatch, "exec")
+    _, pid = propose_and_die(work)
+    lease_expires(clock)
+    status_script(fake, pid, STARTING, KILLED)
+    fake.script("claude-session", "forget", {"exit": 12})  # forgotten, purged: false
+    code, doc, err = recover_without_kill(monkeypatch, capsys)
+    assert doc["removed"]["sessions"] == 1 and "claude-session removes" in err
+    code, doc, _ = recover(capsys)  # recorded as done: nothing more
+    assert doc["removed"]["sessions"] == 0 and csteps(fake).count("forget") == 1
+
+
+def test_a_gone_session_forgotten_by_recovery_is_not_counted(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    kill_at(monkeypatch, "exec")
+    _, pid = propose_and_die(work)
+    lease_expires(clock)
+    status_script(fake, pid, STARTING, KILLED)
+    fake.script("claude-session", "forget", {"exit": 10})
+    code, doc, _ = recover_without_kill(monkeypatch, capsys)
+    assert doc["removed"]["sessions"] == 0
+
+
+def test_a_finished_run_of_a_row_with_no_stored_target_hash_is_runner_lost(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:  # fmt: skip
+    """A run recorded before migration 5 has no ``runs.target_sha256``: nothing can be replayed."""
+    monkeypatch.setattr(session, "artifact_step", lambda *a: (_ for _ in ()).throw(Crash()))
+    _, pid = propose_and_die(work)
+    spec = finished_with(artifact_report(tmp_path, pid))
+    with store.open_store() as db, db.write() as tx:
+        tx.execute("UPDATE runs SET target_sha256 = NULL")
+    lease_expires(clock)
+    status_script(fake, pid, spec)
+    code, doc, _ = recover_without_kill(monkeypatch, capsys)
+    assert code == 0 and state_row() == ("failed", "runner_lost")
+    assert doc["recoveries"][0]["result"] == "runner_lost"
+
+
+def test_a_live_session_of_ours_on_another_run_is_left_untouched_and_pending(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    kill_at(monkeypatch, "exec")
+    _, pid = propose_and_die(work)
+    lease_expires(clock)
+    other = {
+        "doc": {**WORKING["doc"], "current_run": 2, "run": {**WORKING["doc"]["run"], "run": 2}}
+    }
+    status_script(fake, pid, other)
+    before = calls_so_far(fake)
+    code, doc, _ = recover_without_kill(monkeypatch, capsys)
+    assert code == 0 and doc["recoveries"] == [] and state_row() == ("drafting", None)
+    assert csteps(fake, before) == ["status"]  # nothing stopped, nothing forgotten
+    assert run_rows()[0][3] == "open"
+
+
+def test_a_schema_invalid_status_on_a_session_fails_the_row_without_a_stop_and_prune_retries(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    kill_at(monkeypatch, "exec")
+    _, pid = propose_and_die(work)
+    lease_expires(clock)
+    fake.script("claude-session", "status", {"doc": {"state": "no-such-state"}})
+    before = calls_so_far(fake)
+    code, doc, _ = recover_without_kill(monkeypatch, capsys)
+    assert state_row() == ("failed", "runner_lost")
+    assert "stop" not in csteps(fake, before) and "forget" not in csteps(fake, before)
+    assert doc["warnings"] == ["cleanup_incomplete"]  # the ownership stays unknown: retried
+    with store.open_store() as db:
+        assert db.conn.execute("SELECT COUNT(*) FROM session_cleanup").fetchone()[0] == 0
+    status_script(fake, pid, {})  # a valid answer with the labels
+    code, doc, _ = recover(capsys)
+    assert doc["removed"]["sessions"] == 1 and csteps(fake)[-1] == "forget"
+
+
+def test_the_close_of_a_validated_run_is_fenced_on_the_lease(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:  # fmt: skip
+    kill_at(monkeypatch, "exec", after=True)  # the run ended, the process died before closing it
+    _, pid = propose_and_die(work)
+    assert run_rows()[0][3] == "open"
+    lease_expires(clock)
+    status_script(fake, pid, finished_with(artifact_report(tmp_path, pid)))
+    real_judge = artifact.judge
+
+    def stolen(*args: Any, **kw: Any) -> Any:
+        got = real_judge(*args, **kw)
+        with store.open_store() as db, db.write() as tx:  # taken over after the last renewal
+            tx.execute("UPDATE leases SET token = 'someone-else' WHERE object_id = ?", (pid,))
+        return got
+
+    monkeypatch.setattr(gateway, "run", _REAL["run"])
+    monkeypatch.setattr(artifact, "judge", stolen)
+    code, doc, _ = recover(capsys)
+    assert code == 0 and doc["recoveries"] == []
+    assert state_row() == ("drafting", None) and run_rows()[0][3] == "open"  # nothing written
+
+
+def test_a_row_that_is_recovered_logs_a_failed_log_record_as_a_note(
+    lost_row: store.Store, fake: FakeScript, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    monkeypatch.setattr(retention, "log_entered", lambda *a, **k: False)
+    code, doc, err = recover(capsys)
+    assert code == 0 and apply.LOG_FAILED_NOTE in err
+
+
+def test_prune_renews_its_lease_between_the_steps_of_a_recovery_row(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    kill_at(monkeypatch, "exec")
+    _, pid = propose_and_die(work)
+    lease_expires(clock)
+    status_script(fake, pid, STARTING, KILLED)
+    seen: list[str] = []
+    real = leases.renew
+    monkeypatch.setattr(
+        leases, "renew", lambda d, lease: (seen.append(lease.object_id), real(d, lease))[1]
+    )
+    counted: list[int] = []
+    real_rs = recovery.recover_sessions
+
+    def wrapped(db: Any, cfg: Any, report: Any, between: Any = None) -> None:
+        start = len(seen)
+        real_rs(db, cfg, report, between)
+        counted.append(seen[start:].count("prune"))
+
+    monkeypatch.setattr(recovery, "recover_sessions", wrapped)
+    recover_without_kill(monkeypatch, capsys)
+    # the row, then before each of status, stop, status and the forget
+    assert counted and counted[0] >= 5
+
+
+def test_a_prune_lease_lost_inside_a_recovery_row_stops_before_the_next_call(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    kill_at(monkeypatch, "exec")
+    _, pid = propose_and_die(work)
+    lease_expires(clock)
+    status_script(fake, pid, STARTING, KILLED)
+    before = calls_so_far(fake)
+    real = leases.renew
+    answers = {"n": 0}
+
+    def renew(d: Any, lease: Any) -> Any:
+        if lease.object_id == "prune":
+            answers["n"] += 1
+            if answers["n"] > 4:  # phases and the row are fine; the next step finds it taken
+                return None
+        return real(d, lease)
+
+    monkeypatch.setattr(leases, "renew", renew)
+    recover_without_kill(monkeypatch, capsys)
+    assert "forget" not in csteps(fake, before) and state_row() == ("drafting", None)
+
+
+def two_lost_rows(db: store.Store) -> None:
+    from .test_proposals import raw as _raw
+
+    for n, pid in enumerate(("sp-aaaaaaaa", "sp-bbbbbbbb")):
+        _raw(db, pid, "drafting", target=f"/t/{n}", cand=f"c{n}")
+        leases.acquire(db, pid)
+        with db.write() as tx:
+            tx.execute("UPDATE proposals SET csession_id = ?, runs = 1 WHERE id = ?", (ID, pid))
+            tx.execute(
+                "INSERT INTO runs (proposal_id, run_number, kind, run_token, csession_id, state,"
+                " target_sha256) VALUES (?, 1, 'draft', ?, ?, 'open', ?)",
+                (pid, "t" * 16, ID, "a" * 64),
+            )
+
+
+@pytest.mark.parametrize("script", [{"exit": 1}, {"exit": 1, "delay": 0.2}])
+def test_a_status_that_fails_is_tried_once_per_pass(
+    isolated_environment: Path, clock: Clock, fake: FakeScript,
+    capsys: pytest.CaptureFixture[str], script: dict[str, Any],
+) -> None:  # fmt: skip
+    for sub in ("", ".config"):
+        (isolated_environment / sub).chmod(0o700)
+    with store.open_store() as db:
+        two_lost_rows(db)
+        clock.advance(leases.EXPIRY_SECONDS + 60)
+    fake.script("claude-session", "status", script)
+    code, doc, _ = recover(capsys)
+    assert code == 0 and doc["recoveries"] == []
+    assert csteps(fake) == ["status"]  # the second row is left pending, no call
+    with store.open_store() as db:
+        states = [r[0] for r in db.conn.execute("SELECT state FROM proposals ORDER BY id")]
+    assert states == ["drafting", "drafting"]
+
+
+# --- an open edit run of a proposal that has moved on -------------------------------------------
+
+
+def test_an_open_edit_run_of_a_rejected_proposal_is_closed_and_its_files_swept(
+    edit_row: store.Store, fake: FakeScript, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from .test_session_cleanup import stage_files
+
+    with edit_row.write() as tx:
+        tx.execute(
+            "UPDATE proposals SET state = 'rejected', reason = 'user',"
+            " finished_at = updated_at WHERE id = 'sp-aaaaaaaa'"
+        )
+    staged = stage_files("sp-aaaaaaaa", 2)
+    edit_status(fake, KILLED)
+    code, doc, _ = recover(capsys)
+    assert code == 0
+    assert doc["recoveries"] == [
+        {"attempt_id": None, "proposal_id": "sp-aaaaaaaa", "kind": "edit", "result": "runner_lost"}
+    ]
+    state = edit_row.conn.execute("SELECT state FROM runs WHERE run_number = 2").fetchone()[0]
+    assert state == "killed"
+    assert edit_row.conn.execute("SELECT state, last_revision_error FROM proposals").fetchone()[
+        :
+    ] == ("rejected", None)  # the proposal is untouched
+    assert not any(f.exists() for f in staged)  # the sweep of the same prune removed them
+    assert doc["removed"]["sessions"] == 1 and csteps(fake)[-1] == "forget"
+
+
+@pytest.mark.parametrize("state", ["failed", "stale", "refused", "undone", "applied"])
+def test_an_open_edit_run_of_any_settled_proposal_is_closed(
+    edit_row: store.Store, fake: FakeScript, capsys: pytest.CaptureFixture[str], state: str
+) -> None:
+    with edit_row.write() as tx:
+        tx.execute("UPDATE proposals SET state = ? WHERE id = 'sp-aaaaaaaa'", (state,))
+    edit_status(fake, KILLED)
+    recover(capsys)
+    got = edit_row.conn.execute("SELECT state FROM runs WHERE run_number = 2").fetchone()[0]
+    assert got == "killed"
+
+
+def test_a_finished_done_edit_run_is_closed_with_the_frozen_artifact_hash(
+    edit_row: store.Store, fake: FakeScript, capsys: pytest.CaptureFixture[str]
+) -> None:
+    edit_status(fake, {"doc": {}})  # the fake's default: exited, done, with its artifact
+    recover(capsys)
+    row = edit_row.conn.execute(
+        "SELECT state, outcome, artifact_sha256 FROM runs WHERE run_number = 2"
+    ).fetchone()
+    assert tuple(row) == ("exited", "done", "0" * 64)
+    error = json.loads(
+        edit_row.conn.execute("SELECT last_revision_error FROM proposals").fetchone()[0]
+    )
+    assert error["reason"] == "runner_lost"  # still not validated (TODO(#32))
+
+
+def test_the_close_of_an_edit_run_of_a_moved_on_proposal_is_fenced_on_the_lease(
+    edit_row: store.Store, fake: FakeScript, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    with edit_row.write() as tx:
+        tx.execute("UPDATE proposals SET state = 'rejected', reason = 'user'")
+    edit_status(fake, KILLED)
+    real = gateway.run
+
+    def taken(argv: list[str], **kw: Any) -> gateway.CallResult:
+        got = real(argv, **kw)
+        if Spy.step(argv) == "status":
+            with store.open_store() as db, db.write() as tx:
+                tx.execute(
+                    "UPDATE leases SET token = 'someone-else' WHERE object_id = ?", ("sp-aaaaaaaa",)
+                )
+        return got
+
+    monkeypatch.setattr(gateway, "run", taken)
+    recover(capsys)
+    state = edit_row.conn.execute("SELECT state FROM runs WHERE run_number = 2").fetchone()[0]
+    assert state == "open"  # the new holder settles it

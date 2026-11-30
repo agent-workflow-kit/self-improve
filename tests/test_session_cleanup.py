@@ -4,13 +4,15 @@ the ``prune`` sweep, against the fake claude-session (no real binary is ever run
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from self_improve import gateway, leases, session, sessioncleanup, store
+from self_improve import csdocs, gateway, leases, session, sessioncleanup, store
+from self_improve.errors import CliError
 
 from . import schemacheck
 from .fakemod import fake as fakedocs
@@ -32,7 +34,8 @@ PID = "sp-aaaaaaaa"
 
 
 def own_labels(pid: str = PID) -> dict[str, Any]:
-    return {"doc": {"labels": ["owner=self-improve", f"proposal={pid}"]}}
+    labels = ["kind=improve", "owner=self-improve", f"proposal={pid}", "retro=ra-abcdefgh"]
+    return {"doc": {"labels": sorted(labels)}}
 
 
 def with_session(db: store.Store, pid: str, state: str, sid: str = ID, **kw: Any) -> None:
@@ -205,7 +208,9 @@ def test_an_unreadable_status_is_cleanup_incomplete_and_forgets_nothing(
 @pytest.mark.parametrize(
     "labels",
     [[], ["owner=self-improve"], [f"proposal={PID}"], ["owner=other", f"proposal={PID}"],
-     ["owner=self-improve", "proposal=sp-bbbbbbbb"]],
+     ["owner=self-improve", "proposal=sp-bbbbbbbb"],
+     ["owner=self-improve", "owner=other", f"proposal={PID}"],
+     ["owner=self-improve", f"proposal={PID}", "proposal=sp-bbbbbbbb"]],
 )  # fmt: skip
 def test_a_label_mismatch_refuses_to_touch_the_session(
     db: store.Store, cs: FakeScript, capsys: pytest.CaptureFixture[str], labels: list[str]
@@ -431,3 +436,248 @@ def test_names_that_are_not_proposal_ids_are_never_touched(
     stray.write_text("x")
     code, doc, _ = cli(capsys, "prune")
     assert code == 0 and doc["removed"]["temp_files"] == 0 and stray.exists()
+
+
+# --- the label rule ---------------------------------------------------------------------------
+
+
+def status_with(labels: list[str], sid: str = ID) -> csdocs.Status:
+    doc = fakedocs.status(1)
+    doc.update(labels=labels, csession_id=sid)
+    return csdocs.parse_status(json.dumps(doc))
+
+
+@pytest.mark.parametrize(
+    ("labels", "ok"),
+    [
+        (["kind=improve", "owner=self-improve", f"proposal={PID}"], True),
+        (
+            ["candidate=c1", "kind=improve", "owner=self-improve", f"proposal={PID}", "retro=r"],
+            True,
+        ),
+        (["owner=self-improve", f"proposal={PID}", "retro=a", "retro=b"], True),  # other keys: any
+        ([f"proposal={PID}"], False),  # no owner label
+        (["owner=self-improve"], False),  # no proposal label
+        (["kind=improve", "owner=self-improve"], False),
+        (["owner=other", f"proposal={PID}"], False),
+        (["owner=self-improve", "owner=other", f"proposal={PID}"], False),  # two owners
+        (["owner=self-improve", "owner=self-improve", f"proposal={PID}"], False),
+        (["owner=self-improve", f"proposal={PID}", "proposal=sp-bbbbbbbb"], False),  # two proposals
+        (["owner=self-improve", "proposal=sp-bbbbbbbb"], False),
+    ],
+)
+def test_label_ok_needs_exactly_one_owner_and_one_proposal_label(
+    labels: list[str], ok: bool
+) -> None:
+    assert sessioncleanup.label_ok(status_with(labels), PID, ID) is ok
+
+
+def test_label_ok_needs_the_same_session_id() -> None:
+    labels = ["owner=self-improve", f"proposal={PID}"]
+    assert sessioncleanup.label_ok(status_with(labels, "cs-bcdefghi"), PID, ID) is False
+
+
+# --- a schema-invalid status is "unknown", retried --------------------------------------------
+
+
+def test_a_schema_invalid_status_is_retried_never_recorded_refused(
+    db: store.Store, cs: FakeScript, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with_session(db, PID, "failed", finished=old(1))
+    cs.script("claude-session", "status", {"doc": {"state": "no-such-state"}})  # exit 0
+    code, doc, _ = cli(capsys, "prune")
+    assert code == 0 and doc["warnings"] == ["cleanup_incomplete"]
+    assert "forget" not in steps(cs) and cleanup_rows(db) == []
+    cs.script("claude-session", "status", own_labels())  # a later valid answer
+    code, doc, _ = cli(capsys, "prune")
+    assert doc["warnings"] == [] and doc["removed"]["sessions"] == 1
+    assert cleanup_rows(db) == [(PID, ID, "purged")]
+
+
+def test_ownership_maps_an_invalid_status_to_unknown(cs: FakeScript) -> None:
+    cs.script("claude-session", "status", {"doc": {"state": "no-such-state"}})
+    assert sessioncleanup.read_status(ID) == "invalid"
+    assert sessioncleanup.ownership(PID, ID) == "unknown"
+
+
+def test_a_schema_invalid_status_after_reject_is_retried_by_prune(
+    db: store.Store, cs: FakeScript, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with_session(db, PID, "ready", target="/t/x")
+    cs.script("claude-session", "status", {"doc": {"state": "no-such-state"}})
+    assert cli(capsys, "reject", PID)[0] == 0
+    assert "forget" not in steps(cs) and cleanup_rows(db) == []
+    cs.script("claude-session", "status", own_labels())
+    code, doc, _ = cli(capsys, "prune")
+    assert doc["removed"]["sessions"] == 1 and cleanup_rows(db) == [(PID, ID, "purged")]
+
+
+# --- a stored id that is not a session id is never passed on ----------------------------------
+
+
+def test_a_stored_id_that_is_not_a_session_id_is_never_passed_to_claude_session(
+    db: store.Store, cs: FakeScript
+) -> None:
+    assert sessioncleanup.read_status("--purge") == "unknown"
+    assert sessioncleanup.ownership(PID, "--json") == "unknown"
+    raw(db, PID, "rejected", finished=old(1))
+    assert sessioncleanup.forget_stored(db, PID, "--purge").result is None
+    assert sessioncleanup.forget_stored(db, PID, "--purge", verify=False).result is None
+    proposal = proposals_get(db, PID)
+    with db.write() as tx:
+        tx.execute("UPDATE proposals SET csession_id = '--purge' WHERE id = ?", (PID,))
+    sessioncleanup.forget_after_state_entry(db, proposals_get(db, PID))
+    assert proposal is not None and steps(cs) == [] and cleanup_rows(db) == []
+
+
+def proposals_get(db: store.Store, pid: str) -> Any:
+    from self_improve import proposals
+
+    with db.read() as conn:
+        return proposals.get(conn, pid)
+
+
+# --- the sweep: a live lease, the lease renewal --------------------------------------------------
+
+
+def test_a_lease_taken_after_the_list_was_read_puts_the_proposal_on_the_pending_list(
+    db: store.Store, cs: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with_session(db, PID, "failed", finished=old(1))
+    monkeypatch.setattr(sessioncleanup, "candidates", lambda *a: [(PID, ID)])
+    leases.acquire(db, PID)  # an edit or a draft took it after the list was read
+    out = sessioncleanup.sweep_sessions(db, lambda: True)
+    assert out.pending == {PID} and steps(cs) == [] and not out.stopped
+
+
+def test_the_prune_lease_is_renewed_between_the_steps_of_one_session(
+    db: store.Store, cs: FakeScript
+) -> None:
+    with_session(db, PID, "failed", finished=old(1))
+    renewed: list[int] = []
+    out = sessioncleanup.sweep_sessions(db, lambda: (renewed.append(1), True)[1])
+    assert out.sessions == 1 and steps(cs) == ["status", "forget"]
+    assert len(renewed) >= 3  # before the row, before the status, before the forget
+
+
+def test_a_prune_lease_lost_between_the_steps_stops_before_the_next_call(
+    db: store.Store, cs: FakeScript
+) -> None:
+    with_session(db, PID, "failed", finished=old(1))
+    answers = iter([True, True, False])  # the row, the status, then the forget is refused
+    out = sessioncleanup.sweep_sessions(db, lambda: next(answers))
+    assert out.stopped and steps(cs) == ["status"] and cleanup_rows(db) == []
+
+
+# --- leftover files: grammar, the lease, an unlink error ----------------------------------------
+
+
+def test_the_sweep_holds_the_proposals_lease_while_it_decides_and_removes(
+    db: store.Store, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    raw(db, PID, "ready")
+    open_run(db, PID, 1, "exited")
+    old_files = stage_files(PID, 1)
+    real = sessioncleanup._idle_runs
+    held: list[bool] = []
+    refused: list[str] = []
+
+    def racing(conn: Any, pid: str) -> Any:
+        got = real(conn, pid)
+        if pid == PID:
+            held.append(leases.is_live(db, PID))
+            try:  # an edit or propose would take the lease here: it is not free
+                leases.acquire(db, PID)
+            except CliError as exc:
+                refused.append(exc.details["reason"])
+        return got
+
+    monkeypatch.setattr(sessioncleanup, "_idle_runs", racing)
+    code, doc, _ = cli(capsys, "prune")
+    assert code == 0 and held and all(held) and set(refused) == {"already_running"}
+    assert not any(f.exists() for f in old_files)
+    assert not leases.is_live(db, PID)  # released afterwards
+
+
+def test_files_of_a_run_staged_while_the_lease_is_held_by_another_stay(
+    db: store.Store, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw(db, PID, "ready")
+    open_run(db, PID, 1, "exited")
+    leases.acquire(db, PID)  # an edit staging run 2 before record_run
+    kept = stage_files(PID, 1)
+    code, doc, _ = cli(capsys, "prune")
+    assert code == 0 and doc["removed"]["temp_files"] == 0 and all(f.exists() for f in kept)
+
+
+@pytest.mark.parametrize("where", ["inputs", "prompts"])
+def test_an_entry_that_is_not_a_run_name_is_left_and_reported_incomplete(
+    db: store.Store, capsys: pytest.CaptureFixture[str], where: str
+) -> None:
+    raw(db, PID, "failed", finished=old(1))
+    open_run(db, PID, 1, "exited")
+    files = stage_files(PID, 1)
+    stray = gateway.state_dir() / where / PID / "notarun.txt"
+    stray.write_text("x")
+    code, doc, _ = cli(capsys, "prune")
+    assert code == 0 and "cleanup_incomplete" in doc["warnings"] and stray.exists()
+    assert not any(f.exists() for f in files)  # the grammar-named files of the run still go
+
+
+def test_an_unlink_error_marks_incomplete_and_the_other_proposals_are_still_swept(
+    db: store.Store, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for pid in (PID, "sp-bbbbbbbb"):
+        raw(db, pid, "failed", finished=old(1))
+        open_run(db, pid, 1, "exited")
+    files = stage_files(PID, 1) + stage_files("sp-bbbbbbbb", 1)
+    real = gateway.unlink_at
+    failed: list[str] = []
+
+    def flaky(dir_fd: int, name: str) -> None:
+        if not failed:
+            failed.append(name)
+            raise OSError("disk")
+        real(dir_fd, name)
+
+    monkeypatch.setattr(gateway, "unlink_at", flaky)
+    code, doc, _ = cli(capsys, "prune")
+    assert code == 0 and "cleanup_incomplete" in doc["warnings"]
+    assert sum(f.exists() for f in files) == 1 and doc["removed"]["temp_files"] == 5
+
+
+def test_the_outcome_file_of_a_proposal_with_an_open_run_stays(
+    db: store.Store, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw(db, PID, "failed", finished=old(1))
+    open_run(db, PID, 1, "open")
+    outcome = gateway.state_dir() / "outcomes" / f"{PID}.json"
+    outcome.write_text("{}")
+    code, doc, _ = cli(capsys, "prune")
+    assert code == 0 and doc["removed"]["temp_files"] == 0 and outcome.exists()
+
+
+def test_the_outcome_file_of_an_idle_proposal_goes_and_a_stray_name_stays(
+    db: store.Store, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw(db, PID, "failed", finished=old(1))
+    directory = gateway.state_dir() / "outcomes"
+    (directory / f"{PID}.json").write_text("{}")
+    (directory / f"{PID}.json.bak").write_text("{}")
+    code, doc, _ = cli(capsys, "prune")
+    assert doc["removed"]["temp_files"] == 1 and (directory / f"{PID}.json.bak").exists()
+    assert not (directory / f"{PID}.json").exists()
+
+
+def test_a_drafting_row_without_a_lease_keeps_its_files_and_an_applies_row_too(
+    db: store.Store,
+) -> None:
+    """Recovery settles such a row first; the sweep itself must still never touch it."""
+    from self_improve import statedir
+
+    raw(db, PID, "drafting")
+    raw(db, "sp-bbbbbbbb", "stale", finished=old(1))
+    add_applies(db, "sp-bbbbbbbb")
+    kept = stage_files(PID, 1) + stage_files("sp-bbbbbbbb", 1)
+    removed, incomplete = sessioncleanup.sweep_run_files(db, statedir.StateDir(db.path.parent))
+    assert (removed, incomplete) == (0, False) and all(f.exists() for f in kept)

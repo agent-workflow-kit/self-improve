@@ -1,5 +1,5 @@
 """Forget the draft sessions of closed proposals and remove the leftover files of finished runs
-(docs/interface.md, Draft launch item 11, Retention and prune).
+(docs/interface.md, Draft launch item 11 "Cleanup", Forgetting, Retention and prune).
 
 A draft session is kept only while its proposal is ``ready`` or ``no_change``. Every other state
 entry forgets it (``claude-session forget <id> --purge``), best effort: a failed call never
@@ -12,14 +12,19 @@ blocks a result and ``prune`` retries it. What is already done is recorded in ``
 * a failed or timed-out call, a live session (exit 20) and an unreadable answer are retried.
 
 Before it forgets a session read back from the store, the tool checks ownership: ``status`` must
-name the same id and carry the labels ``owner=self-improve`` and ``proposal=<id>``. A mismatch
-touches nothing (recorded ``refused``); a session claude-session no longer knows is ``gone``.
+name the same id and carry exactly one ``owner=`` label (``owner=self-improve``) and exactly one
+``proposal=`` label (``proposal=<id>``). A readable document that does not match touches nothing
+(recorded ``refused``); a session claude-session no longer knows is ``gone``; a status that could
+not be read, or whose document does not match the pinned schema, is ``unknown``: nothing is
+touched or recorded and the next ``prune`` tries again.
 
 ``sweep_run_files`` removes, for ``prune``, the staged inputs, prompt and outcome files a crash
 left behind, only for runs that cannot be running: a proposal that is not ``drafting``, has no
-live lease and no ``applies`` row, and a run whose ``runs`` row is not open. Names are read
-below private directories opened without following a link; only regular files named like the
-files staging writes are removed.
+live lease and no ``applies`` row, and a run whose ``runs`` row is not open. The proposal's own
+lease is held from the idleness check to the last removal, so an ``edit`` or ``propose`` that
+starts meanwhile finds it taken and stages nothing that is swept. Names are read below private
+directories opened without following a link; only regular files named like the files staging
+writes are removed, and an entry that is not such a file is left and reported.
 """
 
 from __future__ import annotations
@@ -27,15 +32,20 @@ from __future__ import annotations
 import re
 import sqlite3
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 
 from . import csdocs, gateway, leases, proposals, session
+from .errors import CliError
 from .statedir import StateDir
 from .store import Store, format_ts
 
 OWNER_LABEL = "owner=self-improve"
+Tick = Callable[[], None]
+"""Called before each call to claude-session and about every 30 s inside one (it renews a lease
+and raises ``session.LeaseLost`` when that lease was taken over)."""
 CLOSED_FOR_SESSIONS = ("refused", "rejected", "failed", "stale", "undone", "applied")
 """States that keep no draft session (``ready``, ``no_change`` keep it; ``unresolved`` has none;
 ``drafting`` is recovery's)."""
@@ -49,30 +59,37 @@ Ownership = str
 
 
 def label_ok(status: csdocs.Status, proposal_id: str, csession_id: str) -> bool:
-    """The label sanity check: the session is this proposal's own (never by label lookup)."""
+    """The label sanity check: the session is this proposal's own (never by label lookup). The
+    document names the same id and carries exactly one ``owner=`` label, ``owner=self-improve``,
+    and exactly one ``proposal=`` label, ``proposal=<id>``; other keys may repeat."""
+    owners = [x for x in status.labels if x.startswith("owner=")]
+    proposals_ = [x for x in status.labels if x.startswith("proposal=")]
     return (
         status.csession_id == csession_id
-        and OWNER_LABEL in status.labels
-        and f"proposal={proposal_id}" in status.labels
+        and owners == [OWNER_LABEL]
+        and proposals_ == [f"proposal={proposal_id}"]
     )
 
 
 def read_status(
-    csession_id: str, *, run: int | None = None, heartbeat: session._Heartbeat | None = None
+    csession_id: str, *, run: int | None = None, heartbeat: Tick | None = None
 ) -> csdocs.Status | str:
     """``status <id> --json``: the parsed document, or ``"gone"`` (exit 10), ``"unknown"`` (a
-    failed or timed-out call: retry later) or ``"invalid"`` (exit 0 with a document that does not
-    match the pinned schema)."""
+    failed or timed-out call, or an id that is not a session id, which is never passed on: retry
+    later) or ``"invalid"`` (exit 0 with a document that does not match the pinned schema)."""
+    if csdocs.SESSION_ID_RE.fullmatch(csession_id) is None:
+        return "unknown"
     argv = [session.PROGRAM, "status", csession_id]
     if run is not None:
         argv += ["--run", str(run)]
     argv.append("--json")
-    if heartbeat is not None:
-        result = session._call(argv, session.STATUS_TIMEOUT, heartbeat)
-    else:
-        result = gateway.run(
-            argv, timeout=session.STATUS_TIMEOUT, max_output=session.MAX_CALL_OUTPUT
-        )
+    result = gateway.run(
+        argv,
+        timeout=session.STATUS_TIMEOUT,
+        max_output=session.MAX_CALL_OUTPUT,
+        tick=heartbeat,
+        tick_seconds=float(leases.RENEW_SECONDS),
+    )
     if result.returncode == 10 and not result.timed_out and not result.truncated:
         return "gone"
     if result.returncode != 0 or result.timed_out or result.truncated:
@@ -83,10 +100,12 @@ def read_status(
         return "invalid"
 
 
-def ownership(proposal_id: str, csession_id: str) -> Ownership:
-    got = read_status(csession_id)
+def ownership(proposal_id: str, csession_id: str, tick: Tick | None = None) -> Ownership:
+    """Whose session this is: ``foreign`` only for a readable document that is not this
+    proposal's; a status that is unreadable or schema-invalid is ``unknown`` (retried)."""
+    got = read_status(csession_id, heartbeat=tick)
     if isinstance(got, str):
-        return {"gone": "gone", "unknown": "unknown", "invalid": "foreign"}[got]
+        return {"gone": "gone", "unknown": "unknown", "invalid": "unknown"}[got]
     return "ours" if label_ok(got, proposal_id, csession_id) else "foreign"
 
 
@@ -130,12 +149,25 @@ def _artifact_count(db: Store, proposal_id: str) -> int:
         )
 
 
-def forget_stored(db: Store, proposal_id: str, csession_id: str, *, verify: bool = True) -> Forgot:
+def forget_stored(
+    db: Store,
+    proposal_id: str,
+    csession_id: str,
+    *,
+    verify: bool = True,
+    tick: Tick | None = None,
+) -> Forgot:
     """Forget the session stored for ``proposal_id`` and record it. ``verify`` runs the
     ownership check first (every session read back from the store; the live path of a draft
-    that was just run passes ``False``). Never raises for a failed call."""
+    that was just run passes ``False``). Never raises for a failed call. An id that is not a
+    session id is never passed on (nothing is called or recorded). ``tick`` is called before each
+    call and may raise ``session.LeaseLost``."""
+    if csdocs.SESSION_ID_RE.fullmatch(str(csession_id)) is None:
+        return Forgot()
     if verify:
-        found = ownership(proposal_id, csession_id)
+        if tick is not None:
+            tick()
+        found = ownership(proposal_id, csession_id, tick)
         if found == "unknown":
             return Forgot()
         if found == "gone":
@@ -147,7 +179,9 @@ def forget_stored(db: Store, proposal_id: str, csession_id: str, *, verify: bool
                 "refused",
                 note=f"warning: the session stored for {proposal_id} is not its own: not touched",
             )
-    outcome = session.forget_session(csession_id)
+    if tick is not None:
+        tick()
+    outcome = session.forget_session(csession_id, tick=tick)
     if outcome not in session.DONE_FORGET:
         return Forgot()
     record(db, proposal_id, csession_id, outcome)
@@ -217,17 +251,26 @@ def count_candidates(db: Store, now: datetime) -> tuple[int, int]:
 
 def sweep_sessions(db: Store, renew: Callable[[], bool]) -> Sweep:
     """Forget the sessions of closed proposals (``prune``). ``renew`` extends the prune lease
-    before each session and returns ``False`` when it was taken over."""
+    before each session and between its calls and returns ``False`` when it was taken over."""
     out = Sweep()
+
+    def tick() -> None:
+        if not renew():
+            raise session.LeaseLost
+
     for pid, sid in candidates(db, gateway.now()):
         if not renew():
             out.stopped = True
             return out
         with db.read() as conn:  # taken after the list was read: a lease or an apply wins
             if leases.is_live_in(conn, pid, gateway.now()):
+                out.pending.add(pid)  # not forgotten: its row must stay for the next run
                 continue
         try:
-            got = forget_stored(db, pid, sid)
+            got = forget_stored(db, pid, sid, tick=tick)
+        except session.LeaseLost:
+            out.stopped = True
+            return out
         except Exception:  # noqa: BLE001  (best effort: retried next time)
             out.pending.add(pid)
             continue
@@ -245,15 +288,13 @@ def sweep_sessions(db: Store, renew: Callable[[], bool]) -> Sweep:
 # --- leftover per-run files -------------------------------------------------------------------
 
 
-def _idle_runs(conn: sqlite3.Connection, proposal_id: str, now: datetime) -> set[int] | None:
+def _idle_runs(conn: sqlite3.Connection, proposal_id: str) -> set[int] | None:
     """The run numbers that are still open, or ``None`` when nothing of this proposal may be
-    touched (``drafting``, a live lease, an ``applies`` row)."""
+    touched (``drafting``, an ``applies`` row). The caller holds the proposal's lease."""
     row = conn.execute("SELECT state FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
     if row is not None and row[0] == "drafting":
         return None
     if conn.execute("SELECT 1 FROM applies WHERE proposal_id = ?", (proposal_id,)).fetchone():
-        return None
-    if leases.is_live_in(conn, proposal_id, now):
         return None
     return {
         int(r[0])
@@ -264,141 +305,181 @@ def _idle_runs(conn: sqlite3.Connection, proposal_id: str, now: datetime) -> set
     }
 
 
+@contextmanager
+def _idle(db: Store, proposal_id: str) -> Iterator[set[int] | None]:
+    """Hold the proposal's lease and yield its open run numbers, or ``None`` when something else
+    holds the lease or the proposal may not be touched. Taking the lease before the check closes
+    the window in which an ``edit`` or ``propose`` could stage files the sweep then removes."""
+    lease = None
+    try:
+        lease = leases.acquire(db, proposal_id)
+    except CliError as exc:
+        if exc.details.get("reason") != "already_running":
+            raise
+    if lease is None:
+        yield None
+        return
+    try:
+        with db.read() as conn:
+            open_runs = _idle_runs(conn, proposal_id)
+        yield open_runs
+    finally:
+        leases.release(db, lease)
+
+
+class _Sweep:
+    """The state of one run-file sweep: the counts, the incomplete flag, the prune lease."""
+
+    def __init__(self, db: Store, renew: Callable[[], bool]) -> None:
+        self.db = db
+        self.renew = renew
+        self.removed = 0
+        self.incomplete = False
+
+
 def _remove_files(dir_fd: int) -> tuple[int, bool]:
     """Unlink the staged regular files directly in ``dir_fd``. ``(removed, left_something)``."""
     removed, left = 0, False
     for name in gateway.list_dir_at(dir_fd):
         try:
             info = gateway.lstat_at(dir_fd, name)
+            if not stat.S_ISREG(info.st_mode) or _STAGED_FILE.fullmatch(name) is None:
+                left = True
+                continue
+            gateway.unlink_at(dir_fd, name)
         except OSError:
             left = True
             continue
-        if not stat.S_ISREG(info.st_mode) or _STAGED_FILE.fullmatch(name) is None:
-            left = True
-            continue
-        gateway.unlink_at(dir_fd, name)
         removed += 1
     return removed, left
 
 
-def _sweep_inputs(db: Store, root: int, now: datetime, out: list[int], flags: list[bool]) -> None:
-    try:
-        top = gateway.open_private_dir_at(root, "inputs")
-    except OSError:
-        return
-    try:
-        for pid in gateway.list_dir_at(top):
-            if _PROPOSAL_ID.fullmatch(pid) is None:
-                continue
-            with db.read() as conn:
-                open_runs = _idle_runs(conn, pid, now)
-            if open_runs is None:
-                continue
-            try:
-                mine = gateway.open_private_dir_at(top, pid)
-            except OSError:
-                flags.append(True)
-                continue
-            try:
-                for run in gateway.list_dir_at(mine):
-                    if _RUN_DIR.fullmatch(run) is None or int(run) in open_runs:
-                        continue
-                    try:
-                        run_fd = gateway.open_private_dir_at(mine, run)
-                    except OSError:
-                        flags.append(True)
-                        continue
-                    try:
-                        count, left = _remove_files(run_fd)
-                    finally:
-                        gateway.close_fd(run_fd)
-                    out.append(count)
-                    if left or not gateway.rmdir_at(mine, run):
-                        flags.append(True)
-            finally:
-                gateway.close_fd(mine)
-            gateway.rmdir_at(top, pid)
-    finally:
-        gateway.close_fd(top)
+def _inputs_of(sw: _Sweep, top: int, pid: str) -> None:
+    with _idle(sw.db, pid) as open_runs:
+        if open_runs is None:
+            return
+        try:
+            mine = gateway.open_private_dir_at(top, pid)
+        except OSError:
+            sw.incomplete = True
+            return
+        try:
+            for run in gateway.list_dir_at(mine):
+                if _RUN_DIR.fullmatch(run) is None:
+                    sw.incomplete = True  # not a run directory: left, and reported
+                    continue
+                if int(run) in open_runs:
+                    continue
+                try:
+                    run_fd = gateway.open_private_dir_at(mine, run)
+                except OSError:
+                    sw.incomplete = True
+                    continue
+                try:
+                    count, left = _remove_files(run_fd)
+                finally:
+                    gateway.close_fd(run_fd)
+                sw.removed += count
+                if left or not gateway.rmdir_at(mine, run):
+                    sw.incomplete = True
+        finally:
+            gateway.close_fd(mine)
+        gateway.rmdir_at(top, pid)
 
 
-def _sweep_prompts(db: Store, root: int, now: datetime, out: list[int], flags: list[bool]) -> None:
-    try:
-        top = gateway.open_private_dir_at(root, "prompts")
-    except OSError:
-        return
-    try:
-        for pid in gateway.list_dir_at(top):
-            if _PROPOSAL_ID.fullmatch(pid) is None:
-                continue
-            with db.read() as conn:
-                open_runs = _idle_runs(conn, pid, now)
-            if open_runs is None:
-                continue
-            try:
-                mine = gateway.open_private_dir_at(top, pid)
-            except OSError:
-                flags.append(True)
-                continue
-            try:
-                for name in gateway.list_dir_at(mine):
-                    found = _PROMPT_FILE.fullmatch(name)
-                    if found is None or int(found.group(1)) in open_runs:
-                        continue
+def _prompts_of(sw: _Sweep, top: int, pid: str) -> None:
+    with _idle(sw.db, pid) as open_runs:
+        if open_runs is None:
+            return
+        try:
+            mine = gateway.open_private_dir_at(top, pid)
+        except OSError:
+            sw.incomplete = True
+            return
+        try:
+            for name in gateway.list_dir_at(mine):
+                found = _PROMPT_FILE.fullmatch(name)
+                if found is None:
+                    sw.incomplete = True  # not a prompt file: left, and reported
+                    continue
+                if int(found.group(1)) in open_runs:
+                    continue
+                try:
                     if stat.S_ISREG(gateway.lstat_at(mine, name).st_mode):
                         gateway.unlink_at(mine, name)
-                        out.append(1)
+                        sw.removed += 1
                     else:
-                        flags.append(True)
-            finally:
-                gateway.close_fd(mine)
-            gateway.rmdir_at(top, pid)
-    finally:
-        gateway.close_fd(top)
+                        sw.incomplete = True
+                except OSError:
+                    sw.incomplete = True
+        finally:
+            gateway.close_fd(mine)
+        gateway.rmdir_at(top, pid)
 
 
-def _sweep_outcomes(db: Store, root: int, now: datetime, out: list[int], flags: list[bool]) -> None:
+def _outcome_of(sw: _Sweep, top: int, pid: str, name: str) -> None:
+    with _idle(sw.db, pid) as open_runs:
+        if open_runs is None or open_runs:
+            return
+        if stat.S_ISREG(gateway.lstat_at(top, name).st_mode):
+            gateway.unlink_at(top, name)
+            sw.removed += 1
+        else:
+            sw.incomplete = True
+
+
+def _walk(sw: _Sweep, root: int, directory: str, each: Callable[[int, str, str], None]) -> bool:
+    """Call ``each(top, proposal id, entry name)`` for every entry of ``directory`` named for a
+    proposal; one entry's ``OSError`` marks the sweep incomplete and goes on. ``False`` when the
+    prune lease was lost."""
     try:
-        top = gateway.open_private_dir_at(root, session.OUTCOME_DIR)
+        top = gateway.open_private_dir_at(root, directory)
     except OSError:
-        return
+        return True
     try:
         for name in gateway.list_dir_at(top):
-            pid, dot, ext = name.partition(".")
-            if _PROPOSAL_ID.fullmatch(pid) is None or (dot, ext) != (".", "json"):
+            pid = name.partition(".")[0] if directory == session.OUTCOME_DIR else name
+            if _PROPOSAL_ID.fullmatch(pid) is None:
                 continue
-            with db.read() as conn:
-                open_runs = _idle_runs(conn, pid, now)
-            if open_runs is None or open_runs:
+            if directory == session.OUTCOME_DIR and name != pid + ".json":
                 continue
-            if stat.S_ISREG(gateway.lstat_at(top, name).st_mode):
-                gateway.unlink_at(top, name)
-                out.append(1)
-            else:
-                flags.append(True)
+            if not sw.renew():
+                return False
+            try:
+                each(top, pid, name)
+            except OSError:
+                sw.incomplete = True
     finally:
         gateway.close_fd(top)
+    return True
 
 
-def sweep_run_files(db: Store, state: StateDir) -> tuple[int, bool]:
+def sweep_run_files(
+    db: Store, state: StateDir, renew: Callable[[], bool] | None = None
+) -> tuple[int, bool]:
     """Leftover staged files of runs that cannot be running: ``(files removed, a leftover that
-    could not be removed)``. ``--dry-run`` does not count them."""
-    now = gateway.now()
-    counts: list[int] = []
-    flags: list[bool] = []
+    could not be removed)``. ``--dry-run`` does not count them. ``renew`` extends the prune lease
+    before each proposal (``False``: it was taken over, the sweep stops)."""
+    sw = _Sweep(db, renew or (lambda: True))
     try:
         root = gateway.open_private_dir(str(state.root))
     except OSError:
         return 0, False
     try:
-        for step in (_sweep_inputs, _sweep_prompts, _sweep_outcomes):
+        steps: tuple[tuple[str, Callable[[int, str, str], None]], ...] = (
+            ("inputs", lambda top, pid, _name: _inputs_of(sw, top, pid)),
+            ("prompts", lambda top, pid, _name: _prompts_of(sw, top, pid)),
+            (session.OUTCOME_DIR, lambda top, pid, name: _outcome_of(sw, top, pid, name)),
+        )
+        for directory, each in steps:
             try:
-                step(db, root, now, counts, flags)
+                if not _walk(sw, root, directory, each):
+                    break
             except OSError:
-                flags.append(True)
+                sw.incomplete = True
     finally:
         gateway.close_fd(root)
-    return sum(counts), bool(flags)
+    return sw.removed, sw.incomplete
 
 
 __all__ = [

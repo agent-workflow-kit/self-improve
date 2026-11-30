@@ -975,6 +975,12 @@ class Recovery:
     """Settled rows whose ``recovered`` log record could not be written."""
     draft_stuck: int = 0
     """Drafting or edit-run rows (``recovery.py``) that could not be settled this time."""
+    sessions: int = 0
+    """Draft sessions the recovery of a drafting row forgot (``prune`` counts them)."""
+    session_artifacts: int = 0
+    """Frozen artifact copies those sessions held."""
+    forget_notes: list[str] = field(default_factory=list)
+    """Notes of those forgets (a session claude-session purges later)."""
 
     @property
     def warnings(self) -> list[str]:
@@ -988,6 +994,7 @@ class Recovery:
             notes.append(DRAFT_STUCK_NOTE)
         if self.log_failures:
             notes.append(LOG_FAILED_NOTE)
+        notes.extend(self.forget_notes)
         return notes
 
 

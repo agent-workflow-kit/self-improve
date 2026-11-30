@@ -716,8 +716,8 @@ def note_revision_error(
 
 RUN_OPEN = "open"
 """The ``runs.state`` of a run that was recorded and not yet closed. A closed run holds
-claude-session's final state (``exited``, ``killed``, ...); recovery (issues #28 and #32) looks for
-open rows."""
+claude-session's final state (``exited``, ``killed``, ...); recovery (issue #28) closes open rows
+and the ``edit`` command (issue #32) validates a finished one."""
 RUN_KINDS = ("draft", "edit")
 _SESSION_ID = re.compile(r"cs-[a-z2-7]{8}")
 _RUN_TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}")

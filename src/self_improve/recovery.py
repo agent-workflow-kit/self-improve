@@ -1,11 +1,13 @@
 """Recovery of drafting sessions by the stored session id (docs/interface.md, Draft launch item
-12, Apply recovery and Concurrency).
+12 "Recovery", Apply recovery and Concurrency).
 
 Two kinds of leftover are settled, each only when the proposal's lease has expired (a live lease
 means a process is working on it) and never under ``--dry-run`` (the callers decide):
 
 * a ``drafting`` proposal (a first draft whose process died);
-* a ``ready`` or ``no_change`` proposal with an open ``edit`` run (a revision whose process died).
+* a proposal that is not ``drafting`` with an open ``edit`` run (a revision whose process died).
+  A ``ready`` or ``no_change`` proposal keeps its state; any other state (the row moved on while
+  the run's status could not be read) only has the run closed.
 
 Every step goes through ``leases.acquire`` (a takeover is a compare-and-set on the old token),
 and every write is fenced on that lease, so two recoverers never both write and a holder that
@@ -18,8 +20,11 @@ nothing. A run that is live is stopped first (``stop <id> --grace 5s``, the exac
   a ``Basis`` and an ``Identity`` rebuilt from the row, the run's stored token and staged target
   hash (``runs.target_sha256``) and the target as it is now: bytes that no longer hash to the
   staged value make the proposal ``stale`` (the staged bytes are gone, so the edit rules cannot
-  be replayed); any other end is ``failed`` with ``runner_lost``;
-* an open edit run is closed and the proposal stays as it was with ``last_revision_error``
+  be replayed; a run recorded before migration 5 has no staged hash and is ``runner_lost``); any
+  other end is ``failed`` with ``runner_lost``. A session of ours that is live on another run than
+  the recorded one is left alone (the row stays for the next command);
+* an open edit run is closed (the frozen artifact hash of a finished ``done`` run is kept on its
+  row) and a ``ready`` or ``no_change`` proposal stays as it was with ``last_revision_error``
   ``runner_lost`` (a run claude-session never allocated is taken back).
   TODO(#32): validate a finished ``done`` edit run and store the revision (issue #31's success
   rule) instead of discarding it.
@@ -27,9 +32,12 @@ nothing. A run that is live is stopped first (``stop <id> --grace 5s``, the exac
 A first draft that has no stored session id (the process died before ``start`` returned or
 before the id was stored) is ``failed`` ``runner_lost``: the orphan session, if any, is a
 documented residual risk (no label lookup). A ``status`` that cannot be read (a timeout, exit 1)
-leaves the row for the next command. Recovery fires no hook, writes the ``proposal_state`` log
-record of a state it enters and forgets the session of a row that leaves ``drafting`` for any
-state but ``ready`` or ``no_change`` (best effort; ``prune`` retries).
+leaves the row for the next command, and the other rows of the pass are left too (no further
+``status`` call). Recovery runs no self-improve hook (claude-session's own configured
+post-state-change hooks may run inside ``stop`` and ``forget --purge``), writes the
+``proposal_state`` log record of a state it enters and forgets the session of a row that leaves
+``drafting`` for any state but ``ready`` or ``no_change`` (best effort; ``prune`` retries and
+counts what recovery forgot).
 """
 
 from __future__ import annotations
@@ -57,7 +65,7 @@ from . import (
 from .errors import CliError
 from .proposals import Proposal
 from .statedir import StateDir
-from .store import Store, format_ts
+from .store import Store, format_ts, lease_is_live
 
 KEEP_SESSION = ("ready", "no_change")
 
@@ -75,7 +83,7 @@ def _candidates(db: Store) -> list[tuple[str, str]]:
             "SELECT id, 'draft' FROM proposals WHERE state = 'drafting'"
             " UNION ALL SELECT DISTINCT p.id, 'edit' FROM proposals p"
             " JOIN runs r ON r.proposal_id = p.id"
-            " WHERE p.state IN ('ready', 'no_change') AND r.kind = 'edit' AND r.state = ?"
+            " WHERE p.state <> 'drafting' AND r.kind = 'edit' AND r.state = ?"
             " ORDER BY 1",
             (proposals.RUN_OPEN,),
         ).fetchall()
@@ -109,15 +117,35 @@ def recover_all(
     return report
 
 
+class _Beat(session._Heartbeat):
+    """The heartbeat of one row: renews the proposal's lease and, when ``outer`` is given, the
+    prune lease (``False`` from it is a lost lease). Called before each call to claude-session and
+    about every 30 s inside one. ``status_failed`` is set when a ``status`` could not be read."""
+
+    def __init__(self, db: Store, lease: leases.Lease, outer: Callable[[], bool] | None) -> None:
+        super().__init__(db, lease)
+        self.outer = outer
+        self.status_failed = False
+
+    def __call__(self) -> None:
+        super().__call__()
+        if self.outer is not None and not self.outer():
+            raise session.LeaseLost
+
+
 def recover_sessions(
     db: Store,
     cfg: config.Config,
     report: apply.Recovery,
     between: Callable[[], bool] | None = None,
 ) -> None:
+    status_down = False  # one ``status`` failed this pass: the others are not asked
     for pid, kind in _candidates(db):
         if between is not None and not between():
             return
+        if status_down:
+            report.pending += 1
+            continue
         try:
             lease = leases.acquire(db, pid)
         except CliError as exc:
@@ -125,8 +153,9 @@ def recover_sessions(
                 raise
             report.pending += 1  # a live lease: its holder is working on it
             continue
+        beat = _Beat(db, lease, between)
         try:
-            entry = _recover_one(db, cfg, pid, kind, lease, report)
+            entry = _recover_one(db, cfg, pid, kind, lease, report, beat)
         except session.LeaseLost:
             continue  # taken over: the new holder's to settle
         except CliError as exc:
@@ -137,6 +166,7 @@ def recover_sessions(
             report.draft_stuck += 1
             continue
         finally:
+            status_down = status_down or beat.status_failed
             leases.release(db, lease)
         if entry is not None:
             report.recovered.append(entry)
@@ -153,6 +183,7 @@ def _recover_one(
     kind: str,
     lease: leases.Lease,
     report: apply.Recovery,
+    beat: _Beat,
 ) -> dict[str, object] | None:
     with db.read() as conn:  # re-read under the lease: another process may have settled it
         p = proposals.get(conn, pid)
@@ -162,10 +193,10 @@ def _recover_one(
     if kind == "draft":
         if p.state != "drafting":
             return None
-        return _recover_draft(db, cfg, p, run, lease, report)
-    if p.state not in KEEP_SESSION or run is None:
+        return _recover_draft(db, cfg, p, run, lease, report, beat)
+    if p.state == "drafting" or run is None:
         return None
-    return _recover_edit(db, p, run, lease, report)
+    return _recover_edit(db, p, run, lease, report, beat)
 
 
 # --- reading the session ----------------------------------------------------------------------
@@ -180,16 +211,19 @@ class Seen:
     verdict: str
 
 
-def _look(pid: str, csession_id: str, hb: session._Heartbeat) -> Seen:
+def _look(pid: str, csession_id: str, hb: _Beat) -> Seen:
+    hb()
     got = sessioncleanup.read_status(csession_id, heartbeat=hb)
     if isinstance(got, str):
+        if got == "unknown":
+            hb.status_failed = True
         return Seen(None, got)
     if not sessioncleanup.label_ok(got, pid, csession_id):
         return Seen(None, "foreign")
     return Seen(got, "ours")
 
 
-def _stop_if_live(pid: str, csession_id: str, run: int, seen: Seen, hb: session._Heartbeat) -> Seen:
+def _stop_if_live(pid: str, csession_id: str, run: int, seen: Seen, hb: _Beat) -> Seen:
     """Stop the exact session when its current run is the recorded one and live, then look again.
     Another run's (a later ``current_run``) is never stopped."""
     st = seen.status
@@ -200,6 +234,7 @@ def _stop_if_live(pid: str, csession_id: str, run: int, seen: Seen, hb: session.
         or st.run_state not in csdocs.LIVE_STATES
     ):
         return seen
+    hb()
     session.stop_session(csession_id, hb)
     return _look(pid, csession_id, hb)
 
@@ -218,13 +253,31 @@ def _target_bytes(cfg: config.Config, path: str) -> tuple[bytes, str] | None:
     return opened.data, opened.identity.sha256
 
 
+def _fence(tx: sqlite3.Connection, lease: leases.Lease) -> None:
+    """Inside the transaction: the lease must still be this holder's and live, else the write
+    that follows is refused (``session.LeaseLost``: the new holder settles the row)."""
+    row = tx.execute(
+        "SELECT token, expires_at, holder_pid, holder_start FROM leases WHERE object_id = ?",
+        (lease.object_id,),
+    ).fetchone()
+    if (
+        row is None
+        or row[0] != lease.token
+        or not lease_is_live(row[1], row[2], row[3], gateway.now())
+    ):
+        raise session.LeaseLost
+
+
 def _close_run(
     tx: sqlite3.Connection,
     pid: str,
     run: RunRow | None,
+    lease: leases.Lease,
     st: csdocs.Status | None,
     artifact_sha256: str | None = None,
 ) -> None:
+    """Close the open ``runs`` row with what ``status`` showed, fenced on the lease."""
+    _fence(tx, lease)
     if run is None:
         return
     final = st is not None and st.current_run == run.number and st.outcome is not None
@@ -240,19 +293,31 @@ def _close_run(
 
 
 def _finish_draft(
-    db: Store, p: Proposal, csession_id: str | None, owned: bool, result: str
+    db: Store,
+    p: Proposal,
+    csession_id: str | None,
+    owned: bool,
+    result: str,
+    report: apply.Recovery,
+    beat: _Beat,
 ) -> dict[str, object]:
     """After the final state is stored: the log record, and the forget of a session that is ours
-    and no longer kept. Neither blocks the result."""
+    and no longer kept (counted in ``report`` for ``prune``). Neither blocks the result."""
     with db.read() as conn:
         after = proposals.get(conn, p.id)
     if after is not None:
-        retention.log_entered(after, None, [])
+        if not retention.log_entered(after, None, []):
+            report.log_failures += 1
         if owned and csession_id is not None and after.state not in KEEP_SESSION:
             try:
-                sessioncleanup.forget_stored(db, p.id, csession_id, verify=False)
+                got = sessioncleanup.forget_stored(db, p.id, csession_id, verify=False, tick=beat)
             except Exception:  # noqa: BLE001  (best effort: prune retries)
-                pass
+                got = None
+            if got is not None and got.counted:
+                report.sessions += 1
+                report.session_artifacts += got.artifacts
+            if got is not None and got.note is not None:
+                report.forget_notes.append(got.note)
     return _entry(p.id, "draft", result)
 
 
@@ -262,6 +327,8 @@ def _runner_lost(
     run: RunRow | None,
     lease: leases.Lease,
     st: csdocs.Status | None,
+    report: apply.Recovery,
+    beat: _Beat,
     *,
     owned: bool,
 ) -> dict[str, object]:
@@ -272,11 +339,11 @@ def _runner_lost(
         if st.num_turns is not None:
             costs["num_turns"] = st.num_turns
     with db.write() as tx:
-        _close_run(tx, p.id, run, st)
+        _close_run(tx, p.id, run, lease, st)
         proposals.transition(
             tx, p.id, "draft_failed", lease=lease, reason="runner_lost", fields=costs
         )
-    return _finish_draft(db, p, p.data["csession_id"], owned, "runner_lost")
+    return _finish_draft(db, p, p.data["csession_id"], owned, "runner_lost", report, beat)
 
 
 def _recover_draft(
@@ -286,6 +353,7 @@ def _recover_draft(
     run: RunRow | None,
     lease: leases.Lease,
     report: apply.Recovery,
+    beat: _Beat,
 ) -> dict[str, object] | None:
     csession_id = p.data["csession_id"]
     if (
@@ -295,25 +363,24 @@ def _recover_draft(
     ):
         # died before the session id was stored: nothing to look at (a possible orphan session
         # is the documented residual risk, never found by label)
-        return _runner_lost(db, p, run, lease, None, owned=False)
-    hb = session._Heartbeat(db, lease)
-    seen = _look(p.id, csession_id, hb)
+        return _runner_lost(db, p, run, lease, None, report, beat, owned=False)
+    seen = _look(p.id, csession_id, beat)
     if seen.verdict == "unknown":
         report.pending += 1
         return None
     if seen.status is None:  # gone, not ours, or not readable: touch nothing
-        return _runner_lost(db, p, run, lease, None, owned=False)
-    seen = _stop_if_live(p.id, csession_id, run.number, seen, hb)
-    if seen.verdict == "unknown" or (
-        seen.status is not None
-        and seen.status.current_run == run.number
-        and seen.status.run_state in csdocs.LIVE_STATES
-    ):
-        report.pending += 1  # the run did not end: the row stays for the next command
-        return None
-    if seen.status is None:
-        return _runner_lost(db, p, run, lease, None, owned=False)
+        return _runner_lost(db, p, run, lease, None, report, beat, owned=False)
+    seen = _stop_if_live(p.id, csession_id, run.number, seen, beat)
     st = seen.status
+    if seen.verdict == "unknown" or (
+        st is not None and (st.run_state in csdocs.LIVE_STATES or st.state in csdocs.LIVE_STATES)
+    ):
+        # the run did not end, or the session is live on another run than the recorded one (not
+        # ours to stop): the row stays for the next command, nothing is failed or forgotten
+        report.pending += 1
+        return None
+    if st is None:
+        return _runner_lost(db, p, run, lease, None, report, beat, owned=False)
     done = session.status_report(
         st,
         csession_id=csession_id,
@@ -321,8 +388,8 @@ def _recover_draft(
         sandbox_required=cfg.get("draft.sandbox") == "required",
     )
     if done is None or run.run_token is None or run.target_sha256 is None or p.target_path is None:
-        return _runner_lost(db, p, run, lease, st, owned=True)
-    return _validate(db, cfg, p, run, lease, st, done)
+        return _runner_lost(db, p, run, lease, st, report, beat, owned=True)
+    return _validate(db, cfg, p, run, lease, st, done, report, beat)
 
 
 def _validate(
@@ -333,6 +400,8 @@ def _validate(
     lease: leases.Lease,
     st: csdocs.Status,
     done: csdocs.Report,
+    report: apply.Recovery,
+    beat: _Beat,
 ) -> dict[str, object]:
     assert run.run_token is not None and run.target_sha256 is not None and p.target_path
     frozen = None if done.implicit else done.artifact
@@ -360,53 +429,71 @@ def _validate(
             basis, artifact.Identity(p.id, run.run_token, run.target_sha256), collected
         )
     with db.write() as tx:
-        _close_run(tx, p.id, run, st, None if frozen is None else frozen.sha256)
+        _close_run(tx, p.id, run, lease, st, None if frozen is None else frozen.sha256)
     artifact.store_result(db, lease, p.id, found, collected)
     if isinstance(found, artifact.Validated):
         result = "ready" if found.event == "draft_ready" else "no_change"
     else:
         result = "stale" if found.reason == "stale" else "failed"
-    return _finish_draft(db, p, st.csession_id, True, result)
+    return _finish_draft(db, p, st.csession_id, True, result, report, beat)
 
 
 # --- an open edit run -------------------------------------------------------------------------
 
 
 def _recover_edit(
-    db: Store, p: Proposal, run: RunRow, lease: leases.Lease, report: apply.Recovery
+    db: Store, p: Proposal, run: RunRow, lease: leases.Lease, report: apply.Recovery, beat: _Beat
 ) -> dict[str, object] | None:
+    keep = p.state in KEEP_SESSION  # else the row moved on: only the run is closed
     csession_id = p.data["csession_id"]
     if csession_id is None or csdocs.SESSION_ID_RE.fullmatch(str(csession_id)) is None:
-        return _edit_lost(db, p, run, lease, None)
-    hb = session._Heartbeat(db, lease)
-    seen = _look(p.id, csession_id, hb)
+        return _edit_lost(db, p, run, lease, None, keep=keep)
+    seen = _look(p.id, csession_id, beat)
     if seen.verdict == "unknown":
         report.pending += 1
         return None
     if seen.status is None:
-        return _edit_lost(db, p, run, lease, None)
-    seen = _stop_if_live(p.id, csession_id, run.number, seen, hb)
+        return _edit_lost(db, p, run, lease, None, keep=keep)
+    seen = _stop_if_live(p.id, csession_id, run.number, seen, beat)
     st = seen.status
     if seen.verdict == "unknown" or (
         st is not None and st.current_run == run.number and st.run_state in csdocs.LIVE_STATES
     ):
         report.pending += 1
         return None
-    if st is not None and st.current_run < run.number:
+    if keep and st is not None and st.current_run < run.number:
         # claude-session never allocated this run: take it back as the live path does
         with db.write() as tx:
             proposals.unrecord_run(tx, p.id, run.number, lease=lease)
         return _entry(p.id, "edit", "runner_lost")
-    return _edit_lost(db, p, run, lease, st)
+    return _edit_lost(db, p, run, lease, st, keep=keep)
+
+
+def _frozen_sha256(st: csdocs.Status | None, run: RunRow) -> str | None:
+    """The hash of the artifact a finished ``done`` run froze (for #32 to find), if ``status``
+    shows one for this run."""
+    if st is None or st.current_run != run.number or st.run != run.number or st.outcome != "done":
+        return None
+    report = st.report
+    if report is None or report.status != "done" or report.implicit or report.artifact is None:
+        return None
+    return report.artifact.sha256
 
 
 def _edit_lost(
-    db: Store, p: Proposal, run: RunRow, lease: leases.Lease, st: csdocs.Status | None
+    db: Store,
+    p: Proposal,
+    run: RunRow,
+    lease: leases.Lease,
+    st: csdocs.Status | None,
+    *,
+    keep: bool,
 ) -> dict[str, object]:
     error = {"reason": "runner_lost", "run": run.number, "at": format_ts(gateway.now())}
     with db.write() as tx:
-        _close_run(tx, p.id, run, st)
-        proposals.note_revision_error(tx, p.id, error, lease=lease)
+        _close_run(tx, p.id, run, lease, st, _frozen_sha256(st, run))
+        if keep:
+            proposals.note_revision_error(tx, p.id, error, lease=lease)
     return _entry(p.id, "edit", "runner_lost")
 
 

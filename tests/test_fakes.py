@@ -191,6 +191,48 @@ def test_the_stop_and_forget_defaults_follow_the_real_schemas(
     assert "purged" not in plain["forgotten"][0]
 
 
+@pytest.mark.parametrize(
+    ("variant", "fields"),
+    [
+        ("live", {"already_final": False, "canceled": False, "recorded_by_stop": False,
+                  "outcome": "killed", "end_reason": "stopped", "run_exit_code": 15}),
+        ("canceled", {"already_final": False, "canceled": True, "recorded_by_stop": False,
+                      "outcome": "not-started", "end_reason": "canceled", "run_exit_code": 12}),
+        ("orphan", {"already_final": False, "canceled": False, "recorded_by_stop": True,
+                    "outcome": "lost", "run_exit_code": 17}),
+    ],
+)  # fmt: skip
+def test_the_stop_variants_follow_the_real_stopper(
+    fake_script: FakeScript, fakebin: Path, variant: str, fields: dict[str, Any]
+) -> None:
+    fake_script.script(CS, "stop", {"variant": variant})
+    r = call(fakebin, CS, ["stop", SESSION_ID, "--grace", "5s", "--json"])
+    doc = doc_of(r)
+    assert r.ok and errors(doc, PIN + "stop.json") == []
+    assert {k: doc[k] for k in fields} == fields and doc["ended"] is True
+    assert bool(doc["signals"]) is (variant != "canceled")
+    if variant == "orphan":
+        assert [s["role"] for s in doc["signals"]] == ["child"]
+
+
+def test_status_labels_are_what_the_last_start_set_sorted_with_the_kind(
+    fake_script: FakeScript, fakebin: Path
+) -> None:
+    argv = ["status", SESSION_ID, "--json"]
+    assert doc_of(call(fakebin, CS, argv))["labels"] == ["kind=improve"]
+    start = ["start", "--label", "owner=self-improve", "--label", "proposal=sp-aaaaaaaa",
+             "--label", "retro=ra-abcdefgh", "--json"]  # fmt: skip
+    call(fakebin, CS, start)
+    doc = doc_of(call(fakebin, CS, argv))
+    assert doc["labels"] == [
+        "kind=improve",
+        "owner=self-improve",
+        "proposal=sp-aaaaaaaa",
+        "retro=ra-abcdefgh",
+    ]
+    assert errors(doc, PIN + "status.json") == []
+
+
 def test_version_steps(fake_script: FakeScript, fakebin: Path) -> None:
     assert call(fakebin, CS, ["--version"]).stdout == "claude-session 0.45.2\n"
     assert call(fakebin, SA, ["--version"]).stdout.startswith("session-audit ")

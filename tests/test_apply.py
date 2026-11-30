@@ -105,7 +105,13 @@ def with_draft_session(db: store.Store, fake_script: Any) -> None:
     fake_script.script(
         "claude-session",
         "status",
-        {"doc": {"labels": ["owner=self-improve", f"proposal={PID}"]}},
+        {
+            "doc": {
+                "labels": sorted(
+                    ["kind=improve", "owner=self-improve", f"proposal={PID}", "retro=ra-abcdefgh"]
+                )
+            }
+        },
     )
 
 
