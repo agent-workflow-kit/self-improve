@@ -1,7 +1,8 @@
 """``accept`` and ``undo`` up to the human confirmation (issue #33): the Accept order table.
 
 Real files in the private home, a real store, a fake terminal (``tests/faketty.py``); the write
-sequence is not under test (#34, #35), so the executor is replaced by a recorder.
+sequence is not under test (tests/test_apply.py covers it), so the executor is replaced by a
+recorder.
 """
 
 from __future__ import annotations

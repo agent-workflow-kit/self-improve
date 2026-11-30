@@ -7,7 +7,6 @@ the ``gateway`` primitives ``apply.py`` uses, so every step of the sequence is c
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import os
 import stat
@@ -23,7 +22,6 @@ from self_improve import (
     cli,
     gateway,
     leases,
-    log,
     retention,
     sigexit,
     statedir,
@@ -108,6 +106,8 @@ def test_accept_writes_the_target_and_records_everything(
     assert code == 0
     assert_valid(doc, "cli/accept.json")
     assert doc["result"] == "applied" and doc["proposal"]["state"] == "applied"
+    assert doc["proposal"]["changed_lines"] == 2  # one line removed, one added
+    assert doc["proposal"]["changed_ratio"] == pytest.approx(1 / 3)
     assert target.read_text() == POST
     assert stat.S_IMODE(target.stat().st_mode) == 0o640
     assert leftovers(target) == [] and applies(db) == []
@@ -650,6 +650,7 @@ PRIMITIVES = (
     "read_fd",
     "dir_writable",
     "read_nofollow_below",
+    "list_dir_fd",
 )
 
 
@@ -1069,8 +1070,450 @@ def test_prune_recovers_and_reports_it(
     assert doc["removed"]["temp_files"] == 1
 
 
-def test_the_log_module_is_the_only_writer(db: store.Store) -> None:
-    assert hasattr(log, "recovered") and hasattr(hashlib, "sha256")
+def test_apply_makes_no_direct_file_or_os_call() -> None:
+    """Every syscall of the write sequence goes through ``gateway`` (a fault can be injected at
+    any step): ``apply.py`` holds no call to ``open``, ``os.*`` or ``shutil.*``."""
+    import ast
+
+    tree = ast.parse(Path(apply.__file__).read_text())
+    direct = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in ("open", "__import__"):
+                direct.append(func.id)
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id in ("os", "shutil", "subprocess")
+            ):
+                direct.append(f"{func.value.id}.{func.attr}")
+    assert direct == []
+
+
+# --- the swapped-out check, the temp file's owner and group, the re-verify (review round 1) -----
+
+
+def _race_exchange(monkeypatch: pytest.MonkeyPatch, before: Callable[[], object]) -> None:
+    """Run ``before`` once, right before the first exchange (after the re-verify)."""
+    real = gateway.rename_exchange_at
+    done = {"n": 0}
+
+    def racing(dir_fd: int, first: str, second: str) -> None:
+        if not done["n"]:
+            done["n"] = 1
+            before()
+        real(dir_fd, first, second)
+
+    monkeypatch.setattr(gateway, "rename_exchange_at", racing)
+
+
+def _count_exchanges(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    real = gateway.rename_exchange_at
+    calls: list[int] = []
+
+    def counting(dir_fd: int, first: str, second: str) -> None:
+        calls.append(1)
+        real(dir_fd, first, second)
+
+    monkeypatch.setattr(gateway, "rename_exchange_at", counting)
+    return calls
+
+
+def test_an_unreadable_file_renamed_over_the_target_is_exchanged_back(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    theirs = target.parent / "theirs"
+    theirs.write_text("their save\n")
+    theirs.chmod(0)
+    _race_exchange(monkeypatch, lambda: os.rename(theirs, target))
+    code, _, _ = accept(capsys, target)
+    target.chmod(0o644)
+    assert (code, target.read_text()) == (20, "their save\n")
+    assert row(db)["state"] == "stale" and leftovers(target) == [] and applies(db) == []
+
+
+def test_a_hard_link_added_in_the_window_is_stale(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    other = target.parent / "alias"
+    _race_exchange(monkeypatch, lambda: os.link(target, other))
+    code, _, _ = accept(capsys, target)
+    assert (code, target.read_text(), other.read_text()) == (20, PRE, PRE)
+    assert row(db)["state"] == "stale" and leftovers(target) == []
+
+
+def test_a_mode_change_in_the_window_is_stale_and_kept(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    _race_exchange(monkeypatch, lambda: target.chmod(0o600))
+    code, _, _ = accept(capsys, target)
+    assert (code, target.read_text()) == (20, PRE)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert row(db)["state"] == "stale" and leftovers(target) == []
+
+
+def test_the_same_bytes_in_another_inode_is_stale(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    theirs = target.parent / "theirs"
+    theirs.write_text(PRE)
+    theirs.chmod(0o644)
+    ino = theirs.stat().st_ino
+    _race_exchange(monkeypatch, lambda: os.rename(theirs, target))
+    code, _, _ = accept(capsys, target)
+    assert (code, target.read_text(), target.stat().st_ino) == (20, PRE, ino)
+    assert row(db)["state"] == "stale" and leftovers(target) == []
+
+
+class _Gid:
+    """A ``stat_result`` stand-in that reports another group."""
+
+    def __init__(self, real: os.stat_result, gid: int) -> None:
+        self._real, self.st_gid = real, gid
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def _lying_group(monkeypatch: pytest.MonkeyPatch, path: Path) -> int:
+    """Make the verified target report a group other than the temporary file's; returns it."""
+    info = path.stat()
+    other = info.st_gid + 1
+    real = gateway.fstat_fd
+
+    def lying(fd: int) -> Any:
+        found = real(fd)
+        return _Gid(found, other) if found.st_ino == info.st_ino else found
+
+    monkeypatch.setattr(gateway, "fstat_fd", lying)
+    return other
+
+
+def test_the_group_is_carried_before_the_mode(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seq, _ = _sequence(db, target, 0o640)
+    other = _lying_group(monkeypatch, target)
+    calls: list[tuple[str, int]] = []
+    real_chmod = gateway.fchmod_fd
+
+    def chmod(fd: int, mode: int) -> None:
+        calls.append(("chmod", mode))
+        real_chmod(fd, mode)
+
+    monkeypatch.setattr(gateway, "fchown_group_fd", lambda _fd, gid: calls.append(("chown", gid)))
+    monkeypatch.setattr(gateway, "fchmod_fd", chmod)
+    seq.run()
+    assert calls == [("chown", other), ("chmod", 0o640)]  # chown clears the bits it may not keep
+
+
+def test_a_group_we_are_not_in_is_left_and_the_write_goes_on(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seq, _ = _sequence(db, target)
+    _lying_group(monkeypatch, target)
+
+    def refuse(_fd: int, _gid: int) -> None:
+        raise PermissionError(errno.EPERM, "not in that group")
+
+    monkeypatch.setattr(gateway, "fchown_group_fd", refuse)
+    seq.run()
+    assert target.read_text() == POST and leftovers(target) == []
+
+
+def test_the_reverify_catches_a_hard_link_before_any_exchange(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seq, _ = _sequence(db, target)
+    exchanges = _count_exchanges(monkeypatch)
+    seq.keep = lambda: os.link(target, target.parent / "alias")
+    with pytest.raises(apply.Stale):
+        seq.run()
+    assert exchanges == [] and target.read_text() == PRE and leftovers(target) == []
+
+
+def test_the_reverify_catches_other_bytes_with_the_same_size_and_mtime(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seq, _ = _sequence(db, target)
+    exchanges = _count_exchanges(monkeypatch)
+    info = target.stat()
+
+    def tamper() -> None:
+        target.write_text(PRE.replace("Always", "Alwayz"))
+        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+    seq.keep = tamper
+    with pytest.raises(apply.Stale):
+        seq.run()
+    assert exchanges == [] and "Alwayz" in target.read_text() and leftovers(target) == []
+
+
+def test_the_reverify_catches_a_changed_mtime(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seq, _ = _sequence(db, target)
+    exchanges = _count_exchanges(monkeypatch)
+    info = target.stat()
+    seq.keep = lambda: os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns + 5_000_000_000))
+    with pytest.raises(apply.Stale):
+        seq.run()
+    assert exchanges == [] and target.read_text() == PRE and leftovers(target) == []
+
+
+def test_the_directory_is_synced_before_the_first_write(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seq, _ = _sequence(db, target)
+    created: list[str] = []
+    real_create, real_fsync = gateway.create_excl_at, gateway.fsync_fd
+    monkeypatch.setattr(
+        gateway, "create_excl_at", lambda *a: (created.append(a[1]), real_create(*a))[1]
+    )
+
+    def fsync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "the directory cannot sync")
+        real_fsync(fd)
+
+    monkeypatch.setattr(gateway, "fsync_fd", fsync)
+    with pytest.raises(OSError):
+        seq.run()
+    assert created == [] and target.read_text() == PRE and leftovers(target) == []
+
+
+# --- the outcome record of a completed write ---------------------------------------------------
+
+
+def test_a_save_right_after_the_swap_does_not_change_what_is_recorded(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    real = gateway.fsync_fd
+    state = {"hit": False}
+
+    def editor_saves(fd: int) -> None:
+        real(fd)
+        if (target.parent / "SKILL.md").read_text() == POST and not state["hit"]:
+            state["hit"] = True  # the last fsync of the sequence: the swap is done
+            target.write_text(POST + "an editor save\n")
+
+    monkeypatch.setattr(gateway, "fsync_fd", editor_saves)
+    code, _, _ = accept(capsys, target)
+    assert code == 0 and state["hit"]
+    p = row(db)
+    assert (p["state"], p["target_sha256"], p["target_size"]) == ("applied", sha(POST), len(POST))
+
+
+def test_a_target_removed_after_the_write_still_records_the_written_hash(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    real = apply.current_state
+
+    def gone(path: str) -> Any:
+        target.unlink()
+        return real(path)
+
+    monkeypatch.setattr(apply, "current_state", gone)
+    code, _, _ = accept(capsys, target)
+    assert code == 0
+    p = row(db)
+    assert (p["state"], p["target_sha256"], p["target_size"]) == ("applied", sha(POST), len(POST))
+
+
+# --- recovery: validation, containment, recorded outcomes --------------------------------------
+
+OTHER = "sp-bbbbbbbb"
+
+
+def _crash_other(
+    db: store.Store, monkeypatch: pytest.MonkeyPatch, path: Path, pid: str = OTHER
+) -> None:
+    """A second proposal crashed after the exchange (kill point 4)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(PRE)
+    path.chmod(0o644)
+    ready(db, path, pid)
+    confirmed = _confirmed_for(db, path, pid)
+
+    def die(*_a: Any, **_k: Any) -> Any:
+        raise Crash
+
+    with monkeypatch.context() as m:
+        m.setattr(apply, "settle_temp", lambda *_a: 0)
+        m.setattr(apply.Sequence, "_drop_unexchanged_temp", lambda *_a: None)
+        m.setattr(apply.Sequence, "_remove_old", die)
+        with pytest.raises(Crash):
+            apply.apply_confirmed(confirmed, Inv())  # type: ignore[arg-type]
+    leases.release(db, confirmed.lease)
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("audit_offset", -1),
+        ("audit_offset", "x"),
+        ("audit_offset", 10**9),
+        ("target_ino", -1),
+        ("temp_ino", "x"),
+        ("target_dev", -3),
+    ],
+)
+def test_a_row_with_bad_numbers_is_stuck_and_the_others_still_recover(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_environment: Path,
+    column: str,
+    value: object,
+) -> None:
+    _crash_at(monkeypatch, 4, db, target, capsys)
+    _crash_other(db, monkeypatch, isolated_environment / "w" / "other" / "SKILL.md")
+    db.conn.execute(f"UPDATE applies SET {column} = ? WHERE proposal_id = ?", (value, PID))
+    db.conn.commit()
+    code, out, _ = run(capsys, "--json", "prune")
+    assert code == 0
+    doc = json.loads(out)
+    assert [r["proposal_id"] for r in doc["recoveries"]] == [OTHER]
+    assert [r[0] for r in db.conn.execute("SELECT proposal_id FROM applies")] == [PID]
+
+
+def test_an_error_while_settling_one_row_leaves_it_stuck_and_recovery_goes_on(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_environment: Path,
+) -> None:
+    _crash_at(monkeypatch, 4, db, target, capsys)
+    _crash_other(db, monkeypatch, isolated_environment / "w" / "other" / "SKILL.md")
+    (name,) = [n for n in os.listdir(target.parent) if n.startswith(".si-")]
+    (target.parent / name).write_text("an editor saved here\n")  # it must be moved aside
+    target.parent.chmod(0o555)  # ... which this directory refuses
+    try:
+        report = apply.recover(db, state_dir(db))
+    finally:
+        target.parent.chmod(0o755)
+    assert report.stuck == 1 and [r["proposal_id"] for r in report.recovered] == [OTHER]
+    assert [r[0] for r in db.conn.execute("SELECT proposal_id FROM applies")] == [PID]
+    assert [r["proposal_id"] for r in apply.recover(db, state_dir(db)).recovered] == [PID]
+
+
+def test_recovery_keeps_the_state_of_an_outcome_record_that_exists(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    _crash_at(monkeypatch, 5, db, target, capsys)  # the applied record is written
+    target.write_text("the user kept editing\n")
+    apply.recover(db, state_dir(db))
+    assert row(db)["state"] == "applied"
+    assert [r["result"] for r in audit_records(db)] == ["attempted", "applied"]
+    assert target.read_text() == "the user kept editing\n"
+
+
+def test_recovery_works_from_the_row_as_it_is_under_the_lease(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    _crash_at(monkeypatch, 4, db, target, capsys)
+    real = leases.acquire
+
+    def acquire_then_change(d: store.Store, object_id: str, *a: Any, **k: Any) -> Any:
+        lease = real(d, object_id, *a, **k)
+        d.conn.execute("UPDATE applies SET pre_sha256 = ?, post_sha256 = ?", (sha(POST), sha(PRE)))
+        d.conn.commit()
+        return lease
+
+    monkeypatch.setattr(leases, "acquire", acquire_then_change)
+    report = apply.recover(db, state_dir(db))
+    assert [r["result"] for r in report.recovered] == ["failed"]  # decided from the fresh row
+
+
+def test_a_row_settled_meanwhile_is_not_touched(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    _crash_at(monkeypatch, 4, db, target, capsys)
+    real = leases.acquire
+
+    def acquire_then_delete(d: store.Store, object_id: str, *a: Any, **k: Any) -> Any:
+        lease = real(d, object_id, *a, **k)
+        d.conn.execute("DELETE FROM applies")
+        d.conn.commit()
+        return lease
+
+    monkeypatch.setattr(leases, "acquire", acquire_then_delete)
+    report = apply.recover(db, state_dir(db))
+    assert report.recovered == [] and report.stuck == 0 and row(db)["state"] == "ready"
+
+
+def test_a_failed_apply_removes_every_entry_of_the_pre_image_folder(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    _crash_at(monkeypatch, 2, db, target, capsys)
+    folder = db.path.parent / "backups" / PID
+    folder.mkdir(parents=True, mode=0o700)
+    (folder / ".tmp-0123456789abcdef").write_bytes(b"a partial copy")  # a kill during the copy
+    apply.recover(db, state_dir(db))
+    assert row(db)["state"] == "failed" and not folder.exists()
+
+
+# --- reporting ---------------------------------------------------------------------------------
+
+
+def test_text_mode_accept_prints_the_weaker_guarantee_note(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(_fd: int, _a: str, _b: str) -> None:
+        raise OSError(errno.EINVAL, "no exchange here")
+
+    monkeypatch.setattr(gateway, "rename_exchange_at", refuse)
+    ready(db, target)
+    h = expected_plan(target).sha256()
+    code, _, err = run(capsys, "accept", "--yes", "--expect-plan", h, *HUMAN, PID)
+    assert code == 0 and "warning: weaker_apply_guarantee" in err
+
+
+def test_a_stuck_row_is_reported_by_accept_and_prune(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _crash_at(monkeypatch, 4, db, target, capsys)
+    db.conn.execute("UPDATE applies SET temp_name = '../../etc/passwd'")
+    db.conn.commit()
+    code, _, err = run(capsys, "--json", "accept", "--yes", "--expect-plan", "a" * 64, *HUMAN, PID)
+    assert code == 20 and "stuck" in err and "manual attention" in err
+    code, _, err = run(capsys, "--json", "prune")
+    assert code == 0 and "stuck" in err and "manual attention" in err
+    code, _, err = run(capsys, "--json", "prune", "--dry-run")
+    assert "stuck" not in err  # a dry run recovers nothing and says nothing
 
 
 # --- real processes (``-m process``): a real kill and a real racing writer -----------------------
@@ -1113,9 +1556,14 @@ def test_a_real_kill_is_recovered(
 
 @pytest.mark.process
 def test_a_competing_rename_writer_never_loses_a_save(
-    db: store.Store, isolated_environment: Path
+    db: store.Store, isolated_environment: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    attempts = 10
+    """A real second process renames its own file over the target inside the window between the
+    re-verify and the exchange. A handshake forces the window: just before the exchange the
+    parent creates ``go`` in the directory and waits; the child renames when it sees ``go``.
+    Every attempt must end ``stale`` with the other process's save in place; without the
+    swapped-out check the exchange would take their file away and this fails."""
+    attempts = 3
     paths = []
     for i in range(attempts):
         path = isolated_environment / "race" / f"d{i}" / "SKILL.md"
@@ -1124,28 +1572,39 @@ def test_a_competing_rename_writer_never_loses_a_save(
         path.chmod(0o644)
         paths.append(path)
     child = os.fork()
-    if child == 0:  # at most ~2 s of renames, then exit by itself
-        deadline = gateway.monotonic() + 2.0
-        n = 0
-        while gateway.monotonic() < deadline:
-            for path in paths:
-                alt = path.parent / "alt"
-                alt.write_text(f"theirs {n}\n")
-                os.rename(alt, path)
-                n += 1
-            gateway.sleep(0.002)
-        os._exit(0)
+    if child == 0:  # renames once per directory when it sees ``go``; gives up after 20 s
+        deadline = gateway.monotonic() + 20.0
+        pending = list(paths)
+        while pending and gateway.monotonic() < deadline:
+            for path in list(pending):
+                if (path.parent / "go").exists():
+                    alt = path.parent / "alt"
+                    alt.write_text(f"theirs {path.parent.name}\n")
+                    os.rename(alt, path)
+                    pending.remove(path)
+            gateway.sleep(0.001)
+        os._exit(0 if not pending else 1)
+    real = gateway.rename_exchange_at
+
+    def handshake(dir_fd: int, first: str, second: str) -> None:
+        names = os.listdir(dir_fd)
+        if "go" not in names:
+            fd = os.open("go", os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=dir_fd)
+            os.close(fd)
+            gateway.sleep(0.3)  # the other process renames inside this wait
+        real(dir_fd, first, second)
+
+    monkeypatch.setattr(gateway, "rename_exchange_at", handshake)
     outcomes = []
     for path in paths:
         seq, _ = _sequence(db, path)
         try:
             seq.run()
             outcomes.append("applied")
-            # a save that lands after our swap is a later edit, not a loss
-            assert path.read_text() == POST or path.read_text().startswith("theirs ")
         except apply.Stale:
             outcomes.append("stale")
-            assert path.read_text() == PRE or path.read_text().startswith("theirs ")
+        assert path.read_text() == f"theirs {path.parent.name}\n"  # their save is never lost
         assert [n for n in os.listdir(path.parent) if n.startswith(".si-")] == []
-    os.waitpid(child, 0)
-    assert set(outcomes) <= {"applied", "stale"}
+    _, status = os.waitpid(child, 0)
+    assert os.WEXITSTATUS(status) == 0
+    assert outcomes == ["stale"] * attempts

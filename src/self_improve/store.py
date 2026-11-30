@@ -218,7 +218,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "initial schema", _migrate_1),
     Migration(2, "proposal again flag", _migrate_2),
 )
-"""Append only. TODO(#18, #26, #28, #32, #34, #35, #37, #38): each owns at most one
+"""Append only. TODO(#18, #26, #28, #32, #35, #37, #38): each owns at most one
 numbered migration here for the columns or tables it needs. #7 (audit pairs and the hash-only
 log) writes files, not state.db, and owns none."""
 

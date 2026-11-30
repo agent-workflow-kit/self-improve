@@ -3,7 +3,7 @@
 This module runs the checks, builds the plan, shows it, asks for the confirmation and takes the
 proposal's lease and the target's lock; then it hands a ``ConfirmedPlan`` to the executor the
 command passes in. The write sequence, the pre-image copy, the audit records and the recovery
-belong to that executor (TODO(#34) for ``accept``, TODO(#35) for ``undo``).
+belong to that executor (``apply.execute`` for ``accept``; TODO(#35) for ``undo``).
 
 Everything is derived again from the stored proposal and the live file (never from the stored
 plan hash, tier or any text a model wrote), and every check fails closed:
@@ -121,7 +121,8 @@ class Derived:
 
 @dataclass(frozen=True)
 class ConfirmedPlan:
-    """The hand-off to the write sequence (#34 for ``accept``, #35 for ``undo``).
+    """The hand-off to the write sequence (``apply.execute`` for ``accept``; TODO(#35) for
+    ``undo``).
 
     The human (or ``--yes --expect-plan``) confirmed exactly ``derived.plan_sha256``; step 12
     re-ran steps 4 to 6 under the held lease and found the same plan and the same review. The
@@ -713,6 +714,8 @@ def run(inv: Invocation, action: str, execute: Executor) -> int:
         recovery = apply.recover(db, state)  # step 2: before step 3, never under --dry-run
         for warning in recovery.warnings:
             inv.note(f"warning: {warning}")
+        for note in recovery.notes:
+            inv.note(note)
         with db.read() as conn:
             p = _load(conn, ref)
             _check_free(conn, p)

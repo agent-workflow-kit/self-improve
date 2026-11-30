@@ -16,7 +16,9 @@ Accept order step 13 on (docs/interface.md, Accept order and Apply recovery), fo
    compare-and-set fenced on the lease) and the deletion of the intent row.
 
 Every syscall goes through ``gateway`` (a test injects a fault at any single step). Nothing here
-runs ``git``, ``patch`` or a shell. A ``BaseException`` (a signal, a test's simulated crash) is
+runs ``git``, ``patch`` or a shell. Recovery is wired into ``accept``, ``undo`` and ``prune``;
+TODO(#26): the same call at the start of ``propose``, ``resolve``, ``scan``, ``edit`` and
+``reject``. A ``BaseException`` (a signal, a test's simulated crash) is
 never caught below ``execute``: the intent row stays and ``recover`` settles it at the next
 command, from the files on disk and the audit records only.
 
@@ -28,6 +30,14 @@ fallback the replaced file is already gone when it is checked, so a concurrent i
 only detected through the descriptor held on it, and the bytes it wrote are saved to
 ``.si-orphan-<attempt_id>`` rather than restored. Extended attributes and ACLs are not carried to
 the new file (Residual risks).
+
+The temporary file takes the target's group first (``fchown``; a group the user is not in is
+silently kept as the user's own) and then its mode (``fchmod``, so the ownership change cannot
+clear bits). A default ACL on the directory still applies to the new file. On the weaker fallback
+a writer that renames its own file over the target between the re-verify and our rename is
+silently replaced: no ``stale``, no orphan copy (the descriptor held on the old file only sees
+in-place writes). Native Windows is unsupported. A directory that is writable but not readable is
+refused (``write_failed``).
 """
 
 from __future__ import annotations
@@ -54,6 +64,10 @@ HASH_READ_CAP = 16 * 1024 * 1024
 """The most a recovery read of the target takes; a longer file is not one this tool wrote."""
 TEMP_RE = re.compile(r"^\.si-[0-9]{1,10}-[0-9a-f]{16}(?![\s\S])")
 ATTEMPT_RE = audit.ATTEMPT_ID_RE
+STUCK_NOTE = (
+    "warning: an interrupted apply is stuck: an applies row could not be settled and needs"
+    " manual attention"
+)
 ORPHAN_PREFIX = ".si-orphan-"
 PRE_IMAGE = "pre"
 TEMP_TRIES = 8
@@ -168,10 +182,12 @@ def _load_intents(conn: sqlite3.Connection) -> tuple[list[Intent], int]:
     found = conn.execute(f"SELECT {_COLUMNS} FROM applies ORDER BY created_at, attempt_id")
     valid: list[Intent] = []
     invalid = 0
-    for raw in found.fetchall():
+    fetched = found.fetchall()
+    audit_size = audit.size() if fetched else 0  # no row, no audit file access
+    for raw in fetched:
         row = Intent(*raw)
         try:
-            fine = _valid(row)
+            fine = _valid(row, audit_size)
         except (TypeError, AttributeError):  # a NULL where a text belongs
             fine = False
         if fine:
@@ -181,7 +197,16 @@ def _load_intents(conn: sqlite3.Connection) -> tuple[list[Intent], int]:
     return valid, invalid
 
 
-def _valid(row: Intent) -> bool:
+def _count(value: object) -> bool:
+    """A non-negative integer (a ``bool`` or a text from a tampered row is not one)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _valid(row: Intent, audit_size: int) -> bool:
+    if not _count(row.audit_offset) or row.audit_offset > audit_size:
+        return False
+    if not all(v is None or _count(v) for v in (row.target_dev, row.target_ino, row.temp_ino)):
+        return False
     return not (
         ATTEMPT_RE.match(row.attempt_id) is None
         or TEMP_RE.match(row.temp_name) is None
@@ -426,14 +451,18 @@ def store_pre_image(state: statedir.StateDir, proposal_id: str, data: bytes) -> 
 
 
 def remove_pre_image(state: statedir.StateDir, proposal_id: str) -> None:
-    """Delete ``backups/<id>/pre`` and the directory (best effort; the copy is a retention
-    matter, never a reason to fail)."""
+    """Delete every entry of ``backups/<id>`` (``pre`` and a partial ``.tmp-*`` copy a kill left)
+    and the directory (best effort; the copy is a retention matter, never a reason to fail)."""
     root = backups = folder = -1
     try:
         root = gateway.open_sync_dir_path(str(state.root))
         backups = gateway.open_sync_dir_at(root, "backups")
         folder = gateway.open_sync_dir_at(backups, proposal_id)
-        gateway.unlink_at(folder, PRE_IMAGE)
+        for name in gateway.list_dir_fd(folder):  # ``pre`` and any partial ``.tmp-*`` copy
+            try:
+                gateway.unlink_at(folder, name)
+            except OSError:
+                continue
         gateway.close_fd(folder)
         folder = -1
         gateway.rmdir_at(backups, proposal_id)
@@ -462,6 +491,8 @@ class Sequence:
     notes: list[str] = field(default_factory=list)
     exchanged: bool = False
     """The names were swapped (and not swapped back): the temp name then holds the original."""
+    verified: os.stat_result | None = None
+    """The ``fstat`` of the target as verified: what the swapped-out file must still look like."""
 
     def run(self) -> None:
         parent_names, leaf = _split(self.row.target_path)
@@ -471,6 +502,7 @@ class Sequence:
             if not gateway.dir_writable(parent_fd):
                 raise Failed("the directory is not writable")
             old_fd, first = self._verify(parent_fd, leaf)
+            self.verified = first
             gateway.fsync_fd(parent_fd)  # fail before any write when the directory cannot sync
             self._create_temp_and_fill(parent_fd, first)
             self.keep()
@@ -550,12 +582,12 @@ class Sequence:
             _update_intent(self.db, self.row.attempt_id, temp_ino=made.st_ino)
             self.row.temp_ino = made.st_ino
             gateway.write_all(fd, self.post)
-            gateway.fchmod_fd(fd, stat.S_IMODE(first.st_mode))
-            if first.st_gid != made.st_gid:
+            if first.st_gid != made.st_gid:  # the group first: a chown may clear mode bits
                 try:
                     gateway.fchown_group_fd(fd, first.st_gid)
                 except PermissionError:
                     pass  # "owner where possible": a group we are not in stays ours
+            gateway.fchmod_fd(fd, stat.S_IMODE(first.st_mode))
             gateway.fsync_fd(fd)
         finally:
             gateway.close_fd(fd)
@@ -600,21 +632,29 @@ class Sequence:
             self._remove_old(parent_fd)
         gateway.fsync_fd(parent_fd)
 
+    def _swapped_out_is_original(self, parent_fd: int) -> bool:
+        """The file now under the temp name is the verified one: same device and inode, one link,
+        same mode and owner, same bytes. A read error counts as a mismatch."""
+        try:
+            info, data, fd = _read_leaf(parent_fd, self.row.temp_name, self.identity.size)
+        except (Stale, OSError):
+            return False
+        gateway.close_fd(fd)
+        first = self.verified
+        return (
+            (info.st_dev, info.st_ino) == (self.identity.dev, self.identity.ino)
+            and info.st_nlink == 1
+            and first is not None
+            and (info.st_mode, info.st_uid) == (first.st_mode, first.st_uid)
+            and hashlib.sha256(data).hexdigest() == self.row.pre_sha256
+        )
+
     def _check_swapped_out(self, parent_fd: int, leaf: str) -> None:
         """After the exchange the temp name holds what was at the target: it must be the verified
         original; otherwise exchange back (their file returns) and report ``stale``."""
-        temp = self.row.temp_name
-        try:
-            info, data, fd = _read_leaf(parent_fd, temp, self.identity.size)
-            gateway.close_fd(fd)
-            original = (info.st_dev, info.st_ino) == (
-                self.identity.dev,
-                self.identity.ino,
-            ) and hashlib.sha256(data).hexdigest() == self.row.pre_sha256
-        except Stale:
-            original = False
-        if original:
+        if self._swapped_out_is_original(parent_fd):
             return
+        temp = self.row.temp_name
         placed = gateway.lstat_at(parent_fd, leaf)
         if (placed.st_dev, placed.st_ino) != (self.row.target_dev, self.row.temp_ino):
             # Something else renamed over the target after our exchange: nothing safe to swap.
@@ -671,11 +711,12 @@ class _Keepalive:
 
 def pre_accept_hook(_c: ConfirmedPlan, _inv: Invocation) -> None:
     """TODO(#40): the ``pre-accept`` hook (Accept order step 13): exit 11 vetoes, 13 holds; the
-    audit record and the write have not happened yet. Hook concurrency proofs are #36."""
+    audit record and the write have not happened yet. TODO(#36): hook concurrency proofs."""
 
 
 def post_accept_hook(_c: ConfirmedPlan, _inv: Invocation, _result: str) -> None:
-    """TODO(#40): the ``post-accept`` hook (best effort, at most once; never from recovery)."""
+    """TODO(#40): the ``post-accept`` hook (best effort, at most once; never from recovery).
+    TODO(#28): Accept order step 15 (forget the draft session) goes next to this call."""
 
 
 # --- the outcome ------------------------------------------------------------------------------
@@ -862,11 +903,13 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
         decided = "changed"  # the sequence saw a change the hash alone does not show
     result = _AUDIT_RESULT[d.action][decided]
     pending.finish(result)
-    after = _commit_outcome(c.db, c.lease, row, decided, seen)
+    # A completed write records what it wrote, never a fresh read (an editor may have saved since,
+    # or the target may be gone).
+    written = (row.post_sha256, len(d.post)) if decided == "written" else seen
+    after = _commit_outcome(c.db, c.lease, row, decided, written)
     _drop_failed_pre_image(c.state, row, decided)
     for note in sequence.notes:
-        if note != "weaker_apply_guarantee":
-            inv.note(f"warning: {note}")
+        inv.note(f"warning: {note}")
     if after is not None and not retention.log_entered(after, inv.actor, inv.decision_ids):
         inv.note("warning: the log record could not be written")
     post_accept_hook(c, inv, result)
@@ -892,6 +935,11 @@ class Recovery:
     def warnings(self) -> list[str]:
         return ["recovery_busy"] if self.busy else []
 
+    @property
+    def notes(self) -> list[str]:
+        """Text for standard error (the warning enum is closed, so this is a note)."""
+        return [STUCK_NOTE] if self.stuck else []
+
 
 def recover(db: store.Store, state: statedir.StateDir) -> Recovery:
     """Settle every ``applies`` row whose proposal lease has expired (never under ``--dry-run``;
@@ -902,17 +950,45 @@ def recover(db: store.Store, state: statedir.StateDir) -> Recovery:
         rows, report.stuck = _load_intents(conn)
     for row in rows:
         try:
-            lease = leases.acquire(db, row.proposal_id)
-        except CliError as exc:
-            if exc.details.get("reason") != "already_running":
-                raise
-            report.pending += 1
-            continue
-        try:
-            _recover_one(db, state, row, lease, report)
-        finally:
-            leases.release(db, lease)
+            try:
+                lease = leases.acquire(db, row.proposal_id)
+            except CliError as exc:
+                if exc.details.get("reason") != "already_running":
+                    raise
+                report.pending += 1
+                continue
+            try:
+                _recover_one(db, state, row, lease, report)
+            finally:
+                leases.release(db, lease)
+        except Exception:  # one bad row never stops the others; it stays and is counted
+            report.stuck += 1
     return report
+
+
+def _fresh_row(db: store.Store, attempt_id: str) -> Intent | None | Literal["invalid"]:
+    """The row as it is now (``None``: settled meanwhile)."""
+    with db.read() as conn:
+        raw = conn.execute(
+            f"SELECT {_COLUMNS} FROM applies WHERE attempt_id = ?", (attempt_id,)
+        ).fetchone()
+        if raw is None:
+            return None
+        fresh = Intent(*raw)
+        try:
+            return fresh if _valid(fresh, audit.size()) else "invalid"
+        except (TypeError, AttributeError):
+            return "invalid"
+
+
+def _recorded_decision(row: Intent) -> Decision | None:
+    """The decision of the outcome record already written for this attempt, if any."""
+    for record in audit.read(row.audit_offset):
+        if record.get("attempt_id") == row.attempt_id and record.get("result") != "attempted":
+            for decision, result in _AUDIT_RESULT[row.action].items():
+                if result == record.get("result"):
+                    return decision
+    return None
 
 
 def _recover_one(
@@ -927,12 +1003,13 @@ def _recover_one(
         report.busy += 1
         return
     try:
-        with db.read() as conn:  # the row may have been settled by another process meanwhile
-            still = conn.execute(
-                "SELECT 1 FROM applies WHERE attempt_id = ?", (row.attempt_id,)
-            ).fetchone()
-        if still is None:
+        found = _fresh_row(db, row.attempt_id)  # settled or changed since the list was read
+        if found is None:
             return
+        if isinstance(found, str) or found.proposal_id != row.proposal_id:
+            report.stuck += 1
+            return
+        row = found
         parent_names, _leaf = _split(row.target_path)
         try:
             parent_fd = _walk_parent(parent_names)
@@ -944,11 +1021,15 @@ def _recover_one(
             finally:
                 gateway.close_fd(parent_fd)
         seen = current_state(row.target_path)
-        decided = decide(None if seen is None else seen[0], row.pre_sha256, row.post_sha256)
+        # An outcome record that is already written decides the state (never the disk again).
+        decided = _recorded_decision(row) or decide(
+            None if seen is None else seen[0], row.pre_sha256, row.post_sha256
+        )
         result = _AUDIT_RESULT[row.action][decided]
         audit.recover(row.attempt_id, row.audit_offset, result)
+        matches = seen is not None and seen[0] == row.post_sha256
         try:
-            after = _commit_outcome(db, lease, row, decided, seen)
+            after = _commit_outcome(db, lease, row, decided, seen if matches else None)
         except CliError:
             report.stuck += 1
             return

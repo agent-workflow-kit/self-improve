@@ -32,6 +32,8 @@ def run(inv: Invocation) -> int:
     else:
         with store.open_store() as db:
             report = retention.run(db, windows, inv.actor, decision_ids=inv.decision_ids)
+    for note in report.notes:
+        inv.note(note)
     if report.log_failed:
         inv.note("warning: the log record could not be written")
     document = {
