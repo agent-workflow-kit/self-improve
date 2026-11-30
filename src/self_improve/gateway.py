@@ -966,19 +966,9 @@ def rename_at(dir_fd: int, source: str, target: str) -> None:
     os.rename(source, target, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
 
-def unlink_at(dir_fd: int, name: str) -> None:
-    """``unlinkat`` of a file."""
-    os.unlink(name, dir_fd=dir_fd)
-
-
 def list_dir_fd(dir_fd: int) -> list[str]:
     """The names in the directory ``dir_fd`` (without ``.`` and ``..``)."""
     return os.listdir(dir_fd)
-
-
-def rmdir_at(dir_fd: int, name: str) -> None:
-    """``unlinkat`` of an empty directory."""
-    os.rmdir(name, dir_fd=dir_fd)
 
 
 def rename_exchange_at(dir_fd: int, first: str, second: str) -> None:
