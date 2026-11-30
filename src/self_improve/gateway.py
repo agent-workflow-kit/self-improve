@@ -302,6 +302,11 @@ def monotonic() -> float:
     return time.monotonic()
 
 
+def sleep(seconds: float) -> None:
+    """Pause the calling thread (bounded retry loops)."""
+    time.sleep(seconds)
+
+
 def open_tty() -> TextIO:
     """Open the controlling terminal for reading and writing.
 
