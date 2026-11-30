@@ -120,8 +120,8 @@ def check_instruction(text: str) -> str:
     surrogates, invisible text (categories Cc other than LF and tab, Cf, Co, Cs, Cn, Zl, Zp and
     the edit rules' invisible list: bidirectional controls, zero-width and tag characters,
     variation selectors; U+200C and U+200D are allowed only between two visible characters,
-    U+FE0F only right after a visible character, also before whitespace or at the end) and CR (a line the reviewer sees must be the line the
-    model gets)."""
+    U+FE0F only right after a visible character, also before whitespace or at the end) and CR
+    (a line the reviewer sees must be the line the model gets)."""
     if not isinstance(text, str) or not text.strip():
         raise PromptError("the reviewer's instruction is empty")
     if len(text) > INSTRUCTION_MAX_CHARS:
