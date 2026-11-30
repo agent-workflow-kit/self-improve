@@ -3,7 +3,7 @@
 This module runs the checks, builds the plan, shows it, asks for the confirmation and takes the
 proposal's lease and the target's lock; then it hands a ``ConfirmedPlan`` to the executor the
 command passes in. The write sequence, the pre-image copy, the audit records and the recovery
-belong to that executor (TODO(#34) for ``accept``, TODO(#35) for ``undo``).
+belong to that executor (``apply.execute`` for ``accept``; TODO(#35) for ``undo``).
 
 Everything is derived again from the stored proposal and the live file (never from the stored
 plan hash, tier or any text a model wrote), and every check fails closed:
@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import (
+    apply,
     config,
     confirm,
     edit,
@@ -120,7 +121,8 @@ class Derived:
 
 @dataclass(frozen=True)
 class ConfirmedPlan:
-    """The hand-off to the write sequence (#34 for ``accept``, #35 for ``undo``).
+    """The hand-off to the write sequence (``apply.execute`` for ``accept``; TODO(#35) for
+    ``undo``).
 
     The human (or ``--yes --expect-plan``) confirmed exactly ``derived.plan_sha256``; step 12
     re-ran steps 4 to 6 under the held lease and found the same plan and the same review. The
@@ -160,7 +162,7 @@ def _load(conn: sqlite3.Connection, ref: str) -> Proposal:
 
 def _check_free(conn: sqlite3.Connection, p: Proposal) -> None:
     """Steps 2 and 3: an ``applies`` row or a live lease is ``already_running``."""
-    # TODO(#34): recovery runs first (never under --dry-run); a dry run that finds an
+    # Recovery has run before this (``run``, never under --dry-run). A dry run that finds an
     # ``applies`` row reports the warning recovery_pending (TODO(#26): the error envelope has no
     # warnings today).
     busy = conn.execute(
@@ -330,8 +332,9 @@ def _warning_names(extra: tuple[str, ...], obj: dict[str, Any]) -> tuple[str, ..
     names = set(extra)
     if obj["last_revision_error"] is not None:
         names.add("last_revision_failed")
-    # TODO(#18): retro_redacted; TODO(#25): context_truncated and context_skipped;
-    # TODO(#34): weaker_apply_guarantee (known only when the write sequence runs).
+    # TODO(#18): retro_redacted; TODO(#25): context_truncated and context_skipped.
+    if not gateway.exchange_supported():
+        names.add("weaker_apply_guarantee")
     return tuple(w for w in render.WARNINGS if w in names)
 
 
@@ -708,6 +711,11 @@ def run(inv: Invocation, action: str, execute: Executor) -> int:
 
     with store.open_store() as db:
         state = statedir.StateDir(db.path.parent)
+        recovery = apply.recover(db, state)  # step 2: before step 3, never under --dry-run
+        for warning in recovery.warnings:
+            inv.note(f"warning: {warning}")
+        for note in recovery.notes:
+            inv.note(note)
         with db.read() as conn:
             p = _load(conn, ref)
             _check_free(conn, p)

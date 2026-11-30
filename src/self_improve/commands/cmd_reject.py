@@ -48,7 +48,7 @@ def run(inv: Invocation) -> int:
     retention.check_decision_ids(inv.decision_ids)  # exit 2 wins over an unsafe config (exit 20)
     config.load(strict=True)
     ref: str = inv.args.proposal_id
-    # TODO(#34, #26, #32): apply and lease recovery runs here first (never under --dry-run).
+    # TODO(#26, #32): apply and lease recovery runs here first (never under --dry-run).
     if inv.dry_run:
         db = store.open_store(read_only=True)
         if db is None:

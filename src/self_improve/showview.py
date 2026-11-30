@@ -385,7 +385,8 @@ def build(
         names.add("last_revision_failed")
     # TODO(#18): retro_redacted needs the retro's redacted count, which the snapshot does not keep.
     names.update(proposals.stored_context_warnings(p))
-    # TODO(#34): weaker_apply_guarantee comes from the apply sequence's outcome.
+    if not gateway.exchange_supported():
+        names.add("weaker_apply_guarantee")
     warnings = tuple(w for w in render.WARNINGS if w in names)
     if info is not None:
         obj["changed_lines"] = info.diff.changed_lines

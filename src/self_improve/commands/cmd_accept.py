@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 
-from .. import applyflow, idgrammar
-from ..errors import CliError, usage
+from .. import apply, applyflow, idgrammar
+from ..errors import usage
 from .base import STATE_CHANGING, YES, Command, Invocation
 
 
@@ -22,14 +22,9 @@ def check(args: argparse.Namespace) -> None:
     # step 1; they need the actor, so applyflow.run decides them.
 
 
-def execute(_confirmed: applyflow.ConfirmedPlan, _inv: Invocation) -> int:
-    """TODO(#34): the write sequence for accept (docs/interface.md, Accept order step 13 on).
-
-    ``_confirmed`` is the hand-off: the confirmed plan, the target identity to reopen, the bytes
-    to replace and to write, the held lease and state directory (the target lock is held by the
-    caller too), the actor and the decision ids. Until then nothing is written.
-    """
-    raise CliError("internal", "The write sequence of accept is not implemented yet (issue #34).")
+def execute(confirmed: applyflow.ConfirmedPlan, inv: Invocation) -> int:
+    """The write sequence for accept (docs/interface.md, Accept order step 13 on): ``apply``."""
+    return apply.execute(confirmed, inv)
 
 
 def run(inv: Invocation) -> int:

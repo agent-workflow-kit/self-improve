@@ -29,7 +29,7 @@ def _dotted(version: tuple[int, int, int]) -> str:
 
 
 # TODO(#41): `--probe` registers the launch_plan (LaunchGate.start_plan, once) and retro_list
-# checks with @validatechecks.check; TODO(#34): weaker_apply_guarantee is one @warning rule.
+# checks with @validatechecks.check.
 
 
 def document(report: validatechecks.Report) -> dict[str, Any]:
