@@ -95,6 +95,8 @@ def test_reject_refuses_other_states_and_leaves_them(
     db: store.Store, capsys: pytest.CaptureFixture[str], state: str
 ) -> None:
     raw(db, "sp-aaaaaaaa", state)
+    if state == "drafting":
+        leases.acquire(db, "sp-aaaaaaaa")  # without a live lease recovery would settle it first
     before = db.conn.execute("SELECT * FROM proposals").fetchall()
     code, doc, _ = cli(capsys, "reject", "sp-aaaaaaaa")
     assert code == 20
@@ -762,7 +764,8 @@ def test_prune_renews_its_lease_between_phases(
 
     monkeypatch.setattr(leases, "renew", spy)
     assert cli(capsys, "prune")[0] == 0
-    assert calls == ["prune"] * 4
+    # expiry, after recovery, delete, slot and pre-image removal, leftover files, log
+    assert calls == ["prune"] * 6
 
 
 def test_reject_decision_id_cap_wins_over_unsafe_config(

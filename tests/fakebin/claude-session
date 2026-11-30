@@ -281,7 +281,7 @@ def stop_doc(run: int = 1, dry: bool = False, ended: bool = True) -> dict:
 
 
 def forget_doc(dry: bool = False, purge: bool = False, purged: bool = True) -> dict:
-    # todo(#28): pin forget.json and validate the fake forget document
+    # validated against the pinned forget.json (tests/test_fakes.py, tests/test_csdocs.py)
     row = {"csession_id": SESSION, "forgotten_at": core.TS, "delete_after": "2026-01-02T00:00:00Z"}
     if purge:
         row["purged"] = purged

@@ -33,6 +33,7 @@ from .. import (
     parse,
     prepare,
     proposals,
+    recovery,
     render,
     resolve,
     retention,
@@ -621,7 +622,12 @@ def run(inv: Invocation) -> int:
             db = store.open_store(read_only=True)  # creates nothing
         else:
             db = store.open_store()
-            # TODO(#28, #32): apply and lease recovery runs here first (never under --dry-run).
+            # apply and drafting-session recovery runs first (never under --dry-run)
+            recovered = recovery.recover_all(db, statedir.StateDir(db.path.parent), cfg)
+            for warning in recovered.warnings:
+                inv.note(f"warning: {warning}")
+            for note in recovered.notes:
+                inv.note(note)
         # Step 3: versions.
         draft.check_version()
         retro.check_version()

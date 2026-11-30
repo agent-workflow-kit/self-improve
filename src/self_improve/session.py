@@ -28,8 +28,8 @@ an outcome object); an edit run it refused before allocating (exit 10, 20, 2, ..
 
 Artifact validation (``artifact.py``, issue #27) reads ``Collected.artifact`` (claude-session's
 frozen copy) with the staged ``run_token`` and target hash and stores the outcome.
-TODO(#28): recovery of leftover sessions by the stored id and run, retry of ``forget --purge``
-(``cleanup_session`` is best effort) and the pin of ``forget.json``.
+Recovery of a leftover session by the stored id and run is ``recovery.py``; the retry of ``forget
+--purge`` is ``sessioncleanup.py`` (``forget_session`` is the one call).
 TODO(#29): the ``pre-draft`` hook, ``--again`` promotion, ``post-attention`` and the scan
 deadline (pass a ``Launch`` with the shorter timeout).
 TODO(#31): ``edit`` calls ``run_session`` with ``kind="edit"`` and stores the result.
@@ -402,13 +402,20 @@ def stop_session(csession_id: str, heartbeat: _Heartbeat | None = None) -> bool:
     return stopped.ended and stopped.csession_id == csession_id
 
 
-def cleanup_session(csession_id: str) -> bool:
-    """``claude-session forget <id> --purge --json`` (60 s), best effort: never raises for a
-    failed call and never blocks a result (``prune`` retries).
+ForgetOutcome = Literal["purged", "unpurged", "gone", "live", "failed"]
+"""``purged``: forgotten and the directories deleted. ``unpurged``: forgotten, but ``forget
+--purge`` exited 12 with ``purged: false`` (an event left to deliver, or a directory that could
+not be removed): the session stays forgotten and claude-session's ``reconcile`` deletes the
+directories, so a retry exits 10 and is pointless. ``gone``: exit 10, already forgotten (or never
+there). ``live``: exit 20, refused because the session is live (stop it first; retry later).
+``failed``: anything else (a timeout, an unreadable document, another id): retry later."""
+DONE_FORGET = ("purged", "unpurged", "gone")
 
-    TODO(#28): a ``forget --purge`` that exits 12 with ``purged: false`` leaves the session
-    forgotten, so a retry exits 10: the retry must treat exit 10 as already forgotten, parse
-    ``forget.json`` and not loop on ``purged: false``. Deferred: recovery is issue #28's."""
+
+def forget_session(csession_id: str) -> ForgetOutcome:
+    """``claude-session forget <id> --purge --json`` (60 s). Never raises for a failed call and
+    never blocks a result; ``prune`` retries what is not in ``DONE_FORGET`` (``forget.json`` of
+    claude-session v0.45.2, ``docs/interface.md`` forget section)."""
     if csdocs.SESSION_ID_RE.fullmatch(csession_id) is None:
         raise ValueError("csession_id must be a claude-session id")
     result = gateway.run(
@@ -416,7 +423,28 @@ def cleanup_session(csession_id: str) -> bool:
         timeout=FORGET_TIMEOUT,
         max_output=MAX_CALL_OUTPUT,
     )
-    return result.ok
+    if result.returncode is None or result.timed_out or result.truncated:
+        return "failed"
+    if result.returncode == 10:
+        return "gone"
+    if result.returncode == 20:
+        return "live"
+    if result.returncode not in (0, 12):
+        return "failed"
+    try:
+        got = csdocs.parse_forget(result.stdout)
+    except csdocs.DocError:
+        return "failed"
+    if got.csession_id != csession_id or got.purged is None:
+        return "failed"
+    if got.purged:
+        return "purged" if result.returncode == 0 else "failed"
+    return "unpurged" if result.returncode == 12 else "failed"
+
+
+def cleanup_session(csession_id: str) -> bool:
+    """``forget_session`` for the callers that only need to know whether it is done."""
+    return forget_session(csession_id) in DONE_FORGET
 
 
 def _status(heartbeat: _Heartbeat, csession_id: str, run: int) -> csdocs.Status | None:
@@ -446,6 +474,7 @@ def _record(job: Job, progress: _Progress, csession_id: str, run: int) -> None:
             run_token=job.staged.run_token,
             csession_id=csession_id,
             lease=job.lease,
+            target_sha256=job.staged.target.sha256,
         )
     progress.recorded = True
 
@@ -480,6 +509,30 @@ def _close(
     progress.closed = True
 
 
+def status_report(
+    status: csdocs.Status, *, csession_id: str, run: int, sandbox_required: bool
+) -> csdocs.Report | None:
+    """The ``done`` report of run ``run`` as ``status`` shows it, or ``None`` when the run may not
+    be read at all: another session or run, a run that is not ``exited``, headless and ``done``
+    with a ``done`` report, or (under ``draft.sandbox: required``) one whose sandbox was not
+    active. Shared by the live path and by recovery."""
+    if sandbox_required and status.sandbox_active is not True:
+        return None
+    report = status.report
+    if (
+        status.csession_id != csession_id
+        or status.run != run
+        or status.current_run != run
+        or status.state != "exited"
+        or status.mode != "headless"
+        or status.outcome != "done"
+        or report is None
+        or report.status != "done"
+    ):
+        return None
+    return report
+
+
 def _sandbox_and_artifact(
     job: Job, status: csdocs.Status, outcome: csdocs.Outcome
 ) -> tuple[csdocs.Artifact | None, bool] | None:
@@ -489,19 +542,13 @@ def _sandbox_and_artifact(
 
     Under ``draft.sandbox: required`` a run whose sandbox was not active is never read.
     """
-    if job.launch.sandbox == "required" and status.sandbox_active is not True:
-        return None
-    report = status.report
-    if (
-        status.csession_id != outcome.csession_id
-        or status.run != outcome.run
-        or status.current_run != outcome.run
-        or status.state != "exited"
-        or status.mode != "headless"
-        or status.outcome != "done"
-        or report is None
-        or report.status != "done"
-    ):
+    report = status_report(
+        status,
+        csession_id=outcome.csession_id,
+        run=outcome.run,
+        sandbox_required=job.launch.sandbox == "required",
+    )
+    if report is None:
         return None
     mine = outcome.report.artifact if outcome.report is not None else None
     theirs = report.artifact
@@ -821,10 +868,16 @@ def _keep_session(db: Store, proposal_id: str) -> bool:
 def _finish(prepared: prepare.Prepared, csession_id: str | None) -> None:
     """After the result is stored: forget the session unless the proposal is ``ready`` or
     ``no_change`` (best effort, never blocking), then release the lease."""
+    from . import sessioncleanup  # local: ``sessioncleanup`` imports this module
+
     try:
         if csession_id is not None and not _keep_session(prepared.db, prepared.row.id):
             with contextlib.suppress(Exception):
-                cleanup_session(csession_id)
+                # the session this call just ran: no ownership check, but it is recorded so
+                # ``prune`` does not look at it again
+                sessioncleanup.forget_stored(
+                    prepared.db, prepared.row.id, csession_id, verify=False
+                )
     finally:
         with contextlib.suppress(Exception):
             leases.release(prepared.db, prepared.lease)

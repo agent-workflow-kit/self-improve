@@ -31,7 +31,7 @@ def run(inv: Invocation) -> int:
                     report.warnings.append("already_running")
     else:
         with store.open_store() as db:
-            report = retention.run(db, windows, inv.actor, decision_ids=inv.decision_ids)
+            report = retention.run(db, windows, inv.actor, decision_ids=inv.decision_ids, cfg=cfg)
     for note in report.notes:
         inv.note(note)
     if report.log_failed:

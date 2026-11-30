@@ -16,9 +16,10 @@ Accept order step 13 on (docs/interface.md, Accept order and Apply recovery), fo
    compare-and-set fenced on the lease) and the deletion of the intent row.
 
 Every syscall goes through ``gateway`` (a test injects a fault at any single step). Nothing here
-runs ``git``, ``patch`` or a shell. Recovery is wired into ``accept``, ``undo`` and ``prune``;
-TODO(#28): the same call at the start of ``propose``, ``resolve``, ``scan``, ``edit`` and
-``reject``. A ``BaseException`` (a signal, a test's simulated crash) is
+runs ``git``, ``patch`` or a shell. Recovery is wired into ``accept``, ``undo``, ``prune``,
+``propose`` and ``reject`` through ``recovery.recover_all`` (which adds the recovery of drafting
+sessions); TODO(#29, #31, #37): the same call at the start of ``resolve``, ``edit`` and ``scan``
+when those commands exist. A ``BaseException`` (a signal, a test's simulated crash) is
 never caught below ``execute``: the intent row stays and ``recover`` settles it at the next
 command, from the files on disk and the audit records only.
 
@@ -52,7 +53,18 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from . import audit, gateway, leases, log, proposals, retention, statedir, store, targets
+from . import (
+    audit,
+    gateway,
+    leases,
+    log,
+    proposals,
+    retention,
+    sessioncleanup,
+    statedir,
+    store,
+    targets,
+)
 from .errors import CliError
 
 if TYPE_CHECKING:
@@ -67,6 +79,10 @@ ATTEMPT_RE = audit.ATTEMPT_ID_RE
 STUCK_NOTE = (
     "warning: an interrupted apply is stuck: an applies row could not be settled and needs"
     " manual attention"
+)
+DRAFT_STUCK_NOTE = (
+    "warning: a drafting session could not be recovered this time (it is tried again by the"
+    " next command)"
 )
 LOG_FAILED_NOTE = "warning: the log record of a recovered apply could not be written"
 ORPHAN_PREFIX = ".si-orphan-"
@@ -721,7 +737,7 @@ def pre_accept_hook(_c: ConfirmedPlan, _inv: Invocation) -> None:
 
 def post_accept_hook(_c: ConfirmedPlan, _inv: Invocation, _result: str) -> None:
     """TODO(#40): the ``post-accept`` hook (best effort, at most once; never from recovery).
-    TODO(#28): Accept order step 15 (forget the draft session) goes next to this call."""
+    Accept order step 15 (forget the draft session) follows this call in ``apply_confirmed``."""
 
 
 # --- the outcome ------------------------------------------------------------------------------
@@ -936,6 +952,8 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
     ):
         inv.note("warning: the log record could not be written")
     post_accept_hook(c, inv, result)
+    if d.action == "accept" and after is not None and _entered_a_state(d.action, decided):
+        sessioncleanup.forget_after_state_entry(c.db, after)  # step 15; prune retries a failure
     return Outcome(decided, result, sequence.weaker, tuple(sequence.notes), after)
 
 
@@ -955,6 +973,8 @@ class Recovery:
     """Rows that could not be settled (a changed proposal state): left for a person."""
     log_failures: int = 0
     """Settled rows whose ``recovered`` log record could not be written."""
+    draft_stuck: int = 0
+    """Drafting or edit-run rows (``recovery.py``) that could not be settled this time."""
 
     @property
     def warnings(self) -> list[str]:
@@ -964,6 +984,8 @@ class Recovery:
     def notes(self) -> list[str]:
         """Text for standard error (the warning enum is closed, so this is a note)."""
         notes = [STUCK_NOTE] if self.stuck else []
+        if self.draft_stuck:
+            notes.append(DRAFT_STUCK_NOTE)
         if self.log_failures:
             notes.append(LOG_FAILED_NOTE)
         return notes

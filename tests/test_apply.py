@@ -97,6 +97,52 @@ def state_dir(db: store.Store) -> statedir.StateDir:
 # --- the live path ----------------------------------------------------------------------------
 
 
+def with_draft_session(db: store.Store, fake_script: Any) -> None:
+    from tests.fakemod import fake as fakedocs
+
+    with db.write() as tx:
+        tx.execute("UPDATE proposals SET csession_id = ?", (fakedocs.SESSION,))
+    fake_script.script(
+        "claude-session",
+        "status",
+        {"doc": {"labels": ["owner=self-improve", f"proposal={PID}"]}},
+    )
+
+
+def test_accept_forgets_the_draft_session_in_step_15(
+    capsys: pytest.CaptureFixture[str], db: store.Store, target: Path, fake_script: Any
+) -> None:
+    ready(db, target)
+    with_draft_session(db, fake_script)
+    code, doc, _ = accept(capsys, target)
+    assert code == 0 and doc["proposal"]["state"] == "applied"
+    assert [c["step"] for c in fake_script.calls("claude-session")] == ["status", "forget"]
+    assert db.conn.execute("SELECT result FROM session_cleanup").fetchall() == [("purged",)]
+
+
+def test_a_failing_forget_never_fails_the_accept_and_prune_retries(
+    capsys: pytest.CaptureFixture[str], db: store.Store, target: Path, fake_script: Any
+) -> None:
+    ready(db, target)
+    with_draft_session(db, fake_script)
+    fake_script.script("claude-session", "forget", {"exit": 1})
+    code, doc, _ = accept(capsys, target)
+    assert code == 0 and doc["proposal"]["state"] == "applied"
+    assert db.conn.execute("SELECT * FROM session_cleanup").fetchall() == []
+
+
+def test_a_stale_accept_forgets_the_session_too(
+    capsys: pytest.CaptureFixture[str], db: store.Store, target: Path, fake_script: Any
+) -> None:
+    ready(db, target)
+    with_draft_session(db, fake_script)
+    h = expected_plan(target).sha256()
+    target.write_text(PRE + "edited\n")  # the target changed after the plan: step 5 stale
+    code, _, _ = run(capsys, "--json", "accept", "--yes", "--expect-plan", h, *HUMAN, PID)
+    assert code == 20 and row(db)["state"] == "stale"
+    assert db.conn.execute("SELECT result FROM session_cleanup").fetchall() == [("purged",)]
+
+
 def test_accept_writes_the_target_and_records_everything(
     capsys: pytest.CaptureFixture[str], db: store.Store, target: Path
 ) -> None:

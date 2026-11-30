@@ -396,6 +396,9 @@ class Status:
     outcome: str | None
     end_reason: str | None
     run_state: str
+    labels: tuple[str, ...] = ()
+    """The session's ``key=value`` labels, verbatim (the ownership check of recovery)."""
+    csession_dir: str = ""
 
 
 def parse_status(text: str) -> Status:
@@ -435,8 +438,11 @@ def parse_status(text: str) -> Status:
         _need(RULES[outcome].allows(end_reason) and run_state == RULES[outcome].state)
         _need(RULES[outcome].report is None or (report is not None and report.status == outcome))
         _need(RULES[outcome].report is not None or report is None)
+    labels = _field(doc, "labels")
+    _need(isinstance(labels, list) and all(isinstance(x, str) for x in labels))
+    directory = check_directory(_field(doc, "csession_dir"))
     return Status(sid, state, current, number, mode, active, report, cost, turns, outcome,
-                  end_reason, run_state)  # fmt: skip
+                  end_reason, run_state, tuple(labels), directory)  # fmt: skip
 
 
 # --- stop -------------------------------------------------------------------------------------
@@ -474,3 +480,34 @@ def parse_stop(text: str) -> Stopped:
     _need(outcome in RULES)
     check_outcome_fields(outcome, reason, state, RULES[outcome].phase, code)
     return Stopped(sid, run, True, outcome)
+
+
+# --- forget -----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Forgotten:
+    """``forget <id> --json`` (pinned ``forget.json``): the one session it forgot. ``purged`` is
+    ``None`` without ``--purge``; with it, whether the directories are gone (``False``: the
+    session stays forgotten and claude-session's ``reconcile`` deletes them, and a retry of the
+    command exits 10)."""
+
+    csession_id: str
+    purged: bool | None
+
+
+def parse_forget(text: str) -> Forgotten:
+    doc = _obj(load(text))
+    _bool(_field(doc, "dry_run"))
+    skipped = _field(doc, "skipped")
+    _need(isinstance(skipped, list))
+    forgotten = _field(doc, "forgotten")
+    _need(isinstance(forgotten, list) and len(forgotten) == 1)
+    entry = _obj(forgotten[0])
+    sid = _sid(_field(entry, "csession_id"))
+    for key in ("forgotten_at", "delete_after"):
+        _str(_field(entry, key))
+    purged = entry.get("purged")
+    if purged is not None:
+        _bool(purged)
+    return Forgotten(sid, purged)

@@ -29,7 +29,6 @@ from datetime import datetime
 from typing import Any
 
 from . import (
-    apply,
     audit,
     config,
     confirm,
@@ -44,10 +43,14 @@ from . import (
     resolve,
     retention,
     secrets,
+    sessioncleanup,
     showview,
     statedir,
     store,
     targets,
+)
+from . import (
+    recovery as recovery_mod,
 )
 from .commands.base import Invocation
 from .errors import CliError
@@ -660,6 +663,8 @@ def _record(
         after = proposals.get(tx, p.id)
     if after is not None and not retention.log_entered(after, inv.actor, inv.decision_ids):
         inv.note("warning: the log record could not be written")
+    if after is not None:  # a state that keeps no draft session (best effort; prune retries)
+        sessioncleanup.forget_after_state_entry(db, after)
 
 
 def _name_later(conn: sqlite3.Connection, p: Proposal, error: CliError) -> CliError:
@@ -746,7 +751,7 @@ def run(inv: Invocation, action: str, execute: Executor) -> int:
 
     with store.open_store() as db:
         state = statedir.StateDir(db.path.parent)
-        recovery = apply.recover(db, state)  # step 2: before step 3, never under --dry-run
+        recovery = recovery_mod.recover_all(db, state, cfg)  # step 2: before step 3, never dry
         for warning in recovery.warnings:
             inv.note(f"warning: {warning}")
         for note in recovery.notes:

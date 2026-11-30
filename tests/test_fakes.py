@@ -30,11 +30,13 @@ DOCUMENT_STEPS = [
     (CS, "resume", ["resume", "cs-abcdefgh", "--json"], PIN + "resume.json"),
     (CS, "resume_dry_run", RESUME_DRY, PIN + "exec-dry-run.json"),
     (CS, "stop", ["stop", "cs-abcdefgh", "--grace", "5s", "--json"], PIN + "stop.json"),
+    (CS, "forget", ["forget", "cs-abcdefgh", "--purge", "--json"], PIN + "forget.json"),
+    (CS, "forget", ["forget", "cs-abcdefgh", "--json"], PIN + "forget.json"),
+    (CS, "forget", ["forget", "cs-abcdefgh", "--purge", "--dry-run", "--json"],
+     PIN + "forget.json"),
     (SA, "retro_list", ["retro", "list", "--json"], "pinned/retro-list.json"),
     (SA, "retro_show", ["retro", "show", "ra-abcdefgh", "--json"], "pinned/retro-show.json"),
 ]  # fmt: skip
-# forget prints the real document (claude-session schemas/cli/forget.json), which is not pinned
-# yet: #28 pins it (todo marker in the fake).
 PLAIN_STEPS = [
     (CS, "forget", ["forget", "cs-abcdefgh", "--purge", "--json"]),
 ]
@@ -144,6 +146,17 @@ def test_stop_and_forget_failures_print_their_objects(
     fake_script.fail(CS, "forget", code=12)
     forget = doc_of(call(fakebin, CS, ["forget", SESSION_ID, "--purge", "--json"]))
     assert forget["forgotten"][0]["purged"] is False
+    assert errors(forget, PIN + "forget.json") == []
+
+
+def test_forget_of_a_forgotten_session_exits_10_with_the_not_found_envelope(
+    fake_script: FakeScript, fakebin: Path
+) -> None:
+    """claude-session cs-interface (forget): a retry after ``purged: false`` exits 10."""
+    fake_script.fail(CS, "forget", code=10)
+    r = call(fakebin, CS, ["forget", SESSION_ID, "--purge", "--json"])
+    assert r.returncode == 10 and errors(doc_of(r), ENVELOPE) == []
+    assert doc_of(r)["error"]["code"] == "not_found"
 
 
 @pytest.mark.parametrize(("tool", "step", "argv"), PLAIN_STEPS)

@@ -117,6 +117,7 @@ From architecture §20 and the seed: *what is audited, when, output, how improve
 | `draft.py` | Preflight, launch plan check, staging, prompt templates (`prompts/draft.md`, `prompts/revise.md`), start/adopt, resume, outcome mapping, draft and edit recovery. |
 | `scan.py` | The scan loop, slots and budgets. |
 | `artifact.py` | Strict artifact reading and validation. |
+| `recovery.py`, `sessioncleanup.py` | Recovery of drafting leases and open edit runs by the stored session id (`recovery.py`, called with apply recovery); the retry of `forget --purge` and the removal of leftover per-run files (`sessioncleanup.py`). |
 | `edit.py` | Pair rules, character rules, apply to bytes, result checks; calls the markdown rule. |
 | `mdrule.py` | The markdown line-form rule over the bounded hunks (`frontmatter_key`, `exec_or_import_line`). |
 | `hunks.py` | The one bounded changed-line counter and the unified hunks (cap, ratio, diff length); everything that counts or renders changed lines uses it. |

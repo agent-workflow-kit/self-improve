@@ -33,6 +33,7 @@ This plan implements [`interface.md`](interface.md) (the single normative source
 | `retro.py` | 3 | Read retros through `session-audit` (show and list), supersession, candidate snapshot. |
 | `draft.py` | 4, 5 | Skill preflight, launch plan check, staging, prompt, start and adopt, outcome mapping, recovery, `edit` resume. |
 | `artifact.py` | 4 | Strict artifact reading and validation. |
+| `recovery.py`, `sessioncleanup.py` | 4 | Recovery of drafting and open edit runs by session id, forget retries, leftover per-run files. |
 | `apply.py` | 6 | The write sequence, pre-images, apply recovery, `undo`. |
 | `hooks.py` | 6, 7 | Hook runner and payload builders. |
 | `scan.py` | 7 | Scan loop, budgets, lease, wedge report. |

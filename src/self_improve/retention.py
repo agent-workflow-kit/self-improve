@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
-from . import gateway, leases, log, proposals
+from . import config, gateway, leases, log, proposals, sessioncleanup
 from .actor import Actor
 from .errors import CliError
 from .proposals import Proposal
@@ -122,11 +122,20 @@ def count_removable(db: Store, windows: Windows) -> Report:
             deleting=set(ids),
         )
     )
-    # TODO(#28): finished draft sessions and frozen artifacts.
+    report.removed.sessions, report.removed.session_artifacts = sessioncleanup.count_candidates(
+        db, when
+    )
     return report
 
 
-def run(db: Store, windows: Windows, actor: Actor | None, *, decision_ids: list[str]) -> Report:
+def run(
+    db: Store,
+    windows: Windows,
+    actor: Actor | None,
+    *,
+    decision_ids: list[str],
+    cfg: config.Config | None = None,
+) -> Report:
     """A real prune run. A live ``prune`` lease makes it a no-op with the warning
     ``already_running`` (exit 0, design guide 4.3).
 
@@ -146,23 +155,43 @@ def run(db: Store, windows: Windows, actor: Actor | None, *, decision_ids: list[
         if not _renew(db, lease, report):
             return report
         when = gateway.now()
-        # Apply recovery first (local import: ``apply`` uses this module's log helper).
-        # TODO(#28, #32): recovery of drafting and edit leases runs here too.
+        # Recovery first (local import: ``apply`` uses this module's log helper): applies,
+        # then drafting sessions and open edit runs (``recovery.py``; with a config only, since
+        # a finished draft is validated against it). The prune lease is renewed before each row.
         from . import apply, statedir
+        from . import recovery as recovery_mod
 
-        recovery = apply.recover(db, statedir.StateDir(db.path.parent))
+        state = statedir.StateDir(db.path.parent)
+        if cfg is None:
+            recovery = apply.recover(db, state)
+        else:
+            recovery = recovery_mod.recover_all(
+                db, state, cfg, between=lambda: leases.renew(db, lease) is not None
+            )
+            if leases.renew(db, lease) is None:
+                report.warnings.append("already_running")
+                return report
         report.recoveries.extend(recovery.recovered)
         report.removed.temp_files += recovery.temp_files
         report.warnings.extend(recovery.warnings)
         report.notes.extend(recovery.notes)
         report.expired = proposals.expire_open(db, open_seconds=windows.open, now=when)
-        # TODO(#28, #40): forget the draft sessions of the expired rows and fire their hooks.
-        ids = proposals.removable_ids(
-            db,
-            proposals_seconds=windows.proposals,
-            backups_seconds=windows.backups,
-            now=when,
-        )
+        # TODO(#40): fire the hooks of the expired rows.
+        # Sessions first (also those of the rows just expired): a row is deleted only once its
+        # session is forgotten, so a failed forget is retried by the next run, never lost.
+        pending = _prune_sessions(db, lease, report)
+        if pending is None:
+            return report
+        ids = [
+            pid
+            for pid in proposals.removable_ids(
+                db,
+                proposals_seconds=windows.proposals,
+                backups_seconds=windows.backups,
+                now=when,
+            )
+            if pid not in pending
+        ]
         if not _renew(db, lease, report):
             return report
         report.removed.proposals = _delete_removable(db, ids, windows, when)
@@ -170,13 +199,41 @@ def run(db: Store, windows: Windows, actor: Actor | None, *, decision_ids: list[
             return report
         _prune_slots(db, when)
         _prune_pre_images(db, windows, when, report)
-        # TODO(#28): sessions and artifacts.
+        if not _renew(db, lease, report):
+            return report
+        _prune_run_files(db, report)
         if not _renew(db, lease, report):
             return report
         report.log_failed = not _log_run(db, report, actor, decision_ids)
     finally:
         leases.release(db, lease)
     return report
+
+
+def _prune_sessions(db: Store, lease: leases.Lease, report: Report) -> set[str] | None:
+    """Forget the sessions of closed proposals (the lease is renewed before each one). Returns
+    the ids whose forget must be retried (their rows stay), or ``None`` when the lease was taken
+    over. A call that failed is the warning ``cleanup_incomplete``: the next run retries it
+    (``sessioncleanup`` records what is done)."""
+    swept = sessioncleanup.sweep_sessions(db, lambda: leases.renew(db, lease) is not None)
+    report.removed.sessions += swept.sessions
+    report.removed.session_artifacts += swept.session_artifacts
+    report.notes.extend(swept.notes)
+    if swept.stopped:
+        report.warnings.append("already_running")
+        return None
+    if swept.pending and "cleanup_incomplete" not in report.warnings:
+        report.warnings.append("cleanup_incomplete")
+    return swept.pending
+
+
+def _prune_run_files(db: Store, report: Report) -> None:
+    from . import statedir
+
+    removed, incomplete = sessioncleanup.sweep_run_files(db, statedir.StateDir(db.path.parent))
+    report.removed.temp_files += removed
+    if incomplete and "cleanup_incomplete" not in report.warnings:
+        report.warnings.append("cleanup_incomplete")
 
 
 def _prune_pre_images(db: Store, windows: Windows, when: datetime, report: Report) -> None:
