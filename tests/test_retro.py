@@ -776,7 +776,7 @@ def test_only_propose_scan_and_validate_import_the_retro_reader() -> None:
 def test_other_commands_never_call_session_audit(
     fake_script: FakeScript, argv: list[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Weak until the other commands exist: today most of them do not run at all.
+    # Weak until the other commands exist: reject is implemented now; most of the rest are not.
     called: list[list[str]] = []
     real = gateway.run
 

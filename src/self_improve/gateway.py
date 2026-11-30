@@ -283,6 +283,15 @@ def home_dir() -> str:
         raise GatewayError("no password-database entry for the current user") from exc
 
 
+def xdg_state_home() -> str | None:
+    """``$XDG_STATE_HOME`` when it is set and not empty, else ``None``.
+
+    The caller decides what to do with a relative value: for target resolution a relative or
+    unset value adds no refusal (the variable can only add one).
+    """
+    return os.environ.get("XDG_STATE_HOME") or None
+
+
 def now() -> datetime:
     """The current time, timezone-aware UTC."""
     return datetime.now(UTC)
