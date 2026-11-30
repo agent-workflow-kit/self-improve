@@ -281,12 +281,27 @@ def _leader_state(pid: int, proc: subprocess.Popen[bytes] | None = None) -> str:
     return "running" if proc.poll() is None else "reaped"
 
 
-def home_dir() -> str:
-    """The user's home directory from the password database, never from ``$HOME``."""
+_FORBIDDEN_HOMES: set[str] = set()
+
+
+def forbid_home(home: str) -> None:
+    """Test-only switch: make ``home_dir()`` refuse ``home``. Nothing in product code calls it."""
+    _FORBIDDEN_HOMES.add(os.path.realpath(home))
+
+
+def _password_home() -> str:
     try:
         return pwd.getpwuid(os.geteuid()).pw_dir
     except KeyError as exc:
         raise GatewayError("no password-database entry for the current user") from exc
+
+
+def home_dir() -> str:
+    """The user's home directory from the password database, never from ``$HOME``."""
+    home = _password_home()
+    if os.path.realpath(home) in _FORBIDDEN_HOMES:
+        raise GatewayError(f"refusing the real home {home!r} while the test suite runs")
+    return home
 
 
 def xdg_state_home() -> str | None:
