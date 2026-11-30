@@ -53,7 +53,18 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from . import config, draft, gateway, hunks, idgrammar, prepare, prompt, proposals, resolve
+from . import (
+    config,
+    draft,
+    gateway,
+    hunks,
+    idgrammar,
+    prepare,
+    prompt,
+    proposals,
+    resolve,
+    targets,
+)
 from .errors import CliError
 from .statedir import StateDir
 
@@ -372,6 +383,13 @@ def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _text_of(opened: targets.OpenedTarget) -> str:
+    """The opened file's decoded text; staging opens with the content checks."""
+    if opened.target is None:
+        raise ValueError("staging opens its files with the content checks")
+    return opened.target.text
+
+
 def _screened(screen: prepare.Screen, text: str) -> bool:
     try:
         screen.check(text)
@@ -401,7 +419,7 @@ def select_context(
         if (
             len(data) > target_max_bytes
             or _sha(data) != item.sha256
-            or not _screened(screen, item.opened.target.text)
+            or not _screened(screen, _text_of(item.opened))
         ):
             skipped = True
             continue
@@ -445,7 +463,7 @@ def stage(
     if _sha(opened.data) != opened.identity.sha256:
         # the bytes of the target check are the only bytes staged; anything else is a bug
         raise prepare.refused_error("target_changed")
-    screen.check(opened.target.text)
+    screen.check(_text_of(opened))
     chosen, warnings = select_context(context, screen=screen, target_max_bytes=target_max)
     target_name = staged_name("target", resolved.path)
     token = gateway.random_token(TOKEN_BYTES)
@@ -458,7 +476,7 @@ def stage(
         "target_sha256": opened.identity.sha256,
         "target_class": target_class,
         "risk": risk,
-        "limits": limits_of(cfg, opened.target.text),
+        "limits": limits_of(cfg, _text_of(opened)),
         "context": [{"name": name, "sha256": c.sha256} for c, name in chosen],
     }
     request_data = request_bytes(request)
