@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "refused",
+    "details": {
+      "reason": "plugin_cache",
+      "source": "~/.claude/plugins/marketplaces/mk"
+    },
+    "message": "The target is inside an installed plugin's cache."
+  }
+}

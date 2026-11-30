@@ -639,6 +639,82 @@ def log_size(path: Path) -> int:
         os.close(fd)
 
 
+# --- Safe open primitives (issue #10) ----------------------------------------------------------
+# The directory-descriptor walk of ``targets.safe_open`` is built from these; nothing else opens a
+# target. Each takes and returns raw descriptors so the caller owns the closing. Tests patch them
+# by attribute.
+
+_NOFOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOCTTY | os.O_CLOEXEC
+# Ancestors are opened ``O_PATH`` where it exists (Linux): ``fstat``, ``openat`` and ``faccessat``
+# work on it and it needs no read permission, so a traverse-only (0311) ancestor is walkable.
+_WALK_DIR = _NOFOLLOW_DIR | getattr(os, "O_PATH", 0)
+_NOFOLLOW_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+
+
+def open_root_dir() -> int:
+    """A descriptor for ``/``, the start of every walk."""
+    return os.open("/", _WALK_DIR)
+
+
+def open_dir_at(dir_fd: int, name: str) -> int:
+    """Open the directory ``name`` below ``dir_fd``; a symlink or a non-directory raises."""
+    return os.open(name, _WALK_DIR, dir_fd=dir_fd)
+
+
+def open_file_at(dir_fd: int, name: str) -> int:
+    """Open ``name`` below ``dir_fd`` for reading, never following a link and never blocking."""
+    return os.open(name, _NOFOLLOW_FILE, dir_fd=dir_fd)
+
+
+def lstat_at(dir_fd: int, name: str) -> os.stat_result:
+    """``fstatat`` of ``name`` below ``dir_fd`` without following a symlink."""
+    return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+
+def fstat_fd(fd: int) -> os.stat_result:
+    """``fstat`` of an open descriptor."""
+    return os.fstat(fd)
+
+
+def stat_follow(path: str) -> os.stat_result | None:
+    """``stat`` of ``path`` (links followed), or ``None`` when it does not exist.
+
+    Only for identity roots, which name the real directory or file whatever the path says. A
+    missing path (ENOENT, ENOTDIR) is ``None``; any other failure (EACCES, ELOOP) raises.
+    """
+    try:
+        return os.stat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        raise
+
+
+def read_fd(fd: int, max_bytes: int) -> bytes:
+    """At most ``max_bytes + 1`` bytes from ``fd`` (the extra byte shows the cap was passed)."""
+    if max_bytes < 0:
+        raise ValueError("max_bytes must not be negative")
+    chunks: list[bytes] = []
+    left = max_bytes + 1
+    while left > 0:
+        chunk = os.read(fd, min(left, _CHUNK))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        left -= len(chunk)
+    return b"".join(chunks)
+
+
+def dir_writable(dir_fd: int) -> bool:
+    """Whether the effective user may create and remove entries in the directory ``dir_fd``."""
+    return os.access(".", os.W_OK | os.X_OK, dir_fd=dir_fd, effective_ids=True)
+
+
+def close_fd(fd: int) -> None:
+    """Close a descriptor opened by the functions above."""
+    os.close(fd)
+
+
 # --- The crontab (issue #39) ------------------------------------------------------------------
 # The only place that runs ``crontab``. The text is bytes both ways (a user's crontab need not be
 # UTF-8 and is carried through unchanged) and travels on stdin and stdout, never in argv.

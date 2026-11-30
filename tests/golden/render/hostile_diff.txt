@@ -1,0 +1,11 @@
+@@ -1,5 +1,6 @@
+-head\s
++head\u200b\s
+ \tindent\r
+-plain
++\x1b[31mred\x1b[0m\\t \\x0a
+ \u202eRLO
+-z
++\ufeffbom\u2028
++\U0001f600\ud800\x00\s
+\\ No newline at end of file
