@@ -1024,6 +1024,30 @@ def test_dry_run_prints_the_plan_and_writes_nothing(
     assert state_files() == before
 
 
+def test_dry_run_scratch_mkdir_failure_leaves_no_temp_directory(
+    fake: FakeScript,
+    work: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import tempfile
+
+    path = skill(work)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    real_mkdir = os.mkdir
+
+    def failing(target: Any, *args: Any, **kwargs: Any) -> None:
+        if str(target).endswith("/tmp") and "self-improve-dry-" in str(target):
+            raise OSError("no space")
+        real_mkdir(target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", failing)
+    code, _, _ = cli(capsys, RETRO, "--candidate", "c1", "--target", str(path), "--dry-run")
+    assert code != 0
+    assert not list(tmp_path.glob("self-improve-dry-*"))
+
+
 def test_dry_run_refused_and_unresolved_actions(
     fake: FakeScript, work: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -1130,6 +1130,46 @@ def _adopt(
     return Proposed("adopted", row, lease)
 
 
+def candidate_of(p: Proposal) -> dict[str, Any]:
+    """The stored candidate snapshot of a row (checked; a damaged one is a corrupt store)."""
+    candidate = _json_column(p.data["candidate"], dict)
+    try:
+        check_candidate(candidate)
+    except ValueError:
+        raise corrupt() from None
+    return candidate
+
+
+def _unresolved_row(tx: sqlite3.Connection, proposal_id: str) -> Proposal:
+    row = get(tx, proposal_id)
+    if row is None:
+        raise CliError("not_found")
+    if row.state != "unresolved":
+        raise CliError("refused.not_ready", state=row.state, expected=["unresolved"])
+    return row
+
+
+def resolve_existing(db: Store, proposal_id: str, path: str) -> Proposed | None:
+    """The keyed lookup of ``resolve``, run before the target is read.
+
+    If a proposal with the key ``(candidate, path)`` exists it is returned and the unresolved
+    row is superseded in the same transaction (a live ``drafting`` match exits 20
+    ``already_running``). ``None`` when no proposal has the key: nothing is written and the
+    caller goes on to check the target and call ``adopt_resolved``, which repeats the lookup.
+    Only an ``unresolved`` row may be resolved (else exit 20 ``not_ready``).
+    """
+    _text(path, "target")
+    with db.write() as tx:
+        when = gateway.now()
+        row = _unresolved_row(tx, proposal_id)
+        decision = decide_resolve(tx, row, path, now=when)
+        if decision.kind != "existing":
+            return None
+        assert decision.proposal is not None
+        transition(tx, row.id, "resolve_superseded", reason="superseded", now=when)
+        return Proposed("existing", decision.proposal, superseded_unresolved=row.id)
+
+
 def adopt_resolved(
     db: Store, proposal_id: str, *, info: TargetInfo, slot: SlotPolicy | None = None
 ) -> Proposed:
@@ -1142,11 +1182,7 @@ def adopt_resolved(
     _check_info(info)
     with db.write() as tx:
         when = gateway.now()
-        row = get(tx, proposal_id)
-        if row is None:
-            raise CliError("not_found")
-        if row.state != "unresolved":
-            raise CliError("refused.not_ready", state=row.state, expected="unresolved")
+        row = _unresolved_row(tx, proposal_id)
         decision = decide_resolve(tx, row, info.path, now=when)
         if decision.kind == "existing":
             assert decision.proposal is not None and decision.reject_unresolved is not None
@@ -1289,11 +1325,7 @@ def to_object(p: Proposal) -> dict[str, Any]:
     ``changed_lines``, ``changed_ratio`` and ``warnings`` are filled by ``showview.build``.
     """
     d = p.data
-    candidate = _json_column(d["candidate"], dict)
-    try:
-        check_candidate(candidate)
-    except ValueError:
-        raise corrupt() from None
+    candidate = candidate_of(p)
     target = None
     if d["target_path"] is not None:
         if d["tier"] is None:

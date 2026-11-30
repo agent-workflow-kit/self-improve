@@ -1,0 +1,256 @@
+"""The hook runner: user commands that watch or veto a step (docs/interface.md, Hooks).
+
+Hooks are configured only in the tool's own config (``hooks.<name>``: a list of ``{cmd, timeout,
+async}``). A hook runs as ``sh -c <cmd>`` through the gateway: in its own process group, with the
+payload as JSON on standard input, no template substitution (``cmd`` is passed verbatim as one
+argument), and the environment ``SELF_IMPROVE_HOOK``, ``SELF_IMPROVE_ID`` and
+``SELF_IMPROVE_OBJECT_TYPE`` on top of the caller's environment minus every credential variable
+(``secrets.is_masked_name``). The timeout is the hook's own (default 30 s, at most 600 s, checked
+by the config loader); past it the whole process group is ended.
+
+This module holds the runner for the *pre* hooks and the ``pre-draft`` payload. The payloads and
+firing of the other hooks belong to later issues:
+
+* TODO(#36): ``pre-accept`` and ``post-accept`` (``apply.py`` has the call sites);
+* TODO(#40): every other payload builder, ``post-attention`` (``fire_post_attention`` is only the
+  hook-point the draft flow calls), ``async`` post hooks and the ``notice-route`` contract tests.
+
+Verdict of a pre hook: exit 0 continues, exit 13 escalates, any other exit status, a timeout, a
+death by signal or a shell that cannot start vetoes (fail closed). Hooks run in order; the first
+one that does not continue ends the run. Standard output is read up to 64 KiB (``STDOUT_CAP``);
+beyond that it is dropped with the warning ``hook_output_cut`` and the hook is not killed for it.
+It may be a JSON object with ``decision_id`` (a string or a list of strings of the decision-id
+grammar); valid ones are returned for the audit and log data, anything else is discarded. Nothing
+a hook prints (standard output or error) is ever kept or echoed.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from . import config, gateway, leases, parse, secrets
+from .audit import DECISION_ID_RE, MAX_DECISION_IDS
+from .proposals import Proposal
+
+SHELL = "/bin/sh"
+"""The shell hooks run through (``sh -c``). Tests point it at a fake."""
+STDOUT_CAP = 64 * 1024
+"""Bytes of a hook's standard output that are read (and of its standard error)."""
+WARNING_CUT = "hook_output_cut"
+JSON_DEPTH = 8
+"""A hook's JSON answer nests at most this deep (it is one object with a string or a list)."""
+
+Verdict = Literal["continue", "escalate", "veto"]
+Cause = Literal["ok", "exit", "signal", "timeout", "not_started"]
+
+EXIT_ESCALATE = 13
+
+
+@dataclass(frozen=True)
+class HookResult:
+    """What the pre hooks decided. Carries closed words and validated ids only, no hook text."""
+
+    verdict: Verdict
+    cause: Cause = "ok"
+    decision_ids: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+
+
+def configured(cfg: config.Config, name: str) -> list[dict[str, Any]]:
+    """The hooks configured for ``name`` (drop-in lists already appended), possibly none."""
+    return list(cfg.get("hooks").get(name, []))
+
+
+def new_event_id() -> str:
+    """``ev-`` plus 26 lowercase base32 characters (the payload's ``event_id``)."""
+    import base64
+
+    raw = gateway.random_bytes(17)
+    return "ev-" + base64.b32encode(raw).decode("ascii").lower().rstrip("=")[:26]
+
+
+def hook_env(name: str, object_id: str, object_type: str) -> dict[str, str]:
+    """The caller's environment without credential variables, plus the three ``SELF_IMPROVE_*``."""
+    env = {k: v for k, v in os.environ.items() if not secrets.is_masked_name(k)}
+    env["SELF_IMPROVE_HOOK"] = name
+    env["SELF_IMPROVE_ID"] = object_id
+    env["SELF_IMPROVE_OBJECT_TYPE"] = object_type
+    return env
+
+
+def _decision_ids(stdout: str) -> tuple[str, ...]:
+    """The valid ``decision_id`` values of a hook's answer; anything unreadable gives ``()``."""
+    text = stdout.strip()
+    if not text.startswith("{"):
+        return ()
+    try:
+        doc = parse.load_strict_json(text, max_depth=JSON_DEPTH)
+    except Exception:  # noqa: BLE001  # a hook's text must never fail the run
+        return ()
+    if not isinstance(doc, dict):
+        return ()
+    value = doc.get("decision_id")
+    items = [value] if isinstance(value, str) else (value if isinstance(value, list) else [])
+    found: list[str] = []
+    for item in items:
+        if isinstance(item, str) and DECISION_ID_RE.fullmatch(item) and item not in found:
+            found.append(item)
+        if len(found) == MAX_DECISION_IDS:
+            break
+    return tuple(found)
+
+
+def _run_one(
+    spec: Mapping[str, Any],
+    *,
+    name: str,
+    object_id: str,
+    object_type: str,
+    stdin: str,
+    tick: Callable[[], None] | None,
+) -> tuple[Verdict, Cause, tuple[str, ...], bool]:
+    result = gateway.run(
+        [SHELL, "-c", str(spec["cmd"])],
+        timeout=float(spec["timeout"]),
+        stdin=stdin,
+        max_output=STDOUT_CAP,
+        env=hook_env(name, object_id, object_type),
+        cut_output=True,
+        tick=tick,
+        tick_seconds=float(leases.RENEW_SECONDS),
+    )
+    if result.error is not None or result.returncode is None:
+        return "veto", "not_started", (), False
+    if result.timed_out:
+        return "veto", "timeout", (), result.cut
+    if result.returncode < 0:
+        return "veto", "signal", _decision_ids(result.stdout), result.cut
+    ids = _decision_ids(result.stdout)
+    if result.returncode == 0:
+        return "continue", "ok", ids, result.cut
+    if result.returncode == EXIT_ESCALATE:
+        return "escalate", "exit", ids, result.cut
+    return "veto", "exit", ids, result.cut
+
+
+def run_pre(
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    name: str,
+    object_id: str,
+    object_type: str,
+    payload: Mapping[str, Any],
+    tick: Callable[[], None] | None = None,
+) -> HookResult:
+    """Run the pre hooks ``specs`` in order for ``payload`` and return the verdict.
+
+    ``tick`` (a lease renewal) is called about every ``leases.RENEW_SECONDS`` while a hook runs;
+    an exception from it ends the hook's process group and propagates.
+
+    The run ends at the first hook that does not continue (a veto or an escalation is final).
+    ``decision_ids`` collects the valid ones of every hook that ran, in order and without
+    repeats, up to ``MAX_DECISION_IDS``.
+    """
+    stdin = json.dumps(payload, ensure_ascii=True, sort_keys=True)
+    ids: list[str] = []
+    warnings: list[str] = []
+    verdict: Verdict = "continue"
+    cause: Cause = "ok"
+    for spec in specs:
+        verdict, cause, found, cut = _run_one(
+            spec, name=name, object_id=object_id, object_type=object_type, stdin=stdin, tick=tick
+        )
+        ids.extend(i for i in found if i not in ids)
+        if cut and WARNING_CUT not in warnings:
+            warnings.append(WARNING_CUT)
+        if verdict != "continue":
+            break
+    return HookResult(verdict, cause, tuple(ids[:MAX_DECISION_IDS]), tuple(warnings))
+
+
+# --- pre-draft --------------------------------------------------------------------------------
+
+
+def pre_draft_payload(
+    *,
+    proposal_id: str,
+    labels: Sequence[str],
+    retro_id: str,
+    candidate_id: str,
+    revision: int,
+    target_class: str,
+    risk: str,
+    tier: str,
+    model: str | None,
+) -> dict[str, Any]:
+    """The ``pre-draft`` payload (``schemas/hooks/pre-draft.json``). Ids and closed words only:
+    no retro, candidate, model or file text. ``revision`` is the run number about to start."""
+    return {
+        "tool": "self-improve",
+        "hook": "pre-draft",
+        "object_type": "proposal",
+        "object_id": proposal_id,
+        "event_id": new_event_id(),
+        "labels": list(labels),
+        "reads_third_party": False,
+        "tainted": False,
+        "retro_id": retro_id,
+        "candidate_id": candidate_id,
+        "revision": revision,
+        "target_class": target_class,
+        "risk": risk,
+        "tier": tier,
+        "model": model,
+    }
+
+
+def run_pre_draft(
+    cfg: config.Config,
+    row: Proposal,
+    *,
+    candidate: Mapping[str, Any],
+    tier: str,
+    model: str | None,
+    revision: int,
+    tick: Callable[[], None] | None = None,
+) -> HookResult:
+    """Run ``hooks.pre-draft`` for a proposal that is about to start a model run."""
+    specs = configured(cfg, "pre-draft")
+    if not specs:
+        return HookResult("continue")
+    d = row.data
+    payload = pre_draft_payload(
+        proposal_id=row.id,
+        labels=json.loads(d["labels"]) if isinstance(d["labels"], str) else list(d["labels"]),
+        retro_id=d["retro_id"],
+        candidate_id=d["candidate_id"],
+        revision=revision,
+        target_class=candidate["target_class"],
+        risk=candidate["risk"],
+        tier=tier,
+        model=model,
+    )
+    return run_pre(
+        specs,
+        name="pre-draft",
+        object_id=row.id,
+        object_type="proposal",
+        payload=payload,
+        tick=tick,
+    )
+
+
+# --- post-attention (a hook-point only) -------------------------------------------------------
+
+
+def fire_post_attention(cfg: config.Config, row: Proposal, reason: str) -> None:
+    """The hook-point of ``post-attention`` (a proposal entered ``ready`` or ``failed``).
+
+    TODO(#40): build the payload and run the configured hooks (best effort, at most once, never
+    from recovery). Until then it does nothing, so callers can already mark the place.
+    """
+    del cfg, row, reason

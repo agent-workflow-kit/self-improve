@@ -25,6 +25,7 @@ from self_improve import (
     artifact,
     csdocs,
     gateway,
+    hooks,
     leases,
     proposals,
     recovery,
@@ -551,6 +552,73 @@ def test_recovery_never_calls_anything_but_claude_session(
     programs = {argv[0] for argv, _ in spy.calls}
     assert programs <= {"claude-session"}
     assert state_row() == ("ready", None)
+
+
+class HookSpy:
+    """Every way a hook can run: the runner functions and the shell itself."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls: list[str] = []
+        for name in ("run_pre", "run_pre_draft", "fire_post_attention", "_run_one"):
+            monkeypatch.setattr(hooks, name, self.record(name))
+
+    def record(self, name: str) -> Any:
+        def spy(*_a: Any, **_k: Any) -> Any:
+            self.calls.append(name)
+            raise AssertionError(f"recovery ran a hook ({name})")
+
+        return spy
+
+
+def configured_hooks() -> None:
+    write_config(
+        Path(os.environ["HOME"]),
+        'hooks:\n  pre-draft:\n    - cmd: "exit 1"\n  post-attention:\n    - cmd: "exit 1"\n',
+    )
+
+
+def test_recovery_of_a_drafting_row_runs_no_hook(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:  # fmt: skip
+    """A recovered first draft lands in ready, no_change or failed with no hook: ``pre-draft``
+    ran (or not) before the kill, and ``post-attention`` is not fired for a recovery."""
+    monkeypatch.setattr(session, "artifact_step", lambda *a: (_ for _ in ()).throw(Crash()))
+    _, pid = propose_and_die(work)
+    configured_hooks()  # configured only now: the dead run had none to fire
+    lease_expires(clock)
+    status_script(fake, pid, finished_with(artifact_report(tmp_path, pid)))
+    monkeypatch.setattr(gateway, "run", _REAL["run"])
+    spy = HookSpy(monkeypatch)
+    recover(capsys)
+    assert state_row() == ("ready", None) and spy.calls == []
+
+
+def test_recovery_of_a_failed_draft_runs_no_hook(
+    fake: FakeScript, work: Path, dead: None, clock: Clock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:  # fmt: skip
+    monkeypatch.setattr(session, "artifact_step", lambda *a: (_ for _ in ()).throw(Crash()))
+    _, pid = propose_and_die(work)
+    configured_hooks()  # configured only now: the dead run had none to fire
+    lease_expires(clock)
+    status_script(fake, pid, finished_with(artifact_report(tmp_path, pid, marker="nope")))
+    monkeypatch.setattr(gateway, "run", _REAL["run"])
+    spy = HookSpy(monkeypatch)
+    recover(capsys)
+    assert state_row() == ("failed", "marker_mismatch") and spy.calls == []
+
+
+def test_recovery_of_an_open_edit_run_runs_no_hook(
+    edit_row: store.Store, fake: FakeScript, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    configured_hooks()
+    edit_status(fake, KILLED)
+    spy = HookSpy(monkeypatch)
+    code, _, _ = recover(capsys)
+    assert code == 0 and spy.calls == []
+    assert edit_row.conn.execute("SELECT state FROM proposals").fetchone()[0] == "ready"
 
 
 def test_a_state_change_by_another_process_wins_the_compare_and_set(

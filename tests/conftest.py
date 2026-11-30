@@ -101,3 +101,13 @@ def fake_script(
     script = FakeScript(root / "script.json", root / "calls.jsonl")
     monkeypatch.setenv(CONFIG_ENV, str(script.path))
     return script
+
+
+@pytest.fixture
+def fake_shell(fakebin: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Hooks run through ``tests/fakebin/sh`` (a statement fake) instead of ``/bin/sh``."""
+    from self_improve import hooks
+
+    path = fakebin / "sh"
+    monkeypatch.setattr(hooks, "SHELL", str(path))
+    return path

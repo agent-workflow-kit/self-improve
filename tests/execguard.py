@@ -30,7 +30,7 @@ from typing import Any
 import pytest
 
 FAKEBIN = Path(__file__).resolve().parent / "fakebin"
-ALLOWED_FAKES = ("claude-session", "session-audit", "crontab")
+ALLOWED_FAKES = ("claude-session", "session-audit", "crontab", "sh")
 
 
 class RealExecRefused(AssertionError):

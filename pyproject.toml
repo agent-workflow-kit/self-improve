@@ -42,6 +42,7 @@ extend-include = [
     "tests/fakebin/claude-session",
     "tests/fakebin/session-audit",
     "tests/fakebin/crontab",
+    "tests/fakebin/sh",
 ]
 
 [tool.ruff.lint]
