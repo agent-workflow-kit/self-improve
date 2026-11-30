@@ -110,6 +110,13 @@ class Screen:
             raise refused_error(secrets.RULE)
 
 
+def _target_text(resolved: resolve.Resolved) -> str:
+    """The opened target's text; propose always opens with its content checks."""
+    if resolved.opened.target is None:
+        raise ValueError("propose opens the target with its content checks")
+    return resolved.opened.target.text
+
+
 def checked_target(
     ctx: resolve.TargetContext, opener: Callable[[], resolve.Resolved], screen: Screen
 ) -> resolve.Resolved:
@@ -120,7 +127,7 @@ def checked_target(
     """
     del ctx
     resolved = opener()
-    screen.check(resolved.opened.target.text)
+    screen.check(_target_text(resolved))
     return resolved
 
 
@@ -157,7 +164,7 @@ def _open_context(
         raise refused_error(str(rule or CONTEXT_TIER_RULE)) from None
     if resolved.tier != "ordinary":
         raise refused_error(CONTEXT_TIER_RULE)
-    screen.check(resolved.opened.target.text)
+    screen.check(_target_text(resolved))
     return ContextFile(resolved.path, explicit, resolved.opened)
 
 

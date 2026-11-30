@@ -178,6 +178,7 @@ def test_the_secret_screen_is_the_callers_job(work: Path) -> None:
     text = "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n"
     make(work / "CLAUDE.md", text)
     got = resolve.resolve_flag(ctx_for(), "CLAUDE.md")
+    assert got.opened.target is not None
     hit = secrets.screen(got.opened.target.text, env={}, mask_env=[], home=gateway.home_dir())
     assert hit is not None
 
