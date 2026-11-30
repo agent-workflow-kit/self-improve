@@ -413,6 +413,8 @@ class FrontmatterZone:
 
     zone: range
     frozen: frozenset[int]
+    opened: bool = False
+    """True when the zone follows a real fence-like opener (restriction-only otherwise)."""
 
 
 def split_lines(text: str) -> list[str]:
@@ -462,7 +464,7 @@ def frontmatter_zone(text: str) -> FrontmatterZone:
         zone = range(first if fences else 0, fences[0] if fences else len(lines))
     else:
         zone = range(0)
-    return FrontmatterZone(zone=zone, frozen=frozenset(frozen))
+    return FrontmatterZone(zone=zone, frozen=frozenset(frozen), opened=opener is not None)
 
 
 def zone_is_valid(lines: list[str], *, max_bytes: int = DEFAULT_MAX_BYTES) -> bool:

@@ -327,11 +327,11 @@ CORPUS += [
     row("\n# T\nbody\n", "# T", "# U", FK),
     # a first line that starts like a fence opens a zone over the whole file
     row(SUSPECT, "- b", "- c", FK),
-    row(SUSPECT, "- b", "- b\ndescription: x", FK),
+    row(SUSPECT, "- b", "- b\ndescription: x", OK),  # restriction-only zone
     row(SUSPECT, "- a", "- a\n---", FK),
     row("+ a\nbody\n", "body", "other", FK),
     row(". a\nbody\n", "body", "other", FK),
-    row("-a\ndescription: x\n", "description: x", "description: y", FK),  # not a mapping
+    row("-a\ndescription: x\n", "description: x", "description: y", OK),  # restriction-only
     row("  - a\nbody\n", "body", "other", FK),
     row("-- a\nbody\n", "body", "other", FK),
     # a setext lookalike opener
@@ -617,6 +617,26 @@ def test_added_lines_with_a_bang_or_at_are_never_accepted(seed: int) -> None:
         pad = rng.choice(["", " ", "\t", "  "]) if line[0] not in "`" else ""
         got = outcome(pre, [("end", pad + line + "\nend")])
         assert got == EX, (pre, line)
+
+
+BULLET_LATE = "- a\n" + "".join(f"l{i}\n" for i in range(1, 24)) + "---\nafter\n"
+
+
+def test_bullet_first_file_with_a_late_fence_is_editable_after_the_fence() -> None:
+    assert outcome(BULLET_LATE, [("after", "after2")]) == OK
+
+
+def test_bullet_first_file_without_a_fence_is_editable_outside_the_zone_check() -> None:
+    # all lines are the restricted zone; a non-FM_LINE edit is still refused by the hunk check,
+    # but not because the (non-mapping) zone fails the mapping check
+    pre = "- a\n- b\n"
+    assert outcome(pre, [("- b", "- c")]) == FK
+    assert mdrule.check(pre, pre, hunks.diff_spans(pre, [])) is None
+
+
+def test_a_real_opener_zone_with_a_duplicate_key_is_still_refused() -> None:
+    pre = "---\ndescription: a\ndescription: b\n---\nbody\n"
+    assert outcome(pre, [("body", "body2")]) == FK
 
 
 def test_rule_is_linear_enough_on_a_large_target() -> None:

@@ -159,8 +159,9 @@ def check(pre: str, post: str, diff: hunks.Diff) -> Violation | None:
     # inside the first 20 lines and make it an opener without touching a line of the rule's sets
     if before.frozen_text() != after.frozen_text():
         return Violation(FRONTMATTER_KEY, "the frozen lines differ between the images")
-    zone = after.zone_lines()
-    if not parse.zone_is_valid(zone):
+    # a zone from the no-opener branches is restriction-only: the hunk-level FM_LINE check applies,
+    # the mapping/duplicate-key/parse check does not
+    if after.zone.opened and not parse.zone_is_valid(after.zone_lines()):
         return Violation(
             FRONTMATTER_KEY,
             "the frontmatter zone repeats a key, holds a foreign line break or is not a mapping",
