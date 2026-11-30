@@ -669,8 +669,8 @@ def denied_tools(tools: Iterable[str], deny: Iterable[str]) -> list[str]:
     ``mcp__*``), widened by ``DENY_ALIASES``. The plan's tools list is post-denial, so such a
     name in ``draft.tools`` makes the tools clause mismatch on every launch.
 
-    ``propose`` (``check_draft_tools``) and ``validate`` call this and exit 2 with field
-    ``draft.tools``. TODO(#37): the ``scan`` preflight does the same (not wired yet)."""
+    ``propose`` (``check_draft_tools``), ``scan`` and ``validate`` call this and exit 2 with field
+    ``draft.tools``."""
     patterns = [d for d in deny if "(" not in d]
     patterns += [name for p in patterns for name in DENY_ALIASES.get(p, ())]
     return [t for t in tools if any(fnmatch.fnmatchcase(t, p) for p in patterns)]
@@ -1066,10 +1066,13 @@ class LaunchGate:
         self.state = state
         self._start: LaunchPlan | CliError | None = None
 
-    def start_plan(self) -> LaunchPlan:
+    def start_plan(self, tick: Callable[[], None] | None = None) -> LaunchPlan:
+        """The start check, once per gate (a failure is cached). ``tick`` is called every ~30 s
+        while the check runs (``scan`` renews its lease there; it may raise to stop the call, and
+        nothing is cached then)."""
         if self._start is None:
             try:
-                self._start = self._run(None, None)
+                self._start = self._run(None, None, None, tick)
             except CliError as exc:
                 self._start = exc
         if isinstance(self._start, CliError):

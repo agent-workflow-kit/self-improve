@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -136,7 +137,9 @@ class _Launch:
         self.cfg, self.skill, self.model, self.dry_run = cfg, skill, model, dry_run
         self._result: tuple[draft.Launch, draft.LaunchGate] | CliError | None = None
 
-    def ready(self) -> tuple[draft.Launch, draft.LaunchGate]:
+    def ready(
+        self, tick: Callable[[], None] | None = None
+    ) -> tuple[draft.Launch, draft.LaunchGate]:
         if self._result is None:
             try:
                 pre = draft.skill_preflight(self.cfg, self.skill)
@@ -147,7 +150,7 @@ class _Launch:
                     gate = self._private_gate(launch)
                 else:
                     gate = draft.LaunchGate(launch, statedir.ensure_state_dir())
-                    gate.start_plan()
+                    gate.start_plan(tick)
                 self._result = (launch, gate)
             except CliError as exc:
                 self._result = exc
@@ -190,6 +193,34 @@ class Hand:
     db: store.Store
     cfg: config.Config
     inv: Invocation
+    tick: Callable[[], None] | None = None
+    """``scan``'s renewal of its own lease, called with every proposal-lease renewal."""
+
+
+class ScanFiltered(Exception):
+    """``scan`` only: the candidate's target is not ordinary or failed a check at step 7. No row,
+    no slot, no model run."""
+
+
+class ScanStop(Exception):
+    """``scan`` only: ``admit`` refused the candidate; ``kind`` is ``capped`` or ``deferred``."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
+@dataclass(frozen=True)
+class ScanMode:
+    """What ``scan`` changes in the flow (everything else is shared with ``propose``)."""
+
+    admit: Callable[[], None]
+    """Called after step 7 and before step 8 for a candidate that would run a model: raises
+    ``ScanStop`` when a budget, the per-retro cap or the deadline forbids it."""
+    run_timeout: Callable[[], float]
+    """Seconds: ``min(draft.timeout, time left)``, asked when the run is prepared."""
+    slot: proposals.SlotPolicy
+    tick: Callable[[], None]
 
 
 @dataclass
@@ -208,11 +239,12 @@ class Call:
     budget: parse.ParseBudget
     inv: Invocation
     dry_run: bool
+    scan: ScanMode | None = None
 
     @property
     def hand(self) -> Hand:
         assert self.db is not None
-        return Hand(self.db, self.cfg, self.inv)
+        return Hand(self.db, self.cfg, self.inv, None if self.scan is None else self.scan.tick)
 
 
 @dataclass
@@ -374,8 +406,11 @@ def _candidate(call: Call, candidate_id: str) -> Outcome:
         try:
             opened = prepare.checked_target(call.tctx, opener, call.screen)
         except CliError as exc:
-            if not prepare.is_refusal(exc):
+            stale = exc.details.get("reason") == "stale"
+            if not prepare.is_refusal(exc) and not (call.scan is not None and stale):
                 raise
+            if call.scan is not None:  # (a file that changed while read is filtered, too)
+                raise ScanFiltered from None  # a refusal or a failed check: filtered, not stored
             refusal = exc
         if refusal is not None:
             info = proposals.TargetInfo(
@@ -396,12 +431,16 @@ def _candidate(call: Call, candidate_id: str) -> Outcome:
                 size=opened.opened.identity.size,
                 context_paths=call.context_paths,
             )
+            if call.scan is not None and info.tier != "ordinary":
+                raise ScanFiltered  # scan drafts only the ordinary tier, recomputed here
             explicit = call.explicit.files()  # step 7: exit 20 for this candidate, no row
             auto, warnings = prepare.automatic_context(
                 call.tctx, call.screen, opened.path, explicit
             )
             context = (*explicit, *auto)
     drafts = info is not None and refusal is None
+    if call.scan is not None and drafts:
+        call.scan.admit()  # a budget, the per-retro cap or the deadline (before step 8)
     if call.dry_run:
         if drafts:
             call.launch.ready()  # step 8
@@ -415,7 +454,10 @@ def _candidate(call: Call, candidate_id: str) -> Outcome:
         )
     launch = gate = None
     if drafts:
-        launch, gate = call.launch.ready()  # step 8 (once per call, failure included)
+        scan_tick = None if call.scan is None else call.scan.tick
+        launch, gate = call.launch.ready(scan_tick)  # step 8 (once per call, failure included)
+        if scan_tick is not None:
+            scan_tick()  # the check can be slow: renew (or stop) before the row and the slot
     # Step 10: one transaction: re-check, slot, insert, lease.
     assert call.db is not None
     made = proposals.propose(
@@ -429,7 +471,11 @@ def _candidate(call: Call, candidate_id: str) -> Outcome:
         info=info,
         again=call.args.again,
         labels=[*_system_labels(call.retro.id, candidate_id), *call.labels],
-        slot=proposals.SlotPolicy("manual", call.cfg.get("limits.drafts_per_day")),
+        slot=(
+            call.scan.slot
+            if call.scan is not None
+            else proposals.SlotPolicy("manual", call.cfg.get("limits.drafts_per_day"))
+        ),
     )
     row = made.proposal
     if made.kind == "existing":
@@ -445,6 +491,9 @@ def _candidate(call: Call, candidate_id: str) -> Outcome:
 
     def build() -> prepare.Prepared:
         assert call.db is not None
+        run_launch = launch
+        if call.scan is not None:  # a scan run gets min(draft.timeout, time left)
+            run_launch = dataclasses.replace(launch, timeout=call.scan.run_timeout())
         return prepare.Prepared(
             db=call.db,
             row=row,
@@ -453,15 +502,27 @@ def _candidate(call: Call, candidate_id: str) -> Outcome:
             resolved=opened,
             context=context,
             warnings=warnings,
-            launch=launch,
+            launch=run_launch,
             gate=gate,
             cfg=call.cfg,
             budget=call.budget,
             labels=tuple(call.labels),
             model=call.args.model,
+            tick=None if call.scan is None else call.scan.tick,
         )
 
-    return _hand_off(call.hand, row, lease, warnings, build)
+    def rearm(prepared: prepare.Prepared) -> None:
+        # The hooks took time: a scan run gets min(draft.timeout, time left) as of now, and none
+        # starts with under a minute left (``run_timeout`` raises then).
+        if call.scan is not None:
+            prepared.launch = dataclasses.replace(prepared.launch, timeout=call.scan.run_timeout())
+
+    return _hand_off(call.hand, row, lease, warnings, build, rearm)
+
+
+def run_candidate(call: Call, candidate_id: str) -> Outcome:
+    """Steps 4 to 14 for one candidate (``scan`` calls this; it raises for a pre-row failure)."""
+    return _candidate(call, candidate_id)
 
 
 def _existing(row: proposals.Proposal) -> Outcome:
@@ -477,6 +538,8 @@ def _pre_draft(
     def beat() -> None:
         if leases.renew(hand.db, lease) is None:
             raise session.LeaseLost
+        if hand.tick is not None:
+            hand.tick()
 
     return hooks.run_pre_draft(
         hand.cfg,
@@ -501,6 +564,7 @@ def _hand_off(
     lease: leases.Lease,
     warnings: tuple[str, ...],
     build: Callable[[], prepare.Prepared],
+    rearm: Callable[[prepare.Prepared], None] | None = None,
 ) -> Outcome:
     """Everything after the commit of step 10 up to the end of ``model_step`` (steps 11 to 14).
 
@@ -527,8 +591,14 @@ def _hand_off(
             _fail_row(hand, row, lease, reason)
             out.error = CliError(error)
         else:
+            if rearm is not None:
+                rearm(prepared)  # raises when the run must not start (a scan deadline)
             started = True
             model_step(prepared)
+    except session.LeaseLost:
+        # A lost lease before the run (a hook heartbeat): the new holder settles the row, which
+        # stays ``drafting``; nothing is written here and no attention fires.
+        out.error = CliError("refused.already_running")
     except CliError as exc:
         if started:
             out.error = exc

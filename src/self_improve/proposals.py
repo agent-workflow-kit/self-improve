@@ -829,6 +829,17 @@ class SlotPolicy:
     source: Literal["manual", "scan"]
     daily_limit: int
     scan_daily_limit: int | None = None
+    retro_id: str | None = None
+    retro_cap: int | None = None
+    """Scan only: ``scan.max_per_retro``, enforced where the slot is spent (a retro's total is
+    ``scanned_retros.slots``)."""
+
+
+class RetroSlotCap(CliError):
+    """The per-retro scan cap is spent (a ``daily_limit`` refusal if it ever escapes)."""
+
+    def __init__(self) -> None:
+        super().__init__("refused.daily_limit")
 
 
 def reserve_slot(
@@ -852,6 +863,17 @@ def reserve_slot(
         ).fetchone()[0]
         if spent >= policy.scan_daily_limit:
             raise CliError("refused.daily_limit")
+    if policy.retro_id is not None and policy.retro_cap is not None:
+        stamp = format_ts(now or gateway.now())
+        spent = tx.execute(
+            "INSERT INTO scanned_retros (retro_id, complete, slots, failures, scanned_at) "
+            "SELECT ?, 0, 1, 0, ? WHERE ? >= 1 "
+            "ON CONFLICT (retro_id) DO UPDATE SET slots = slots + 1, "
+            "scanned_at = excluded.scanned_at WHERE slots < ?",
+            (policy.retro_id, stamp, policy.retro_cap, policy.retro_cap),
+        ).rowcount
+        if spent != 1:
+            raise RetroSlotCap
     tx.execute(
         "INSERT INTO draft_slots (day, source, count) VALUES (?, ?, 1) "
         "ON CONFLICT (day, source) DO UPDATE SET count = count + 1",

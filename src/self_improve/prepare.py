@@ -322,6 +322,8 @@ class Prepared:
     """The user's ``--label`` values (not the system labels)."""
     model: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
+    tick: Callable[[], None] | None = None
+    """``scan``'s renewal of its own lease (raises ``session.LeaseLost``); ``None`` otherwise."""
 
 
 ModelStep = Callable[[Prepared], None]

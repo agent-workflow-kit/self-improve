@@ -193,8 +193,11 @@ def _children(node: object) -> list[object] | None:
     return None
 
 
-def _walk_check(tree: object) -> None:
-    """Iteratively enforce ``MAX_NODES`` and ``MAX_DEPTH`` (aliases count at each reach)."""
+def _walk_check(tree: object, max_nodes: int = MAX_NODES) -> None:
+    """Iteratively enforce ``max_nodes`` (default ``MAX_NODES``) and ``MAX_DEPTH``.
+
+    Aliases count at each reach.
+    """
     count = 1
     stack: list[tuple[object, int]] = [(tree, 0)]
     while stack:
@@ -206,8 +209,8 @@ def _walk_check(tree: object) -> None:
         if depth > MAX_DEPTH:
             raise ParseError(f"nesting depth is over {MAX_DEPTH}")
         count += len(kids)
-        if count > MAX_NODES:
-            raise ParseError(f"more than {MAX_NODES} nodes")
+        if count > max_nodes:
+            raise ParseError(f"more than {max_nodes} nodes")
         stack.extend((kid, depth) for kid in kids)
 
 
@@ -223,7 +226,7 @@ def load_strict_json(text: str, *, max_depth: int) -> Any:
         raise ParseError("the text is not strict JSON") from None
 
 
-def parse_text(kind: str, text: str, *, max_bytes: int) -> Any:
+def parse_text(kind: str, text: str, *, max_bytes: int, max_nodes: int = MAX_NODES) -> Any:
     """Parse ``text`` as ``kind`` within every bound; raise ``ParseError`` otherwise.
 
     ``ValueError`` is for programmer errors (unknown kind, negative cap).
@@ -236,7 +239,7 @@ def parse_text(kind: str, text: str, *, max_bytes: int) -> Any:
     _check_text(text, max_bytes)
     try:
         tree = loader(text)
-        _walk_check(tree)
+        _walk_check(tree, max_nodes)
     except ParseError:
         raise
     except (RecursionError, MemoryError):

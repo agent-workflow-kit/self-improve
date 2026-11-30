@@ -311,7 +311,8 @@ def test_a_lease_taken_over_during_the_hook_stops_it_and_runs_no_model(
     started = time.monotonic()
     code, doc, _, _ = propose(capsys, work)
     assert time.monotonic() - started < 20
-    assert code == 1 and step.seen == []
+    assert code == 20 and step.seen == []  # already_running: the new holder settles the row
+    assert doc["error"]["details"]["reason"] == "already_running"
     # the fence: this process neither writes the row (no `failed`) nor releases the new lease
     assert rows("state, reason") == [("drafting", None)]
     with store.open_store() as db:

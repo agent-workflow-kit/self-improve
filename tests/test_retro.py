@@ -759,7 +759,7 @@ def test_only_propose_scan_and_validate_import_the_retro_reader() -> None:
             r"(from \.+ import .*\bretro\b|from \.+retro import|self_improve\.retro)", p.read_text()
         )
     }
-    assert importers <= {"cmd_propose.py", "cmd_scan.py", "cmd_validate.py"}
+    assert importers <= {"cmd_propose.py", "scan.py", "cmd_validate.py"}
 
 
 @pytest.mark.parametrize(
@@ -788,3 +788,63 @@ def test_other_commands_never_call_session_audit(
     main(argv)
     assert not [a for a in called if a and a[0] == "session-audit"]
     assert fake_script.calls("session-audit") == []
+
+
+# --- the list cap of scan's unkeyed list ----------------------------------------------------------
+
+
+def _padded_listing(megabytes: int) -> dict[str, Any]:
+    big = row(scope={**row()["scope"], "sessions": ["x" * 1024] * (megabytes * 1024)})
+    return {"doc": {"retros": [big], "truncated": False}}
+
+
+def test_list_done_accepts_a_five_mib_list_that_the_keyed_list_rejects(
+    fake_script: FakeScript,
+) -> None:
+    fake_script.script("session-audit", "retro_list", _padded_listing(5))
+    rows, truncated = retro.list_done()
+    assert [r.id for r in rows] == [RETRO] and truncated is False
+    fake_script.script("session-audit", "retro_show", {"doc": {"candidates": [_cand()]}})
+    assert raises(RETRO, "c1").value.details["reason"] == "session_audit_error"
+
+
+def test_list_done_still_rejects_output_over_its_own_cap(
+    fake_script: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert retro.LIST_DONE_MAX_BYTES == 64 * 1024 * 1024
+    monkeypatch.setattr(retro, "LIST_DONE_MAX_BYTES", 6 * 1024 * 1024)
+    fake_script.script("session-audit", "retro_list", _padded_listing(7))
+    with pytest.raises(CliError) as exc:
+        retro.list_done()
+    assert exc.value.details["reason"] == "session_audit_error"
+
+
+def _many_rows_listing(rows: int) -> dict[str, Any]:
+    ids = ["s"] * 500
+    return {
+        "doc": {
+            "retros": [row(scope={**row()["scope"], "sessions": ids}) for _ in range(rows)],
+            "truncated": False,
+        }
+    }
+
+
+def test_list_done_accepts_over_the_default_node_cap_that_the_keyed_list_rejects(
+    fake_script: FakeScript,
+) -> None:
+    fake_script.script("session-audit", "retro_list", _many_rows_listing(300))
+    rows, truncated = retro.list_done()
+    assert [r.id for r in rows] == [RETRO] and truncated is False
+    fake_script.script("session-audit", "retro_show", {"doc": {"candidates": [_cand()]}})
+    assert raises(RETRO, "c1").value.details["reason"] == "session_audit_error"
+
+
+def test_list_done_still_rejects_output_over_its_own_node_cap(
+    fake_script: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert retro.LIST_DONE_MAX_NODES == 2_000_000
+    monkeypatch.setattr(retro, "LIST_DONE_MAX_NODES", 150_000)
+    fake_script.script("session-audit", "retro_list", _many_rows_listing(400))
+    with pytest.raises(CliError) as exc:
+        retro.list_done()
+    assert exc.value.details["reason"] == "session_audit_error"
