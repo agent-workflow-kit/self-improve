@@ -759,16 +759,20 @@ def _after_release(
     result: str,
     post_sha256: str | None,
     entered: bool,
+    signalled: bool,
 ) -> None:
     """Accept order step 15, after the lock and the lease are released: forget the draft session
     (``accept`` only), then ``post-accept``. The result is stored: nothing here changes it, so an
-    error, or a signal while a hook runs, ends the post phase and is dropped."""
-    if c.derived.action == "accept" and after is not None and entered:
-        sessioncleanup.forget_after_state_entry(c.db, after)  # prune retries a failure
+    error, or a signal while the session is forgotten or a hook runs, ends the phase and is
+    dropped. ``signalled``: a signal is already propagating, so its exit code wins, the forget
+    still runs and the post hook is skipped."""
     try:
-        post_accept_hook(c, inv, result, post_sha256)
+        if c.derived.action == "accept" and after is not None and entered:
+            sessioncleanup.forget_after_state_entry(c.db, after)  # prune retries a failure
+        if not signalled:
+            post_accept_hook(c, inv, result, post_sha256)
     except sigexit.SignalExit:
-        pass  # the remaining hooks are skipped; the stored result is reported as usual
+        pass  # the remaining steps are skipped; the stored result is reported as usual
     except Exception:  # noqa: BLE001  (a payload that cannot be built changes nothing stored)
         pass
 
@@ -1010,13 +1014,14 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
         inv.note("warning: the log record could not be written")
     # Step 15 and the post hook run once the caller has released the lease and the target lock.
     c.after_release.append(
-        lambda: _after_release(
+        lambda signalled: _after_release(
             c,
             inv,
             after,
             result,
             row.post_sha256 if decided == "written" else None,
             _entered_a_state(d.action, decided),
+            signalled,
         )
     )
     return Outcome(decided, result, sequence.weaker, tuple(sequence.notes), after)

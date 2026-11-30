@@ -852,3 +852,92 @@ def run_accept_args(
 ) -> tuple[int, dict[str, Any], str]:
     code, out, err = _run(capsys, "--json", *args)
     return code, (json.loads(out) if out.strip() else {}), err
+
+
+# --- a signal in the after-release phase --------------------------------------------------------
+
+
+def _undo_ready(db: store.Store, target: Path) -> str:
+    target.write_text(POST)
+    applied(db, target, target_sha256=sha(POST), target_size=len(POST))
+    backup(db)
+    return expected_plan(
+        target, action="undo", pre_sha256=sha(POST), size=len(POST), post_sha256=sha(PRE),
+        edit_sha256=None,
+    ).sha256()  # fmt: skip
+
+
+def test_a_signal_while_the_session_is_forgotten_keeps_the_stored_exit_code_after_an_accept(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    config(post_accept=[f"count {tmp_path}/post"])
+
+    def signalled(*_a: Any) -> None:
+        raise sigexit.SignalExit(130)
+
+    monkeypatch.setattr(sessioncleanup, "forget_after_state_entry", signalled)
+    code, doc, err = accept(capsys, target)
+    assert code == 0, err
+    assert (doc["result"], row(db)["state"], target.read_text()) == ("applied", "applied", POST)
+    assert lines(tmp_path / "post") == []  # the post hook is skipped for that signal
+
+
+def test_a_signal_in_the_after_release_phase_keeps_the_stored_exit_code_after_an_undo(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    h = _undo_ready(db, target)
+    config(post_accept=[f"count {tmp_path}/post"])
+
+    def signalled(*_a: Any) -> None:
+        raise sigexit.SignalExit(143)
+
+    monkeypatch.setattr(sessioncleanup, "forget_after_state_entry", signalled)
+    monkeypatch.setattr(accepthooks, "run_post_accept", signalled)
+    code, out, err = run_accept_args(capsys, "undo", "--yes", "--expect-plan", h, *HUMAN, PID)
+    assert code == 0, err
+    assert (out["result"], row(db)["state"], target.read_text()) == (
+        "undone",
+        "undone",
+        PRE,
+    )
+
+
+@pytest.mark.parametrize("action", ["accept", "undo"])
+def test_a_signal_already_in_flight_wins_over_a_second_one_and_skips_the_post_hook(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    if action == "accept":
+        ready(db, target)
+        h = expected_plan(target).sha256()
+    else:
+        h = _undo_ready(db, target)
+    config(post_accept=[f"count {tmp_path}/post"])
+    forgot: list[int] = []
+
+    def first(*_a: Any, **_k: Any) -> Any:
+        raise sigexit.SignalExit(130)  # while the outcome is handed back
+
+    def second(*_a: Any) -> None:
+        forgot.append(1)
+        raise sigexit.SignalExit(143)
+
+    monkeypatch.setattr(apply, "Outcome", first)
+    monkeypatch.setattr(sessioncleanup, "forget_after_state_entry", second)
+    code, _, _ = run_accept_args(capsys, action, "--yes", "--expect-plan", h, *HUMAN, PID)
+    assert code == 130
+    assert lines(tmp_path / "post") == []
+    assert forgot == ([1] if action == "accept" else [])

@@ -45,6 +45,7 @@ from . import (
     secrets,
     sessioncleanup,
     showview,
+    sigexit,
     statedir,
     store,
     targets,
@@ -149,7 +150,7 @@ class ConfirmedPlan:
     actor_source: str
     decision_ids: tuple[str, ...]
     stdin_tty: bool
-    after_release: list[Callable[[], None]] = field(default_factory=list)
+    after_release: list[Callable[[bool], None]] = field(default_factory=list)
     """Steps the executor defers until the lease and the target lock are released (Accept order
     step 15: the draft session is forgotten, then ``post-accept`` fires). ``run`` calls them in
     order once the ``ExitStack`` is closed, whatever the executor returned or raised."""
@@ -798,14 +799,18 @@ def _confirm_and_hand_off(
         )
         confirmed_by = "tty"
 
-    deferred: list[Callable[[], None]] = []
+    deferred: list[Callable[[bool], None]] = []
+    signalled = False
     try:
         return _locked(
             inv, action, execute, db, state, p, cfg, budget, derived, confirmed_by, deferred
         )
+    except sigexit.SignalExit:
+        signalled = True  # its exit code wins; the post hook is skipped
+        raise
     finally:  # the lock and the lease are released here (Accept order step 15)
         for step in deferred:
-            step()
+            step(signalled)
 
 
 def _locked(
@@ -819,7 +824,7 @@ def _locked(
     budget: parse.ParseBudget,
     derived: Derived,
     confirmed_by: str,
-    deferred: list[Callable[[], None]],
+    deferred: list[Callable[[bool], None]],
 ) -> int:
     allow_sensitive = bool(inv.args.allow_sensitive)
     with ExitStack() as stack:
