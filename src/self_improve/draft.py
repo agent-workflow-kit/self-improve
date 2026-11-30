@@ -668,8 +668,8 @@ def denied_tools(tools: Iterable[str], deny: Iterable[str]) -> list[str]:
     ``mcp__*``), widened by ``DENY_ALIASES``. The plan's tools list is post-denial, so such a
     name in ``draft.tools`` makes the tools clause mismatch on every launch.
 
-    TODO(#20): ``propose`` preflight calls this and exits 2 with field ``draft.tools``.
-    TODO(#29): ``scan`` preflight does the same."""
+    ``propose`` (``check_draft_tools``) and ``validate`` call this and exit 2 with field
+    ``draft.tools``. TODO(#29): the ``scan`` preflight does the same (not wired yet)."""
     patterns = [d for d in deny if "(" not in d]
     patterns += [name for p in patterns for name in DENY_ALIASES.get(p, ())]
     return [t for t in tools if any(fnmatch.fnmatchcase(t, p) for p in patterns)]
@@ -917,7 +917,8 @@ def settings_ok(
         raise ValueError("a resume check needs csession_dir")
     return (
         # plan.tools is post-denial: claude-session drops denied names, so a draft.tools name the
-        # profile denies never matches here (see denied_draft_tools; TODO(#20), TODO(#29)).
+        # profile denies never matches here (propose and validate refuse such a name up front,
+        # see denied_draft_tools).
         sorted(plan.tools or []) == sorted(launch.tools)
         and plan.implicit_done is False
         and plan.mode == "headless"
