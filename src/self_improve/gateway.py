@@ -582,9 +582,12 @@ def read_stdin(max_bytes: int) -> tuple[bytes, bool]:
     """Read at most ``max_bytes`` bytes of standard input: ``(data, truncated)``.
 
     Never reads more than ``max_bytes + 1`` bytes, so an endless stream cannot exhaust memory.
+    Raises ``OSError`` when standard input is closed.
     """
     if max_bytes < 0:
         raise ValueError("max_bytes must not be negative")
+    if sys.stdin is None or getattr(sys.stdin, "buffer", None) is None:
+        raise OSError("standard input is closed")  # a closed descriptor 0 leaves sys.stdin None
     data = sys.stdin.buffer.read(max_bytes + 1)
     return data[:max_bytes], len(data) > max_bytes
 

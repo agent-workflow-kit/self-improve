@@ -78,7 +78,13 @@ def edit_cli(
 
 
 def writes_revision(
-    fake: FakeScript, spy: Spy, directory: Path, *, run: int = 2, **change: Any
+    fake: FakeScript,
+    spy: Spy,
+    directory: Path,
+    *,
+    run: int = 2,
+    labels: list[str] | None = None,
+    **change: Any,
 ) -> None:
     """Script the dry run and the ``resume`` of run ``run``: the run leaves the artifact of its
     own staged request (plus ``change``)."""
@@ -107,11 +113,10 @@ def writes_revision(
             "size": len(data),
         }
         report = {"report": {"artifact": frozen}}
-        fake.script(
-            "claude-session",
-            "status",
-            {"doc": {"current_run": run, "run": {"run": run, **report}}},
-        )
+        status: dict[str, Any] = {"current_run": run, "run": {"run": run, **report}}
+        if labels is not None:
+            status["labels"] = labels  # what status says after the run (a relabelled session)
+        fake.script("claude-session", "status", {"doc": status})
         fake.script("claude-session", "resume", {"outcome": "done", "doc": {"run": run, **report}})
 
     spy.before["resume"] = write
@@ -352,7 +357,8 @@ def test_every_failed_resume_leaves_the_proposal_unchanged_and_records_the_failu
     fake.script("claude-session", "resume_dry_run", {"doc": good_doc(make_launch())})
     fake.outcome("resume", token)
     code, doc, _ = edit_cli(capsys, pid, instruction(work))
-    assert code == exit_code and doc["error"] is not None or code == exit_code
+    assert code == exit_code
+    assert doc is not None and doc["error"] is not None
     assert columns(pid, "state, plan_sha256, replacements, revision, outcome, rationale") == old
     err = revision_error(pid)
     if reason is None:
@@ -474,6 +480,9 @@ def test_a_session_that_status_does_not_know_is_session_gone(
         ["kind=improve", "owner=self-improve", "proposal=sp-zzzzzzzz"],  # another proposal's
         ["kind=improve", "owner=somebody", "proposal={pid}"],  # another owner
         ["kind=improve", "owner=self-improve", "owner=self-improve", "proposal={pid}"],
+        ["kind=improve", "owner=self-improve"],  # no proposal label
+        ["kind=improve", "proposal={pid}"],  # no owner label
+        ["kind=improve", "owner=self-improve", "proposal={pid}", "proposal=sp-zzzzzzzz"],
     ],
 )
 def test_a_session_that_is_not_ours_is_never_resumed(
@@ -492,6 +501,21 @@ def test_a_session_that_is_not_ours_is_never_resumed(
     code, doc, _ = edit_cli(capsys, pid, instruction(work))
     assert code == 20 and doc["error"]["details"]["reason"] == "session_gone"
     assert columns(pid, "state, revision, runs, replacements") == old
+    assert "resume" not in steps(fake) and "resume_dry_run" not in steps(fake)
+    assert slots() == 1 and "stop" not in steps(fake) and "forget" not in steps(fake)
+
+
+def test_a_status_document_for_another_session_is_never_resumed(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    fake.script("claude-session", "status", {"doc": {"csession_id": "cs-zzzzzzzz"}})
+    code, doc, _ = edit_cli(capsys, pid, instruction(work))
+    assert code == 20 and doc["error"]["details"]["reason"] == "session_gone"
     assert "resume" not in steps(fake) and "resume_dry_run" not in steps(fake)
     assert slots() == 1 and "stop" not in steps(fake) and "forget" not in steps(fake)
 
@@ -1262,3 +1286,380 @@ def test_an_instruction_is_not_stored_or_logged_anywhere(
         if found.is_file() and found.name.startswith(("state.db", "log.jsonl")):
             dump += found.read_bytes()
     assert NEEDLE.encode() not in dump
+
+
+# --- round 1 review findings ---------------------------------------------------------------------
+
+
+def with_context(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[str, Path, Path]:
+    """A ``ready`` proposal drafted with one explicit context file: ``(id, target, context)``."""
+    ctx = skill(work, "style", text="# Style\nShort lines.\n")
+    path = skill(work)
+    writes_artifact(fake, spy, frozen)
+    code, doc, err = cli(
+        capsys, RETRO, "--candidate", "c1", "--target", str(path), "--context-file", str(ctx)
+    )
+    assert code == 0, (doc, err)
+    return doc["proposals"][0]["id"], path, ctx
+
+
+def test_a_failure_that_is_not_a_refusal_on_a_context_file_is_not_skipped(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from self_improve import prepare
+    from self_improve.errors import CliError
+
+    pid, _, _ = with_context(fake, spy, work, frozen, capsys)
+
+    def broken(*_args: Any, **_kw: Any) -> Any:
+        raise CliError("failed.claude_session_error")
+
+    monkeypatch.setattr(prepare, "explicit_context", broken)
+    old = columns(pid, "state, runs, revision")
+    code, doc, _ = edit_cli(capsys, pid, instruction(work))
+    assert code == 12 and doc["error"]["details"]["reason"] == "claude_session_error"
+    assert columns(pid, "state, runs, revision") == old and slots() == 1
+
+
+def test_the_lease_is_held_through_the_log_write_and_released_before_post_attention(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from self_improve.commands import cmd_propose
+
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    seen: dict[str, int] = {}
+    real_log, real_attention = cmd_propose._log, cmd_propose._attention
+
+    def log(*args: Any, **kw: Any) -> Any:
+        seen["log"] = lease_count()
+        return real_log(*args, **kw)
+
+    def attention(*args: Any, **kw: Any) -> Any:
+        seen["attention"] = lease_count()
+        return real_attention(*args, **kw)
+
+    monkeypatch.setattr(cmd_propose, "_log", log)
+    monkeypatch.setattr(cmd_propose, "_attention", attention)
+    # a ready proposal that is revised does not fire the hook; use a no_change one for it
+    assert edit_cli(capsys, pid, instruction(work))[0] == 0
+    assert seen == {"log": 1}
+    set_state(pid, "no_change")
+    writes_revision(fake, spy, frozen, run=3)
+    assert edit_cli(capsys, pid, instruction(work))[0] == 0
+    assert seen["log"] == 1 and seen["attention"] == 0
+
+
+def test_a_failed_revision_does_not_change_the_stored_context_warnings(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, _, ctx = with_context(fake, spy, work, frozen, capsys)
+    old = columns(pid, "context_warnings, tier, state")
+    ctx.write_text("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n")
+    fake.script("claude-session", "resume_dry_run", {"doc": good_doc(make_launch())})
+    fake.outcome("resume", "failed")
+    assert edit_cli(capsys, pid, instruction(work))[0] == 18
+    assert columns(pid, "context_warnings, tier, state") == old
+
+
+def test_a_revision_stores_the_context_warnings_of_its_own_run(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, _, ctx = with_context(fake, spy, work, frozen, capsys)
+    ctx.write_text("-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----\n")
+    writes_revision(fake, spy, frozen)
+    assert edit_cli(capsys, pid, instruction(work))[0] == 0
+    assert json.loads(columns(pid, "context_warnings")[0]) == ["context_skipped"]
+
+
+def test_a_live_lease_wins_over_the_revision_cap(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_config(Path(os.environ["HOME"]), "limits:\n  revisions: 1\n")
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    assert edit_cli(capsys, pid, instruction(work))[0] == 0
+    with store.open_store() as db:
+        lease = leases.acquire(db, pid)
+        code, doc, _ = edit_cli(capsys, pid, instruction(work))
+        assert leases.release(db, lease)
+    assert code == 20 and doc["error"]["details"]["reason"] == "already_running"
+
+
+def test_a_live_lease_wins_over_the_revision_cap_in_the_dry_run(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    write_config(Path(os.environ["HOME"]), "limits:\n  revisions: 1\n")
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    assert edit_cli(capsys, pid, instruction(work))[0] == 0
+    with store.open_store() as db:
+        lease = leases.acquire(db, pid)
+        code, doc, _ = edit_cli(capsys, pid, instruction(work), "--dry-run")
+        assert leases.release(db, lease)
+    assert code == 20 and doc["error"]["details"]["reason"] == "already_running"
+
+
+def test_a_closed_standard_input_is_a_usage_error(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    monkeypatch.setattr(sys, "stdin", None)
+    code, doc, _ = edit_cli(capsys, pid, "-")
+    assert code == 2 and doc["error"]["details"]["field"] == "--prompt-file"
+    assert slots() == 1 and "resume_dry_run" not in steps(fake)
+
+
+def test_the_hook_decision_ids_reach_the_log_record_of_a_revision(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    fake_shell: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    write_config(
+        Path(os.environ["HOME"]),
+        'hooks:\n  pre-draft:\n    - cmd: \'out "{\\"decision_id\\": [\\"dec-7\\"]}"\'\n',
+    )
+    writes_revision(fake, spy, frozen)
+    assert edit_cli(capsys, pid, instruction(work), "--decision-id", "d-1")[0] == 0
+    lines = [
+        json.loads(line) for line in (state_root() / "log.jsonl").read_text().splitlines() if line
+    ]
+    mine = [x for x in lines if x.get("proposal_id") == pid]
+    assert mine[-1]["revision"] == 2 and mine[-1]["decision_ids"] == ["d-1", "dec-7"]
+
+
+def test_a_veto_writes_no_log_record(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    fake_shell: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    path = state_root() / "log.jsonl"
+    before = path.read_text()
+    write_config(Path(os.environ["HOME"]), 'hooks:\n  pre-draft:\n    - cmd: "exit 3"\n')
+    fake.script("claude-session", "resume_dry_run", {"doc": good_doc(make_launch())})
+    assert edit_cli(capsys, pid, instruction(work))[0] == 11
+    assert path.read_text() == before
+
+
+def test_a_config_sourced_proposal_whose_entry_is_gone_is_refused_before_the_slot(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = skill(work)
+    write_config(
+        Path(os.environ["HOME"]),
+        f'targets:\n  - {{path: "{path}", class: skill, name: alpha}}\n',
+    )
+    set_candidates(fake, candidate("c1", "alpha"))
+    writes_artifact(fake, spy, frozen)
+    code, doc, err = cli(capsys, RETRO, "--candidate", "c1")
+    assert code == 0 and doc["proposals"][0]["source"] == "config", (doc, err)
+    pid = doc["proposals"][0]["id"]
+    write_config(Path(os.environ["HOME"]), "limits:\n  revisions: 3\n")  # the entry is gone
+    old = columns(pid, "state, runs, revision")
+    code, out, _ = edit_cli(capsys, pid, instruction(work))
+    assert code == 20 and out["error"]["details"] == {
+        "reason": "refused_target",
+        "rule": "target_unconfigured",
+    }
+    assert columns(pid, "state, runs, revision") == old and slots() == 1
+    assert "resume_dry_run" not in steps(fake) and lease_count() == 0
+    code, out, _ = edit_cli(capsys, pid, instruction(work), "--dry-run")
+    assert code == 0 and out["candidates"][0]["action"] == "refused"
+
+
+def test_a_signal_after_the_revision_was_committed_is_not_recorded_as_interrupted(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from self_improve import revise
+
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    real = revise.store_revision
+
+    def store_then_signal(*args: Any, **kw: Any) -> None:
+        real(*args, **kw)
+        raise sigexit.SignalExit(130)
+
+    monkeypatch.setattr(revise, "store_revision", store_then_signal)
+    code, _, _ = edit_cli(capsys, pid, instruction(work))
+    assert code == 130
+    assert revision_error(pid) is None
+    assert columns(pid, "state, revision") == ("ready", 2) and lease_count() == 0
+
+
+def test_a_relabelled_session_is_not_forgotten_when_the_target_went_stale(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, path = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen, labels=["kind=improve", "owner=somebody", f"proposal={pid}"])
+    inner = spy.before["resume"]
+
+    def change_then_write() -> None:
+        inner()
+        path.write_text("# Demo\nChanged underneath.\n")
+
+    spy.before["resume"] = change_then_write
+    code, doc, _ = edit_cli(capsys, pid, instruction(work))
+    assert code == 20 and doc["error"]["details"]["reason"] == "stale"
+    assert columns(pid, "state")[0] == "stale"
+    assert "forget" not in steps(fake) and lease_count() == 0
+    lines = [
+        json.loads(line) for line in (state_root() / "log.jsonl").read_text().splitlines() if line
+    ]
+    assert [x["state"] for x in lines if x.get("proposal_id") == pid][-1] == "stale"
+
+
+def test_the_lease_is_renewed_after_the_status_read_and_before_the_plan_check(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    order: list[str] = []
+    spy.before["status"] = lambda: order.append("status")
+    spy.before["resume_dry_run"] = lambda: order.append("plan")
+    real = leases.renew
+
+    def renew(db: Any, lease: Any) -> Any:
+        order.append("renew")
+        return real(db, lease)
+
+    monkeypatch.setattr(leases, "renew", renew)
+    assert edit_cli(capsys, pid, instruction(work))[0] == 0
+    assert order.index("plan") > 0 and order[order.index("plan") - 1] == "renew"
+    assert "status" in order[: order.index("plan")]
+
+
+def test_the_plan_check_gets_the_lease_heartbeat(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    assert edit_cli(capsys, pid, instruction(work))[0] == 0
+    (call,) = spy.of("resume_dry_run")
+    assert call[1].get("tick") is not None
+
+
+def test_a_revision_refreshes_the_stored_tier(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    with store.open_store() as db, db.write() as tx:
+        tx.execute("UPDATE proposals SET tier = 'sensitive' WHERE id = ?", (pid,))
+    writes_revision(fake, spy, frozen)
+    assert edit_cli(capsys, pid, instruction(work))[0] == 0
+    assert columns(pid, "tier")[0] == "ordinary"
+    capsys.readouterr()
+    assert main(["show", pid, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["target"]["tier"] == "ordinary"
+
+
+def test_every_run_has_a_fresh_token_and_run_ones_token_is_a_replay(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    first = json.loads((frozen / f"proposal-{pid}.json").read_bytes())["run_token"]
+    writes_revision(fake, spy, frozen, run_token=first)  # run 1's own token, replayed in run 2
+    seen: dict[str, str] = {}
+    inner = spy.before["resume"]
+
+    def look() -> None:
+        request = sorted((state_root() / "inputs").glob(f"{pid}/2/request.json"))[-1]
+        seen["token"] = json.loads(request.read_bytes())["run_token"]
+        inner()
+
+    spy.before["resume"] = look
+    code, doc, _ = edit_cli(capsys, pid, instruction(work))
+    assert seen["token"] != first
+    assert code == 12 and doc["error"]["details"]["reason"] == "identity_mismatch"
+
+
+def test_a_revision_artifact_for_the_old_target_hash_is_an_identity_mismatch(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pid, path = ready(fake, spy, work, frozen, capsys)
+    old = columns(pid, "target_sha256")[0]
+    path.write_text("# Demo\nBody changed before the edit.\n")
+    writes_revision(
+        fake, spy, frozen, replacements=[{"old": "Body changed", "new": "Body"}], target_sha256=old
+    )
+    code, doc, _ = edit_cli(capsys, pid, instruction(work))
+    assert code == 12 and doc["error"]["details"]["reason"] == "identity_mismatch"

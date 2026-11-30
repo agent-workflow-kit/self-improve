@@ -337,6 +337,13 @@ def _configured_entry(ctx: TargetContext, path: str, target_class: str) -> Entry
     return found[0] if len(found) == 1 else None
 
 
+def require_entry(ctx: TargetContext, path: str, target_class: str) -> None:
+    """A ``config`` proposal needs exactly one entry of its class that still covers ``path``,
+    else ``refused_target`` with rule ``target_unconfigured`` (as ``recheck`` does)."""
+    if _configured_entry(ctx, path, target_class) is None:
+        raise CliError("refused.refused_target", rule=UNCONFIGURED_RULE)
+
+
 def _entry_covers(entry: Entry, path: str) -> bool:
     if path == entry.path:
         return True

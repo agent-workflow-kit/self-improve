@@ -870,9 +870,17 @@ def _keep_session(db: Store, proposal_id: str) -> bool:
     return row is not None and row.state in ("ready", "no_change")
 
 
-def _finish(prepared: prepare.Prepared, csession_id: str | None) -> None:
+def _finish(
+    prepared: prepare.Prepared,
+    csession_id: str | None,
+    *,
+    verify: bool = False,
+    release: bool = True,
+) -> None:
     """After the result is stored: forget the session unless the proposal is ``ready`` or
-    ``no_change`` (best effort, never blocking), then release the lease."""
+    ``no_change`` (best effort, never blocking), then release the lease unless ``release`` is
+    false (``edit`` keeps it through its log write). ``verify`` rechecks the session's ownership
+    first: a session read back from the store (an edit's) is not known to be ours."""
     from . import sessioncleanup  # local: ``sessioncleanup`` imports this module
 
     try:
@@ -881,11 +889,12 @@ def _finish(prepared: prepare.Prepared, csession_id: str | None) -> None:
                 # the session this call just ran: no ownership check, but it is recorded so
                 # ``prune`` does not look at it again
                 sessioncleanup.forget_stored(
-                    prepared.db, prepared.row.id, csession_id, verify=False
+                    prepared.db, prepared.row.id, csession_id, verify=verify
                 )
     finally:
-        with contextlib.suppress(Exception):
-            leases.release(prepared.db, prepared.lease)
+        if release:
+            with contextlib.suppress(Exception):
+                leases.release(prepared.db, prepared.lease)
 
 
 def draft_step(prepared: prepare.Prepared) -> None:

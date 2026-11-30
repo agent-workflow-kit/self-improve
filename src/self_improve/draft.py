@@ -33,7 +33,7 @@ import os
 import re
 import stat
 import unicodedata
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -773,6 +773,8 @@ def launch_flags(
     elif resume:
         # a stale model of the previous run must not be carried (claude-session's --reset)
         flags += ["--reset", "model"]
+    if resume and not launch.tools:
+        flags += ["--reset", "tools"]  # likewise: no tools configured, none carried
     if not resume:
         flags += ["--label", "owner=self-improve", "--label", f"proposal={proposal_id}"]
         for label in labels:
@@ -1074,16 +1076,26 @@ class LaunchGate:
             raise self._start
         return self._start
 
-    def resume_plan(self, csession_id: str, csession_dir: str, run: int) -> LaunchPlan:
+    def resume_plan(
+        self,
+        csession_id: str,
+        csession_dir: str,
+        run: int,
+        tick: Callable[[], None] | None = None,
+    ) -> LaunchPlan:
         """The resume check of an ``edit`` (``claude-session resume <id> --dry-run --json`` with
         the full flag set; exit 10 is ``session_gone``). ``run`` is the run number this tool will
         record (``runs + 1``): a plan for another number is ``launch_settings_mismatch``."""
         if _SESSION_ID_RE.fullmatch(csession_id) is None:
             raise ValueError("csession_id must be a claude-session id")
-        return self._run(csession_id, csession_dir, run)
+        return self._run(csession_id, csession_dir, run, tick)
 
     def _run(
-        self, csession_id: str | None, csession_dir: str | None, run: int | None = None
+        self,
+        csession_id: str | None,
+        csession_dir: str | None,
+        run: int | None = None,
+        tick: Callable[[], None] | None = None,
     ) -> LaunchPlan:
         resume = csession_id is not None
         try:
@@ -1104,6 +1116,7 @@ class LaunchGate:
                 [PROGRAM, *command, *flags, "--dry-run", "--json"],
                 timeout=PLAN_TIMEOUT,
                 max_output=PLAN_MAX_BYTES,
+                tick=tick,
             )
         finally:
             placeholders.close()

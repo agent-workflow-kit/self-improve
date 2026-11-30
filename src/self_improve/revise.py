@@ -21,7 +21,7 @@ it is never in argv, the environment, the store or the log.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from . import (
@@ -116,7 +116,18 @@ def stored_session(
 # --- steps 12 and 13 --------------------------------------------------------------------------
 
 
+def _committed(db: Store, proposal_id: str, run: int) -> bool:
+    """The revision of ``run`` is already stored (a signal after the commit must not note it)."""
+    with contextlib.suppress(Exception):
+        with db.read() as conn:
+            row = proposals.get(conn, proposal_id)
+        return row is not None and (row.state == "stale" or row.data["revision"] == run)
+    return False
+
+
 def _note_interrupted(db: Store, lease: leases.Lease, run: int) -> None:
+    if _committed(db, lease.object_id, run):
+        return
     with contextlib.suppress(Exception):
         session.fail_revision(db, lease, session.interrupted(), run=run)
 
@@ -128,16 +139,27 @@ def store_revision(
     found: artifact.Validated | artifact.Failure,
     collected: session.Collected,
     run: int,
+    *,
+    tier: str,
+    warnings: Sequence[str],
 ) -> None:
     """Write the result of a validated run: the new edit (``revise_ready`` or
     ``revise_no_change``), ``stale`` when the target changed during the run, or for any other
-    failure ``last_revision_error`` with the proposal otherwise unchanged. Fenced on the lease."""
+    failure ``last_revision_error`` with the proposal otherwise unchanged. Fenced on the lease.
+    A transition also stores the run's recomputed ``tier`` and context warnings; a failure
+    changes neither."""
+    refreshed: dict[str, Any] = {
+        "tier": tier,
+        "context_warnings": proposals.context_warnings_json(warnings),
+    }
     if isinstance(found, artifact.Validated):
         with db.write() as tx:
-            proposals.transition(tx, proposal_id, found.event, lease=lease, fields=found.fields)
+            proposals.transition(
+                tx, proposal_id, found.event, lease=lease, fields={**found.fields, **refreshed}
+            )
         return
     if found.reason == "stale":
-        costs: dict[str, Any] = {}
+        costs: dict[str, Any] = dict(refreshed)
         if collected.cost_usd is not None:
             costs["cost_usd"] = collected.cost_usd
         if collected.num_turns is not None:
@@ -159,7 +181,7 @@ def revise_step(
     """Stage, resume, validate and store one revision (``run`` is ``runs + 1``).
 
     Raises the ``CliError`` of a failed revision after it recorded the failure. Cleans the
-    staged files in every case. The lease is the caller's to release.
+    staged files in every case. The lease is the caller's to release (after its log write).
     """
     db, lease = prepared.db, prepared.lease
     staged = staging.stage(
@@ -176,8 +198,6 @@ def revise_step(
         carried_warnings=prepared.warnings,
     )
     try:
-        with db.write() as tx:
-            proposals.set_context_warnings(tx, prepared.row.id, staged.warnings, lease=lease)
         staged.write_prompt("revise", candidate=prepared.candidate, instruction=instruction)
         job = session.Job(
             db, lease, prepared.launch, prepared.gate, staged, "edit", (),
@@ -196,7 +216,10 @@ def revise_step(
                 revision=run,
                 prefix="revise",
             )
-            store_revision(db, lease, prepared.row.id, found, collected, run)
+            store_revision(
+                db, lease, prepared.row.id, found, collected, run,
+                tier=prepared.resolved.tier, warnings=staged.warnings,
+            )  # fmt: skip
         except BaseException as signal:
             if not isinstance(signal, Exception):
                 _note_interrupted(db, lease, run)
@@ -204,7 +227,8 @@ def revise_step(
         failed = isinstance(found, artifact.Failure)
         if not failed or found.reason == "stale":
             # a new edit keeps the session; a stale proposal keeps none (forgotten here)
-            session._finish(prepared, csession_id)
+            # the stored session is read back, not just run: its ownership is checked again
+            session._finish(prepared, csession_id, verify=True, release=False)
         if isinstance(found, artifact.Failure):
             raise artifact._error(found)
     finally:

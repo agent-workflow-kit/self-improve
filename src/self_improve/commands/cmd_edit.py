@@ -70,8 +70,14 @@ def _check_cap(row: proposals.Proposal, cfg: config.Config) -> None:
         raise CliError("refused.revision_limit")
 
 
-def _check_row(row: proposals.Proposal, cfg: config.Config) -> None:
+def _check_row(
+    row: proposals.Proposal, cfg: config.Config, free: Callable[[], None] | None = None
+) -> None:
+    """Steps 4 and 5: the state, then ``free`` (a live lease or an apply is ``already_running``),
+    then the revision cap. A caller that holds the lease passes no ``free``."""
     _check_state(row)
+    if free is not None:
+        free()
     _check_cap(row, cfg)
 
 
@@ -83,10 +89,14 @@ def _checked(
 ) -> tuple[resolve.Resolved, tuple[prepare.ContextFile, ...], tuple[str, ...]]:
     """Step 7 (the stored path through the safe open, the target checks, the tier and the
     secret screen; one read) and step 8 (the stored context paths read again, the
-    ``references`` of a skill derived again; a file that no longer passes is skipped)."""
+    ``references`` of a skill derived again; a file that is now refused is skipped, any other
+    failure ends the command)."""
     path = row.target_path
     if path is None:
         raise proposals.corrupt()
+    if row.data["source"] == "config":
+        # removing the entry from the config withdraws what was drafted through it
+        resolve.require_entry(tctx, path, str(proposals.candidate_of(row)["target_class"]))
     opened = prepare.checked_target(tctx, lambda: resolve.resolve_flag(tctx, path), screen)
     stored = row.data["context_paths"]
     paths = [] if stored is None else proposals._json_column(stored, list)
@@ -95,7 +105,11 @@ def _checked(
     for item in paths:
         try:
             files.extend(prepare.explicit_context(tctx, screen, [str(item)]))
-        except (CliError, ValueError):
+        except CliError as exc:
+            if not prepare.is_refusal(exc):
+                raise
+            skipped = True
+        except ValueError:
             skipped = True
     auto, warnings = prepare.automatic_context(tctx, screen, opened.path, files)
     if skipped:
@@ -132,8 +146,7 @@ def _dry_run(inv: Invocation, cfg: config.Config, skill: str) -> int:
             row = proposals.get(conn, proposals.resolve_ref(conn, inv.args.proposal_id))
             if row is None:
                 raise CliError("not_found")
-            _check_row(row, cfg)
-            applyflow.check_free(inv, conn, row)
+            _check_row(row, cfg, lambda: applyflow.check_free(inv, conn, row))
     draft.check_version()
     action, tier, warnings = "draft", None, ()
     try:
@@ -191,8 +204,7 @@ def run(inv: Invocation) -> int:
             row = proposals.get(conn, proposals.resolve_ref(conn, args.proposal_id))
             if row is None:
                 raise CliError("not_found")
-            _check_row(row, cfg)
-            applyflow.check_free(inv, conn, row)
+            _check_row(row, cfg, lambda: applyflow.check_free(inv, conn, row))
         lease = leases.acquire(db, row.id)  # step 6
         try:
             return _locked(inv, db, cfg, skill, instruction, row.id, lease)
@@ -246,7 +258,8 @@ def _run_locked(
     run = int(row.data["runs"]) + 1
     try:
         status = revise.stored_session(proposal_id, row.data["csession_id"], beat)
-        gate.resume_plan(csession_id, status.csession_dir, run)
+        beat()  # the plan check may take as long as the lease: renew before it, tick during it
+        gate.resume_plan(csession_id, status.csession_dir, run, beat)
     except CliError as exc:
         if exc.details.get("reason") == "session_gone":
             inv.warn(SESSION_GONE_HINT)
@@ -294,7 +307,9 @@ def _run_locked(
     if after is not None and (
         after.state != row.state or after.data["revision"] != row.data["revision"]
     ):
-        cmd_propose._log(hand, after, verdict.decision_ids)
+        cmd_propose._log(hand, after, verdict.decision_ids)  # the lease is still held
+        with contextlib.suppress(Exception):
+            leases.release(db, lease)  # then post-attention (the caller's release is a no-op)
         if after.state == "ready" and row.state != "ready":
             cmd_propose._attention(hand, after)
     if failure is not None:
