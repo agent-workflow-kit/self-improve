@@ -3,7 +3,7 @@
     "code": "refused",
     "details": {
       "reason": "refused_target",
-      "rule": "/opt/pkg/self_improve"
+      "rule": "runtime_root"
     },
     "message": "The target is refused."
   }

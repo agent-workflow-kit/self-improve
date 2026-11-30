@@ -3,7 +3,7 @@
     "code": "refused",
     "details": {
       "reason": "refused_target",
-      "rule": "~/.ssh/**"
+      "rule": "ssh_dir"
     },
     "message": "The target is refused."
   }
