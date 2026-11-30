@@ -22,7 +22,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config, cronblock, draft, envfile, render, store
+from . import config, cronblock, draft, envfile, gateway, render, store
 from .cronblock import BlockInfo, BlockUnreadable
 from .errors import CliError
 
@@ -242,6 +242,12 @@ def _sandbox_lowered(ctx: Context) -> Iterable[str]:
     cfg = ctx.config_or_none()
     if cfg is not None and cfg.get("draft.sandbox") != "required":
         yield "sandbox_lowered"
+
+
+@warning
+def _weaker_apply_guarantee(_ctx: Context) -> Iterable[str]:
+    if not gateway.exchange_supported():
+        yield "weaker_apply_guarantee"
 
 
 # --- state_dir -----------------------------------------------------------------------------------

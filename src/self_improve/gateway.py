@@ -12,6 +12,7 @@ through ``stdin`` or files, never through argv or env.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import io
 import math
@@ -21,12 +22,14 @@ import selectors
 import signal
 import stat as stat_module
 import subprocess
+import sys
 import termios
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 DEFAULT_MAX_OUTPUT = 8 * 1024 * 1024
 """Per-stream cap in bytes for stdout and for stderr."""
@@ -842,6 +845,135 @@ def dir_writable(dir_fd: int) -> bool:
 def close_fd(fd: int) -> None:
     """Close a descriptor opened by the functions above."""
     os.close(fd)
+
+
+# --- Write-sequence primitives (issue #34) -----------------------------------------------------
+# Everything ``apply.py`` does to a user file or to the pre-image copy goes through these (the only
+# module that writes user files does not open, write or rename anything itself), so tests inject a
+# fault at any single step. Each takes a directory descriptor; no path is ever re-resolved.
+
+RENAME_EXCHANGE = 2
+"""``renameat2`` flag: swap the two names atomically (Linux)."""
+UNSUPPORTED_EXCHANGE_ERRNOS = frozenset(
+    {errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP}
+)
+"""What a kernel or filesystem without the exchange answers; nothing was renamed."""
+_FILE_CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NOCTTY | os.O_CLOEXEC
+
+
+def _renameat2_function() -> Any:
+    """The libc ``renameat2`` (glibc 2.28+, musl), or ``None`` (macOS, old libc, no libc)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        lib = ctypes.CDLL(None, use_errno=True)
+        function = lib.renameat2
+    except (OSError, AttributeError):
+        return None
+    function.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    function.restype = ctypes.c_int
+    return function
+
+
+def exchange_supported() -> bool:
+    """Whether this platform can ask for ``RENAME_EXCHANGE`` at all.
+
+    A filesystem may still refuse it at run time (``rename_exchange_at`` then raises one of
+    ``UNSUPPORTED_EXCHANGE_ERRNOS``); this answers only for the platform and the C library, and
+    is what ``validate`` and the review view use for ``weaker_apply_guarantee``.
+    """
+    return _renameat2_function() is not None
+
+
+def open_sync_dir_at(dir_fd: int, name: str) -> int:
+    """Open the directory ``name`` below ``dir_fd`` readable (so it can be ``fsync``-ed),
+    never following a link. ``name`` may be ``"."``."""
+    return os.open(name, _NOFOLLOW_DIR, dir_fd=dir_fd)
+
+
+def open_sync_dir_path(path: str) -> int:
+    """Open the directory ``path`` readable; the last component is never followed (ancestors
+    may be links, as for the state directory)."""
+    return os.open(path, _NOFOLLOW_DIR)
+
+
+def mkdir_at(dir_fd: int, name: str, mode: int) -> None:
+    """Create the directory ``name`` below ``dir_fd``; ``FileExistsError`` when it exists."""
+    os.mkdir(name, mode, dir_fd=dir_fd)
+
+
+def create_excl_at(dir_fd: int, name: str, mode: int) -> int:
+    """Create ``name`` below ``dir_fd`` for writing: ``O_EXCL | O_NOFOLLOW``, never an existing
+    file or link (``FileExistsError``)."""
+    return os.open(name, _FILE_CREATE, mode, dir_fd=dir_fd)
+
+
+def write_all(fd: int, data: bytes) -> None:
+    """Write every byte of ``data`` (partial writes are continued; no progress is ``EIO``)."""
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError(errno.EIO, "a write made no progress")
+        view = view[written:]
+
+
+def read_fd_from_start(fd: int, max_bytes: int) -> bytes:
+    """``read_fd`` after seeking to the start of the file."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    return read_fd(fd, max_bytes)
+
+
+def fchmod_fd(fd: int, mode: int) -> None:
+    """``fchmod``."""
+    os.fchmod(fd, mode)
+
+
+def fchown_group_fd(fd: int, gid: int) -> None:
+    """Give the file ``gid`` (the owner stays); ``PermissionError`` when we may not."""
+    os.fchown(fd, -1, gid)
+
+
+def fsync_fd(fd: int) -> None:
+    """``fsync`` a file or a directory descriptor."""
+    os.fsync(fd)
+
+
+def rename_at(dir_fd: int, source: str, target: str) -> None:
+    """``renameat`` inside one directory: ``target`` is replaced if it exists."""
+    os.rename(source, target, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+
+def unlink_at(dir_fd: int, name: str) -> None:
+    """``unlinkat`` of a file."""
+    os.unlink(name, dir_fd=dir_fd)
+
+
+def rmdir_at(dir_fd: int, name: str) -> None:
+    """``unlinkat`` of an empty directory."""
+    os.rmdir(name, dir_fd=dir_fd)
+
+
+def rename_exchange_at(dir_fd: int, first: str, second: str) -> None:
+    """Swap the names ``first`` and ``second`` below ``dir_fd`` atomically (``renameat2`` with
+    ``RENAME_EXCHANGE``). Raises ``OSError``; ``UNSUPPORTED_EXCHANGE_ERRNOS`` mean the platform
+    or the filesystem cannot, and nothing was renamed."""
+    function = _renameat2_function()
+    if function is None:
+        raise OSError(errno.ENOSYS, "renameat2 is not available")
+    while True:
+        result = function(dir_fd, os.fsencode(first), dir_fd, os.fsencode(second), RENAME_EXCHANGE)
+        if result == 0:
+            return
+        code = ctypes.get_errno()
+        if code != errno.EINTR:
+            raise OSError(code, os.strerror(code))
 
 
 # --- The crontab (issue #39) ------------------------------------------------------------------

@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from . import (
+    apply,
     config,
     confirm,
     edit,
@@ -160,7 +161,7 @@ def _load(conn: sqlite3.Connection, ref: str) -> Proposal:
 
 def _check_free(conn: sqlite3.Connection, p: Proposal) -> None:
     """Steps 2 and 3: an ``applies`` row or a live lease is ``already_running``."""
-    # TODO(#34): recovery runs first (never under --dry-run); a dry run that finds an
+    # Recovery has run before this (``run``, never under --dry-run). A dry run that finds an
     # ``applies`` row reports the warning recovery_pending (TODO(#26): the error envelope has no
     # warnings today).
     busy = conn.execute(
@@ -330,8 +331,9 @@ def _warning_names(extra: tuple[str, ...], obj: dict[str, Any]) -> tuple[str, ..
     names = set(extra)
     if obj["last_revision_error"] is not None:
         names.add("last_revision_failed")
-    # TODO(#18): retro_redacted; TODO(#25): context_truncated and context_skipped;
-    # TODO(#34): weaker_apply_guarantee (known only when the write sequence runs).
+    # TODO(#18): retro_redacted; TODO(#25): context_truncated and context_skipped.
+    if not gateway.exchange_supported():
+        names.add("weaker_apply_guarantee")
     return tuple(w for w in render.WARNINGS if w in names)
 
 
@@ -708,6 +710,9 @@ def run(inv: Invocation, action: str, execute: Executor) -> int:
 
     with store.open_store() as db:
         state = statedir.StateDir(db.path.parent)
+        recovery = apply.recover(db, state)  # step 2: before step 3, never under --dry-run
+        for warning in recovery.warnings:
+            inv.note(f"warning: {warning}")
         with db.read() as conn:
             p = _load(conn, ref)
             _check_free(conn, p)

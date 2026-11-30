@@ -133,8 +133,14 @@ def run(db: Store, windows: Windows, actor: Actor | None, *, decision_ids: list[
         if not _renew(db, lease, report):
             return report
         when = gateway.now()
-        # TODO(#34, #26, #32): recovery of expired applies rows and drafting or edit leases runs
-        # here first and fills ``recoveries``.
+        # Apply recovery first (local import: ``apply`` uses this module's log helper).
+        # TODO(#26, #32): recovery of drafting and edit leases runs here too.
+        from . import apply, statedir
+
+        recovery = apply.recover(db, statedir.StateDir(db.path.parent))
+        report.recoveries.extend(recovery.recovered)
+        report.removed.temp_files += recovery.temp_files
+        report.warnings.extend(recovery.warnings)
         report.expired = proposals.expire_open(db, open_seconds=windows.open, now=when)
         # TODO(#28, #40): forget the draft sessions of the expired rows and fire their hooks.
         ids = proposals.removable_ids(

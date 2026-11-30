@@ -1067,15 +1067,14 @@ def test_the_held_lock_and_lease_exclude_a_second_accept(
     assert seen == [20]
 
 
-def test_the_default_executor_writes_nothing_and_releases_everything(
+def test_the_default_executor_writes_and_releases_everything(
     capsys: pytest.CaptureFixture[str], db: store.Store, target: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     ready(db, target)
     faketty.install(monkeypatch, "y\n")
-    code, _, err = run(capsys, "accept", PID)
-    assert code == 1 and "#34" in err  # the write sequence is not implemented yet
-    assert target.read_text() == PRE and row(db)["state"] == "ready"
+    code, _, _ = run(capsys, "accept", PID)
+    assert code == 0 and target.read_text() == POST and row(db)["state"] == "applied"
     assert db.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
 
 
