@@ -29,6 +29,9 @@ if TYPE_CHECKING:
     from .leases import Lease
 
 BUSY_TIMEOUT_MS = 5000
+FIRST_RUN_RETRY_SECONDS = 10.0
+"""Bound on retrying the first-run initialisation when the database is busy or locked."""
+FIRST_RUN_RETRY_PAUSE = 0.05
 DB_NAME = "state.db"
 VERSION_KEY = "schema_version"
 TS_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -450,35 +453,62 @@ def open_store(
         raise unwritable(exc) from exc
     statedir.check_file(path)
     _check_sidecars(path)  # before the first connect: a bad sidecar must not be written through
-    try:
-        conn = sqlite3.connect(
-            str(path), timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None, check_same_thread=True
-        )
-    except sqlite3.Error as exc:
-        raise unwritable(exc) from exc
-    try:
-        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
-        version = _read_version(conn)
-        target = latest_version(migrations)
-        if version > target:
-            if not tolerate_newer:
-                raise CliError("refused.store_newer")
-            conn.execute("PRAGMA query_only = ON")
-            return Store(conn, path, version, newer=True)
-        mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()
-        if mode is None or str(mode[0]).lower() != "wal":
-            raise CliError("failed.store_unwritable", "The state store cannot use WAL.")
-        conn.execute("PRAGMA synchronous = FULL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        version = _migrate(conn, migrations)
-        _check_sidecars(path)
-        return Store(conn, path, version, newer=False)
-    except sqlite3.Error as exc:
-        conn.close()
-        raise unwritable(exc) from exc
-    except BaseException:
-        conn.close()
-        raise
+    deadline = gateway.monotonic() + FIRST_RUN_RETRY_SECONDS
+    while True:
+        try:
+            conn = sqlite3.connect(
+                str(path),
+                timeout=BUSY_TIMEOUT_MS / 1000,
+                isolation_level=None,
+                check_same_thread=True,
+            )
+        except sqlite3.Error as exc:
+            raise unwritable(exc) from exc
+        try:
+            return _initialise(conn, path, tolerate_newer, migrations)
+        except sqlite3.Error as exc:
+            conn.close()
+            if _is_contention(exc) and gateway.monotonic() < deadline:
+                gateway.sleep(FIRST_RUN_RETRY_PAUSE)
+                continue
+            raise unwritable(exc) from exc
+        except BaseException:
+            conn.close()
+            raise
+
+
+def _is_contention(exc: sqlite3.Error) -> bool:
+    """SQLITE_BUSY or SQLITE_LOCKED only: permission, disk and corruption errors never retry."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    return code is not None and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def _initialise(
+    conn: sqlite3.Connection, path: Path, tolerate_newer: bool, migrations: Sequence[Migration]
+) -> Store:
+    """Pragmas, WAL and migrations on a fresh connection; safe to repeat from the top.
+
+    Two processes creating the same new database can get SQLITE_BUSY from the journal-mode
+    switch or the first read even with a busy timeout (SQLite skips the busy handler where
+    waiting could deadlock), so the caller retries this whole sequence a bounded number of
+    times.
+    """
+    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+    version = _read_version(conn)
+    target = latest_version(migrations)
+    if version > target:
+        if not tolerate_newer:
+            raise CliError("refused.store_newer")
+        conn.execute("PRAGMA query_only = ON")
+        return Store(conn, path, version, newer=True)
+    mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+    if mode is None or str(mode[0]).lower() != "wal":
+        raise CliError("failed.store_unwritable", "The state store cannot use WAL.")
+    conn.execute("PRAGMA synchronous = FULL")
+    conn.execute("PRAGMA foreign_keys = ON")
+    version = _migrate(conn, migrations)
+    _check_sidecars(path)
+    return Store(conn, path, version, newer=False)
 
 
 def _open_read_only(
