@@ -34,6 +34,9 @@ def _load(conn: sqlite3.Connection, ref: str) -> Proposal:
 
 def _check_free(conn: sqlite3.Connection, p: Proposal, now: datetime) -> None:
     """The dry-run twin of the compare-and-set's lease and ``applies`` conditions."""
+    # TODO(#26): recovery_pending warning on the already_running error of a dry run (the error
+    # envelope carries no warnings today; docs/interface.md Apply recovery requires it for an
+    # ``applies`` row).
     busy = conn.execute(
         "SELECT EXISTS (SELECT 1 FROM applies WHERE proposal_id = ?)", (p.id,)
     ).fetchone()[0]
@@ -42,9 +45,8 @@ def _check_free(conn: sqlite3.Connection, p: Proposal, now: datetime) -> None:
 
 
 def run(inv: Invocation) -> int:
+    retention.check_decision_ids(inv.decision_ids)  # exit 2 wins over an unsafe config (exit 20)
     config.load(strict=True)
-    if len(inv.decision_ids) > retention.MAX_DECISION_IDS:
-        raise CliError("usage", "Too many --decision-id values.", field="--decision-id")
     ref: str = inv.args.proposal_id
     # TODO(#34, #26, #32): apply and lease recovery runs here first (never under --dry-run).
     if inv.dry_run:

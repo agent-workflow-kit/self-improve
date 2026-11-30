@@ -3,6 +3,7 @@
 # ruff: noqa: F811
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import textwrap
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -57,12 +58,12 @@ def log_lines() -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
-def add_applies(db: store.Store, pid: str) -> None:
+def add_applies(db: store.Store, pid: str, attempt: str = "at-aaaaaaaaaaaaaaaaaaaaaaaaaa") -> None:
     with db.write() as tx:
         tx.execute(
             "INSERT INTO applies (attempt_id, proposal_id, action, target_path, audit_offset,"
-            " created_at) VALUES ('at-aaaaaaaaaaaaaaaaaaaaaaaaaa', ?, 'accept', '/t', 0, ?)",
-            (pid, store.format_ts(T0)),
+            " created_at) VALUES (?, ?, 'accept', '/t', 0, ?)",
+            (attempt, pid, store.format_ts(T0)),
         )
 
 
@@ -494,21 +495,57 @@ def test_prune_row_changed_after_the_scan_is_kept(
     assert exists(db, "sp-aaaaaaaa") and exists(db, "sp-bbbbbbbb")
 
 
-def test_prune_never_touches_logs_locks_or_other_files(
+def snapshot(root: Path, skip: tuple[str, ...]) -> dict[str, tuple[Any, ...]]:
+    """(kind, inode, size, content hash or link target) of every path under ``root``."""
+    seen: dict[str, tuple[Any, ...]] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith(skip):
+            continue
+        st = path.lstat()
+        if path.is_symlink():
+            seen[rel] = ("link", st.st_ino, st.st_size, os.readlink(path))
+        elif path.is_dir():
+            seen[rel] = ("dir", st.st_ino, 0, None)
+        else:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            seen[rel] = ("file", st.st_ino, st.st_size, digest)
+    return seen
+
+
+def test_prune_never_touches_files_in_or_outside_the_state_dir(
     db: store.Store, capsys: pytest.CaptureFixture[str], isolated_environment: Path
 ) -> None:
     raw(db, "sp-aaaaaaaa", "rejected", finished=old(200))
+    raw(db, "sp-bbbbbbbb", "stale", finished=old(200))
     state = gateway.state_dir()
-    (state / "audit.jsonl").write_text('{"x":1}\n')
     outside = isolated_environment / "user-file"
     outside.write_text("keep")
-    before = sorted(p.relative_to(state).as_posix() for p in state.rglob("*") if p.is_file())
-    assert cli(capsys, "prune")[0] == 0
-    after = sorted(p.relative_to(state).as_posix() for p in state.rglob("*") if p.is_file())
-    assert (state / "audit.jsonl").read_text() == '{"x":1}\n'
+    for sub in ("locks", "backups/sp-aaaaaaaa", "tmp"):
+        (state / sub).mkdir(parents=True, exist_ok=True)
+    (state / "locks" / ("a" * 64 + ".lock")).write_text("")
+    (state / "locks" / "log.jsonl.lock").write_text("")  # the log append's own lock
+    (state / "locks" / "log.jsonl.lock").chmod(0o600)
+    (state / "backups" / "sp-aaaaaaaa" / "pre").write_text("pre-image")
+    (state / "tmp" / "stale.tmp").write_text("temp")
+    (state / "tmp" / ".si-orphan-123-abc").write_text("orphan")
+    (state / "tmp" / "link").symlink_to(outside)
+    assert log.prune(proposals=7, backups=0, session_artifacts=0, sessions=0, temp_files=0,
+                     actor=None)  # fmt: skip
+    (state / "audit.jsonl").write_text('{"x":1}\n')
+    skip = ("state.db", "log.jsonl")
+    before = snapshot(state, skip)
+    log_before = (state / "log.jsonl").read_bytes()
+    outside_before = snapshot(isolated_environment, ("state", ".local", ".config"))
+    code, doc, _ = cli(capsys, "prune")
+    assert code == 0 and doc["removed"]["proposals"] == 2
+    assert snapshot(state, skip) == before
+    grown = (state / "log.jsonl").read_bytes()
+    assert grown.startswith(log_before)
+    (line,) = grown[len(log_before) :].decode().splitlines()
+    assert json.loads(line)["action"] == "prune"
+    assert snapshot(isolated_environment, ("state", ".local", ".config")) == outside_before
     assert outside.read_text() == "keep"
-    assert set(before) <= set(after)
-    assert any(p.startswith("locks/") for p in after)
 
 
 def test_prune_flags(db: store.Store, capsys: pytest.CaptureFixture[str]) -> None:
@@ -525,6 +562,197 @@ def test_prune_log_failure_does_not_fail_the_command(
     monkeypatch.setattr(log, "prune", lambda **_: False)
     code, doc, err = cli(capsys, "prune")
     assert code == 0 and "log record" in err
+
+
+GARBAGE = ("", "0", "1", "2000", "-1", "2026", "0000-00-00", " ", "0000-00-00T00:00:00.000000Z")
+
+
+def set_column(db: store.Store, pid: str, column: str, value: str | None) -> None:
+    with db.write() as tx:
+        tx.execute(f"UPDATE proposals SET {column} = ? WHERE id = ?", (value, pid))
+
+
+@pytest.mark.parametrize("garbage", GARBAGE)
+@pytest.mark.parametrize(
+    ("state", "column"), [("rejected", "finished_at"), ("applied", "applied_at")]
+)
+def test_prune_keeps_rows_with_a_garbage_timestamp(
+    db: store.Store, capsys: pytest.CaptureFixture[str], state: str, column: str, garbage: str
+) -> None:
+    raw(db, "sp-aaaaaaaa", state, finished=old(200), applied_at=old(200))
+    set_column(db, "sp-aaaaaaaa", column, garbage)
+    assert proposals.removable_ids(db, proposals_seconds=90 * DAY, backups_seconds=90 * DAY) == []
+    code, doc, _ = cli(capsys, "prune")
+    assert code == 0 and doc["removed"]["proposals"] == 0
+    assert exists(db, "sp-aaaaaaaa")
+
+
+@pytest.mark.parametrize("garbage", GARBAGE)
+def test_prune_never_expires_an_open_row_with_a_garbage_updated_at(
+    db: store.Store, capsys: pytest.CaptureFixture[str], garbage: str
+) -> None:
+    raw(db, "sp-aaaaaaaa", "ready", created=old(200), updated=old(200))
+    set_column(db, "sp-aaaaaaaa", "updated_at", garbage)
+    assert cli(capsys, "prune")[0] == 0
+    assert state_of(db, "sp-aaaaaaaa") == "ready"
+
+
+def test_prune_keeps_null_timestamps(db: store.Store, capsys: pytest.CaptureFixture[str]) -> None:
+    raw(db, "sp-aaaaaaaa", "rejected")
+    raw(db, "sp-bbbbbbbb", "applied")
+    assert cli(capsys, "prune")[1]["removed"]["proposals"] == 0
+    assert exists(db, "sp-aaaaaaaa") and exists(db, "sp-bbbbbbbb")
+
+
+MICRO = timedelta(microseconds=1)
+
+
+@pytest.mark.parametrize("state", ("rejected", "applied"))
+def test_prune_boundary_exactly_at_the_cutoff_is_kept(
+    db: store.Store, capsys: pytest.CaptureFixture[str], state: str
+) -> None:
+    raw(db, "sp-aaaaaaaa", state, finished=old(90), applied_at=old(90))
+    raw(db, "sp-bbbbbbbb", state, finished=old(90) - MICRO, applied_at=old(90) - MICRO)
+    assert cli(capsys, "prune")[1]["removed"]["proposals"] == 1
+    assert exists(db, "sp-aaaaaaaa") and not exists(db, "sp-bbbbbbbb")
+
+
+def test_prune_boundary_of_the_open_expiry(
+    db: store.Store, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw(db, "sp-aaaaaaaa", "ready", created=old(60), updated=old(60))
+    raw(db, "sp-bbbbbbbb", "ready", created=old(60) - MICRO, updated=old(60) - MICRO)
+    assert cli(capsys, "prune")[0] == 0
+    assert state_of(db, "sp-aaaaaaaa") == "ready" and state_of(db, "sp-bbbbbbbb") == "rejected"
+
+
+ALL_STATES = (
+    "unresolved", "drafting", "ready", "no_change", "refused", "rejected", "failed", "stale",
+    "undone", "applied",
+)  # fmt: skip
+EDGES = ("null", "garbage", "old91", "old90", "old89")
+
+
+def test_prune_deletes_exactly_the_removable_ids_and_dry_run_counts_them(
+    db: store.Store, capsys: pytest.CaptureFixture[str]
+) -> None:
+    alphabet = "abcdefghijklmnopqrstuvwxyz234567"
+    n = 0
+    for state in ALL_STATES:
+        for edge in EDGES:
+            for extra in ("none", "lease", "applies"):
+                pid = f"sp-{alphabet[n // 32]}{alphabet[n % 32]}aaaaaa"
+                n += 1
+                when = {"old91": old(91), "old90": old(90), "old89": old(89)}.get(edge)
+                closed = state in proposals.CLOSED_STATES
+                raw(db, pid, state, created=old(200), updated=old(200),
+                    finished=when if closed else None,
+                    applied_at=when if state == "applied" else None,
+                    target=None if state == "unresolved" else "/t/x")  # fmt: skip
+                if edge == "garbage" and closed:
+                    set_column(db, pid, "finished_at", "2000")
+                if edge == "garbage" and state == "applied":
+                    set_column(db, pid, "applied_at", "2000")
+                if extra == "lease":
+                    leases.acquire(db, pid)
+                elif extra == "applies":
+                    add_applies(db, pid, f"at-{n:026d}")
+    before = {r[0] for r in db.conn.execute("SELECT id FROM proposals")}
+    want = set(proposals.removable_ids(db, proposals_seconds=90 * DAY, backups_seconds=90 * DAY))
+    assert want  # the table has removable rows
+    dry = cli(capsys, "prune", "--dry-run")[1]
+    assert dry["removed"]["proposals"] == len(want)
+    real = cli(capsys, "prune")[1]
+    after = {r[0] for r in db.conn.execute("SELECT id FROM proposals")}
+    assert before - after == want
+    assert real["removed"]["proposals"] == len(want)
+
+
+@pytest.mark.parametrize("phase", ("acquire", "expire", "delete", "slots"))
+def test_prune_stops_when_its_lease_is_taken_over_between_phases(
+    db: store.Store,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+) -> None:
+    from self_improve import retention
+
+    raw(db, "sp-aaaaaaaa", "rejected", finished=old(200))
+    raw(db, "sp-bbbbbbbb", "ready", created=old(200), updated=old(200))
+    with db.write() as tx:
+        tx.execute("INSERT INTO draft_slots VALUES ('2026-05-01', 'manual', 1)")
+
+    def steal() -> None:
+        with db.write() as tx:
+            tx.execute("UPDATE leases SET token = 'thief' WHERE object_id = 'prune'")
+
+    def after(owner: Any, name: str) -> None:
+        real = getattr(owner, name)
+
+        def wrapped(*a: Any, **kw: Any) -> Any:
+            result = real(*a, **kw)
+            steal()
+            return result
+
+        monkeypatch.setattr(owner, name, wrapped)
+
+    after(
+        {
+            "acquire": leases,
+            "expire": proposals,
+            "delete": retention,
+            "slots": retention,
+        }[phase],
+        {
+            "acquire": "acquire",
+            "expire": "expire_open",
+            "delete": "_delete_removable",
+            "slots": "_prune_slots",
+        }[phase],
+    )
+    code, doc, _ = cli(capsys, "prune")
+    assert code == 0 and doc["warnings"] == ["already_running"]
+    assert [r for r in log_lines() if r["action"] == "prune"] == []
+    assert [r for r in log_lines() if r["action"] == "proposal_state"] == []
+    # the thief's lease is untouched by the loser's release
+    row = db.conn.execute("SELECT token FROM leases WHERE object_id = 'prune'").fetchone()
+    assert row[0] == "thief"
+    slots = db.conn.execute("SELECT COUNT(*) FROM draft_slots").fetchone()[0]
+    assert (exists(db, "sp-aaaaaaaa"), slots) == {
+        "acquire": (True, 1),
+        "expire": (True, 1),
+        "delete": (False, 1),
+        "slots": (False, 0),
+    }[phase]
+    assert state_of(db, "sp-bbbbbbbb") == ("ready" if phase == "acquire" else "rejected")
+
+
+def test_prune_renews_its_lease_between_phases(
+    db: store.Store, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    real = leases.renew
+
+    def spy(s: Any, lease: Any) -> Any:
+        calls.append(lease.object_id)
+        return real(s, lease)
+
+    monkeypatch.setattr(leases, "renew", spy)
+    assert cli(capsys, "prune")[0] == 0
+    assert calls == ["prune"] * 4
+
+
+def test_reject_decision_id_cap_wins_over_unsafe_config(
+    db: store.Store, isolated_environment: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    raw(db, "sp-aaaaaaaa", "ready")
+    cfg = isolated_environment / ".config" / "self-improve"
+    cfg.mkdir()
+    cfg.chmod(0o770)
+    ids = [x for i in range(17) for x in ("--decision-id", f"d{i}")]
+    assert cli(capsys, "reject", "sp-aaaaaaaa", *ids)[0] == 2
+    assert cli(capsys, "prune", *ids)[0] == 2
+    assert cli(capsys, "prune")[0] == 20  # the unsafe config still refuses on its own
 
 
 # --- real processes (run with -m process) -----------------------------------------------------
@@ -563,15 +791,29 @@ def test_three_concurrent_rejects_one_wins(db: store.Store, isolated_environment
 
 
 @pytest.mark.process
-def test_concurrent_prunes_never_double_count(db: store.Store, isolated_environment: Path) -> None:
+def test_concurrent_prunes_never_double_count(
+    db: store.Store, isolated_environment: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     for i in range(30):
         raw(db, f"sp-aaaaaa{'abcdefghijklmnopqrstuvwxyz234567'[i]}a", "rejected", finished=old(200))
-    procs = [child(isolated_environment, "prune") for _ in range(3)]
+    # The children run on the real clock, so the parent takes the lease on it too.
+    monkeypatch.setattr(gateway, "now", lambda: datetime.now(UTC))
+    held = leases.acquire(db, "prune")
     docs = []
-    for p in procs:
+    blocked = [child(isolated_environment, "prune") for _ in range(3)]  # overlap is certain
+    for p in blocked:
         out, _ = p.communicate(timeout=120)
         assert p.returncode == 0
         docs.append(json.loads(out))
+    assert [d["warnings"] for d in docs] == [["already_running"]] * 3
+    assert db.conn.execute("SELECT COUNT(*) FROM proposals").fetchone()[0] == 30
+    assert leases.release(db, held)
+    racing = [child(isolated_environment, "prune") for _ in range(3)]
+    for p in racing:
+        out, _ = p.communicate(timeout=120)
+        assert p.returncode == 0
+        docs.append(json.loads(out))
+    assert any(d["warnings"] == ["already_running"] for d in docs)
     assert sum(d["removed"]["proposals"] for d in docs) == 30
     assert db.conn.execute("SELECT COUNT(*) FROM proposals").fetchone()[0] == 0
 

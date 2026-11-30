@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 
 from .. import config, leases, retention, store
-from ..errors import CliError
 from .base import STATE_CHANGING, Command, Invocation
 
 
@@ -14,9 +13,8 @@ def configure(_parser: argparse.ArgumentParser, _common: argparse.ArgumentParser
 
 
 def run(inv: Invocation) -> int:
+    retention.check_decision_ids(inv.decision_ids)  # exit 2 wins over an unsafe config (exit 20)
     cfg = config.load(strict=True)
-    if len(inv.decision_ids) > retention.MAX_DECISION_IDS:
-        raise CliError("usage", "Too many --decision-id values.", field="--decision-id")
     windows = retention.Windows(
         proposals=int(cfg.get("retention.proposals")),
         backups=int(cfg.get("retention.backups")),

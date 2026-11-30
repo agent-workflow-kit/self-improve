@@ -19,8 +19,8 @@ from datetime import UTC, datetime, timedelta
 from . import gateway, leases, log, proposals
 from .actor import Actor
 from .errors import CliError
-from .proposals import CLOSED_STATES, Proposal
-from .store import Store, format_ts
+from .proposals import Proposal
+from .store import Store
 
 SLOT_DAYS = 2
 """``draft_slots`` rows whose day is more than this many days before today (UTC) go."""
@@ -64,29 +64,28 @@ class Windows:
     open: int
 
 
-def _cutoffs(windows: Windows, when: datetime) -> tuple[str, str]:
-    closed = format_ts(when - timedelta(seconds=windows.proposals))
-    kept = format_ts(when - timedelta(seconds=max(windows.proposals, windows.backups)))
-    return closed, kept
+def check_decision_ids(decision_ids: list[str]) -> None:
+    """Exit 2 for too many ``--decision-id`` values (checked before the config is read)."""
+    if len(decision_ids) > MAX_DECISION_IDS:
+        raise CliError("usage", "Too many --decision-id values.", field="--decision-id")
 
 
 def _delete_removable(db: Store, ids: list[str], windows: Windows, when: datetime) -> int:
     """Delete the rows of ``ids`` that are still removable, in one transaction."""
-    closed_cutoff, applied_cutoff = _cutoffs(windows, when)
-    marks = ", ".join("?" for _ in CLOSED_STATES)
+    closed_cutoff, applied_cutoff, _ = proposals.retention_cutoffs(
+        proposals_seconds=windows.proposals,
+        backups_seconds=windows.backups,
+        open_seconds=windows.open,
+        now=when,
+    )
+    params = proposals.removable_params(closed_cutoff, applied_cutoff)
+    sql = f"DELETE FROM proposals WHERE id = ? AND {proposals.removable_where()}"
     deleted = 0
     with db.write() as tx:
         for pid in ids:
             if leases.is_live_in(tx, pid, when):
                 continue
-            gone = tx.execute(
-                "DELETE FROM proposals WHERE id = ?"
-                f" AND ((state IN ({marks}) AND finished_at < ?) OR (state = 'applied'"
-                " AND applied_at < ?))"
-                " AND NOT EXISTS (SELECT 1 FROM applies WHERE proposal_id = proposals.id)",
-                (pid, *CLOSED_STATES, closed_cutoff, applied_cutoff),
-            ).rowcount
-            if gone == 1:
+            if tx.execute(sql, (pid, *params)).rowcount == 1:
                 tx.execute("DELETE FROM leases WHERE object_id = ?", (pid,))
                 deleted += 1
     return deleted
@@ -117,6 +116,10 @@ def count_removable(db: Store, windows: Windows) -> Report:
 def run(db: Store, windows: Windows, actor: Actor | None, *, decision_ids: list[str]) -> Report:
     """A real prune run. A live ``prune`` lease makes it a no-op with the warning
     ``already_running`` (exit 0, design guide 4.3).
+
+    The lease is renewed before each phase (expiry, delete, slot prune, log). When a renewal
+    finds the lease taken over, the run stops at once: no further write and no prune log record,
+    and the report carries ``already_running``.
     """
     report = Report()
     try:
@@ -127,6 +130,8 @@ def run(db: Store, windows: Windows, actor: Actor | None, *, decision_ids: list[
         report.warnings.append("already_running")
         return report
     try:
+        if not _renew(db, lease, report):
+            return report
         when = gateway.now()
         # TODO(#34, #26, #32): recovery of expired applies rows and drafting or edit leases runs
         # here first and fills ``recoveries``.
@@ -138,13 +143,27 @@ def run(db: Store, windows: Windows, actor: Actor | None, *, decision_ids: list[
             backups_seconds=windows.backups,
             now=when,
         )
+        if not _renew(db, lease, report):
+            return report
         report.removed.proposals = _delete_removable(db, ids, windows, when)
+        if not _renew(db, lease, report):
+            return report
         _prune_slots(db, when)
         # TODO(#35): pre-images; TODO(#28): sessions and artifacts; TODO(#34): temp files.
+        if not _renew(db, lease, report):
+            return report
         report.log_failed = not _log_run(db, report, actor, decision_ids)
     finally:
         leases.release(db, lease)
     return report
+
+
+def _renew(db: Store, lease: leases.Lease, report: Report) -> bool:
+    """Extend the ``prune`` lease; ``False`` (and the warning) when it was taken over."""
+    if leases.renew(db, lease) is None:
+        report.warnings.append("already_running")
+        return False
+    return True
 
 
 def _log_run(db: Store, report: Report, actor: Actor | None, decision_ids: list[str]) -> bool:

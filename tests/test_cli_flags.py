@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import signal
@@ -66,8 +67,16 @@ def stub_cron_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cmd_cron, "uninstall", stub)
 
 
-IMPLEMENTED = frozenset({"reject", "prune"})
-"""Commands with a real handler: parsed arguments reach it (any exit but 2), not the stub."""
+@pytest.fixture(autouse=True)
+def stub_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every handler is stubbed: these tests check parsing and flag placement only, so no
+    command's own tests (or a sibling's) ever need to edit this file."""
+
+    def stub(_inv: Invocation) -> int:
+        raise CliError("internal", "This command is not implemented yet (stubbed).")
+
+    stubbed = {c.name: dataclasses.replace(c, run=stub) for c in discover()}
+    monkeypatch.setattr(cli, "_commands", lambda: stubbed)
 
 
 def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
@@ -106,9 +115,6 @@ def test_every_command_parses_and_reaches_its_handler(
     capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     code, out, err = run(capsys, *MINIMAL[name])
-    if name in IMPLEMENTED:
-        assert code != 2
-        return
     # Handlers are not implemented yet: a parsed command fails as an internal error, not exit 2.
     assert code == 1
     assert out == ""
@@ -123,7 +129,7 @@ def test_gated_flags_are_accepted_only_where_documented(
     cmd = next(c for c in discover() if c.name == command)
     code, out, _ = run(capsys, *with_gated(command, key), "--json")
     if key in cmd.flags:
-        assert code != 2 if command in IMPLEMENTED else code == 1
+        assert code == 1
     else:
         assert code == 2
         err = error_of(out)
