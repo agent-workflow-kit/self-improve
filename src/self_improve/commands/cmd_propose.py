@@ -137,9 +137,7 @@ class _Launch:
         if self._result is None:
             try:
                 pre = draft.skill_preflight(self.cfg, self.skill)
-                profile = draft.read_profile(
-                    draft.profile_path(self.cfg, pre), bundled=pre.bundled
-                )
+                profile = draft.read_profile(draft.profile_path(self.cfg, pre), bundled=pre.bundled)
                 launch = draft.launch_of(self.cfg, pre, profile, model=self.model)
                 gate = draft.LaunchGate(launch, statedir.ensure_state_dir())
                 gate.start_plan()

@@ -39,6 +39,7 @@ SKILL_FILE = "SKILL.md"
 MAX_REFERENCE_ENTRIES = 4096
 """Directory entries looked at in ``references/``; more means the automatic context is skipped."""
 MAX_NAME_BYTES = 255
+_READ_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 CONTEXT_TIER_RULE = "context_tier"
 TOO_LARGE_RULE = "target_too_large"
@@ -191,7 +192,12 @@ def reference_names(skill_dir: str) -> tuple[list[str], bool]:
     directory is complete and empty.
     """
     try:
-        fd = _walk_directory(posixpath.join(skill_dir, REFERENCES_DIR))
+        walked = _walk_directory(posixpath.join(skill_dir, REFERENCES_DIR))
+        try:
+            # the walk uses O_PATH descriptors, which cannot be listed: reopen the leaf itself
+            fd = os.open(".", _READ_DIR, dir_fd=walked)
+        finally:
+            gateway.close_fd(walked)
     except FileNotFoundError:
         return [], True
     except OSError:
