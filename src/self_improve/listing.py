@@ -68,9 +68,7 @@ def _check_row(row: dict[str, Any]) -> dict[str, Any]:
         or len(labels) > 64
         or len(set(map(str, labels))) != len(labels)
         or any(
-            not isinstance(x, str)
-            or len(x) > 321
-            or idgrammar.LABEL_RE.fullmatch(x) is None
+            not isinstance(x, str) or len(x) > 321 or idgrammar.LABEL_RE.fullmatch(x) is None
             for x in labels
         )
     ):
@@ -110,7 +108,9 @@ def select(
         args.append(target)
     unknown = "state NOT IN (" + ", ".join("?" for _ in idgrammar.STATES) + ")"
     try:
-        if conn.execute(f"SELECT 1 FROM proposals WHERE {unknown} LIMIT 1", idgrammar.STATES).fetchone():
+        if conn.execute(
+            f"SELECT 1 FROM proposals WHERE {unknown} LIMIT 1", idgrammar.STATES
+        ).fetchone():
             raise proposals.corrupt()  # a state outside the closed set is never filtered away
     except sqlite3.Error:
         raise proposals.corrupt() from None

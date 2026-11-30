@@ -32,7 +32,9 @@ def _runtime_roots(cfg: config.Config) -> list[str]:
     return [draft.bundled_plugin_dir(), *cfg.get("draft.plugin_dirs")]
 
 
-def pre_image_diff(p: proposals.Proposal, replacements: list[Any], cfg: config.Config) -> DiffInfo | None:
+def pre_image_diff(
+    p: proposals.Proposal, replacements: list[Any], cfg: config.Config
+) -> DiffInfo | None:
     """The diff of the stored pairs against the live target, or ``None`` when it cannot be shown
     (no pairs, no recorded pre-image, a refused tier, a target that is not the pre-image)."""
     d = p.data

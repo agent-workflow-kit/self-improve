@@ -167,7 +167,9 @@ def test_filters(capsys: pytest.CaptureFixture[str], db: store.Store) -> None:
     assert listed(capsys, "--state", "ready", "--label", "zz=1")["proposals"] == []
 
 
-def test_filter_values_are_bound_not_sql(capsys: pytest.CaptureFixture[str], db: store.Store) -> None:
+def test_filter_values_are_bound_not_sql(
+    capsys: pytest.CaptureFixture[str], db: store.Store
+) -> None:
     put(db, "sp-aaaaaaaa", "ready", target_path="/w/a.md", tier="ordinary")
     assert listed(capsys, "--target", "/w/a.md' OR '1'='1")["proposals"] == []
 
@@ -292,6 +294,7 @@ def test_list_and_show_never_call_session_audit(
 
 # --- show ----------------------------------------------------------------------------------------
 
+HASHES = {"target_sha256": sha(PRE), "target_size": len(PRE), "post_sha256": sha(POST)}
 STATES_WITH_ROW: dict[str, dict[str, Any]] = {
     "unresolved": {},
     "drafting": {"target_path": "/w/a.md", "tier": "ordinary"},
@@ -308,11 +311,11 @@ STATES_WITH_ROW: dict[str, dict[str, Any]] = {
               "post_sha256": sha(POST), "plan_sha256": "c" * 64, "target_sha256": sha(PRE),
               "target_size": len(PRE)},
     "applied": {"target_path": "/w/a.md", "tier": "ordinary", "outcome": "edit", "revision": 1,
-                "target_sha256": sha(PRE), "target_size": len(PRE), "post_sha256": sha(POST), "applied_at": T0},
+                **HASHES, "applied_at": T0},
     "undone": {"target_path": "/w/a.md", "tier": "ordinary", "outcome": "edit", "revision": 1,
-               "target_sha256": sha(PRE), "target_size": len(PRE), "post_sha256": sha(POST), "applied_at": T0, "undone_at": T0, "finished_at": T0},
+               **HASHES, "applied_at": T0, "undone_at": T0, "finished_at": T0},
     "stale": {"target_path": "/w/a.md", "tier": "ordinary", "outcome": "edit", "revision": 1,
-              "target_sha256": sha(PRE), "target_size": len(PRE), "post_sha256": sha(POST), "finished_at": T0},
+              **HASHES, "finished_at": T0},
 }  # fmt: skip
 
 
