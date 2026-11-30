@@ -598,7 +598,8 @@ class OpenedTarget:
     path: str
     identity: FileIdentity
     data: bytes
-    target: edit.Target
+    target: edit.Target | None
+    """The decoded text; ``None`` for a ``structural`` open (the content was not checked)."""
     identity_tier: TierDecision | None
     """The ``sensitive`` tier an identity root put the target in (a refused root raises)."""
 
@@ -629,7 +630,9 @@ def _check_ancestor(info: os.stat_result) -> None:
         raise _refused("unsafe_ancestor")
 
 
-def safe_open(path: str, *, max_bytes: int, roots: Iterable[IdentityRoot]) -> OpenedTarget:
+def safe_open(
+    path: str, *, max_bytes: int, roots: Iterable[IdentityRoot], structural: bool = False
+) -> OpenedTarget:
     """Open the normalized absolute ``path`` without following any link and read it once.
 
     The walk starts at ``/`` and opens every component with ``O_NOFOLLOW`` relative to its
@@ -649,6 +652,10 @@ def safe_open(path: str, *, max_bytes: int, roots: Iterable[IdentityRoot]) -> Op
     path that is not normalized (the caller normalizes first) and ``CliError`` for a refusal.
     ``roots`` has no default: a caller that forgets the identity roots would fail open. An
     ``OSError`` after the leaf is open (``fstat``, the read, the writable check) is ``unreadable``.
+
+    ``structural`` (``undo``) skips the content checks: the size cap, ``not_utf8``, ``nul_byte``,
+    ``bare_cr`` and ``mixed_line_endings``. The read stays bounded (``max_bytes`` plus one byte),
+    nothing is decoded (``OpenedTarget.target`` is ``None``) and the caller compares the hash.
     """
     if path_error(path) is not None or path.startswith("~"):
         raise PathError("The path is not absolute and lexically normal.")
@@ -698,12 +705,14 @@ def safe_open(path: str, *, max_bytes: int, roots: Iterable[IdentityRoot]) -> Op
         best = _stricter(best, _identity_hit(index, info))
         if best is not None and best.tier == "refused":
             raise _refused(best.rule)
-        _check_leaf(info, max_bytes)
+        _check_leaf(info, max_bytes, check_size=not structural)
         data = gateway.read_fd(fd, max_bytes)
-        try:
-            target = edit.decode_target(data, max_bytes=max_bytes)
-        except edit.TargetRefused as exc:
-            raise _refused(exc.rule) from None
+        target: edit.Target | None = None
+        if not structural:
+            try:
+                target = edit.decode_target(data, max_bytes=max_bytes)
+            except edit.TargetRefused as exc:
+                raise _refused(exc.rule) from None
         if not gateway.dir_writable(parent):
             raise _refused("parent_not_writable")
         identity = FileIdentity(
@@ -728,7 +737,7 @@ def _stricter(a: TierDecision | None, b: TierDecision | None) -> TierDecision | 
     return a
 
 
-def _check_leaf(info: os.stat_result, max_bytes: int) -> None:
+def _check_leaf(info: os.stat_result, max_bytes: int, *, check_size: bool = True) -> None:
     if info.st_nlink != 1:
         raise _refused("multiple_links")
     if info.st_uid != gateway.current_uid():
@@ -739,12 +748,17 @@ def _check_leaf(info: os.stat_result, max_bytes: int) -> None:
         raise _refused("special_bits")
     if info.st_mode & stat.S_IWOTH:
         raise _refused("target_world_writable")
-    if info.st_size > max_bytes:
+    if check_size and info.st_size > max_bytes:
         raise _refused("target_too_large")
 
 
 def reopen(
-    path: str, expected: FileIdentity, *, max_bytes: int, roots: Iterable[IdentityRoot]
+    path: str,
+    expected: FileIdentity,
+    *,
+    max_bytes: int,
+    roots: Iterable[IdentityRoot],
+    structural: bool = False,
 ) -> OpenedTarget:
     """Open ``path`` again and require the same file and bytes as ``expected`` (else ``stale``).
 
@@ -752,10 +766,11 @@ def reopen(
     hash is the ``stale`` refusal. A file that is gone (``missing``) or no longer a regular file
     (``not_regular``) is ``stale`` too (Accept order, step 4); every other refusal of the open
     (a link, a refused root, a failed check) is raised as ``safe_open`` does. ``mtime`` is not
-    part of the identity: the apply's write sequence compares it itself.
+    part of the identity: the apply's write sequence compares it itself. ``structural`` is as for
+    ``safe_open``.
     """
     try:
-        opened = safe_open(path, max_bytes=max_bytes, roots=roots)
+        opened = safe_open(path, max_bytes=max_bytes, roots=roots, structural=structural)
     except CliError as exc:
         if exc.details.get("rule") in ("missing", "not_regular"):
             raise CliError("refused.stale") from None

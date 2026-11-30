@@ -1,0 +1,27 @@
+{
+  "needs_allow_sensitive": false,
+  "plan_keys": [
+    "action",
+    "edit_sha256",
+    "post_sha256",
+    "proposal_id",
+    "revision",
+    "target",
+    "v"
+  ],
+  "summary": {
+    "added_lines": 1,
+    "changed_ratio": 0.3333333333333333,
+    "diff_lines": 8,
+    "new_text_bytes": 16,
+    "pairs": 1,
+    "proposal_id": "sp-aaaaaaaa",
+    "removed_lines": 1,
+    "revision": 1,
+    "risk": "medium",
+    "target_path": "/H/w/skills/SKILL.md"
+  },
+  "tier": "ordinary",
+  "warnings": [],
+  "yes_allowed": true
+}

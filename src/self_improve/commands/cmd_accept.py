@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import argparse
 
-from .. import idgrammar
-from ..errors import usage
-from .base import STATE_CHANGING, YES, Command, not_implemented
+from .. import applyflow, idgrammar
+from ..errors import CliError, usage
+from .base import STATE_CHANGING, YES, Command, Invocation
 
 
 def configure(parser: argparse.ArgumentParser, _common: argparse.ArgumentParser) -> None:
@@ -18,8 +18,22 @@ def configure(parser: argparse.ArgumentParser, _common: argparse.ArgumentParser)
 def check(args: argparse.Namespace) -> None:
     if getattr(args, "yes", False) and args.expect_plan is None:
         raise usage("--expect-plan", "--yes needs --expect-plan.")
-    # TODO(#33): --yes with an auto: actor (20 actor_not_human) and --yes with --allow-sensitive
-    # (20 sensitive_not_allowed) are refusals at Accept order step 1, decided with the actor.
+    # --yes with an auto: actor and --yes with --allow-sensitive are refusals at Accept order
+    # step 1; they need the actor, so applyflow.run decides them.
+
+
+def execute(_confirmed: applyflow.ConfirmedPlan, _inv: Invocation) -> int:
+    """TODO(#34): the write sequence for accept (docs/interface.md, Accept order step 13 on).
+
+    ``_confirmed`` is the hand-off: the confirmed plan, the target identity to reopen, the bytes
+    to replace and to write, the held lease and state directory (the target lock is held by the
+    caller too), the actor and the decision ids. Until then nothing is written.
+    """
+    raise CliError("internal", "The write sequence of accept is not implemented yet (issue #34).")
+
+
+def run(inv: Invocation) -> int:
+    return applyflow.run(inv, "accept", execute)
 
 
 COMMAND = Command(
@@ -27,7 +41,7 @@ COMMAND = Command(
     help="apply a proposal after a human confirmation",
     order=70,
     configure=configure,
-    run=not_implemented(33),  # TODO(#33): accept
+    run=run,
     flags=STATE_CHANGING | {YES},
     check=check,
 )

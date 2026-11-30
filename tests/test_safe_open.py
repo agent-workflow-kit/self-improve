@@ -85,6 +85,7 @@ def test_an_ordinary_file_is_read_once_with_its_identity(work: Path) -> None:
     opened = targets.safe_open(path, max_bytes=MAX, roots=())
     info = os.stat(path)
     assert opened.data == b"one\ntwo\n"
+    assert opened.target is not None
     assert opened.target.text == "one\ntwo\n" and opened.target.ending == "\n"
     ident = opened.identity
     assert (ident.dev, ident.ino, ident.mode, ident.uid) == (
@@ -110,6 +111,7 @@ def test_the_hash_is_of_the_bytes_read(work: Path) -> None:
 
 def test_a_crlf_only_file_passes(work: Path) -> None:
     opened = targets.safe_open(make(work / "x.md", b"a\r\nb\r\n"), max_bytes=MAX, roots=())
+    assert opened.target is not None
     assert opened.target.ending == "\r\n"
 
 

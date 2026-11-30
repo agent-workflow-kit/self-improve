@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
+import io
 import math
 import os
 import pwd
@@ -21,12 +22,12 @@ import selectors
 import signal
 import stat as stat_module
 import subprocess
+import termios
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TextIO
 
 DEFAULT_MAX_OUTPUT = 8 * 1024 * 1024
 """Per-stream cap in bytes for stdout and for stderr."""
@@ -41,6 +42,10 @@ _CHUNK = 65536
 
 class GatewayError(Exception):
     """An environment lookup that the gateway could not answer."""
+
+
+class NotForegroundError(GatewayError):
+    """The terminal exists but this process is not its foreground process group."""
 
 
 class NoTerminalError(GatewayError):
@@ -303,21 +308,92 @@ def monotonic() -> float:
     return time.monotonic()
 
 
+class Terminal(io.TextIOWrapper):
+    """The controlling terminal as text: an unseekable read/write stream over one descriptor.
+
+    A terminal cannot seek, so this is not ``os.fdopen(fd, "r+")`` (which needs a seekable
+    file). ``close`` also closes the descriptor.
+    """
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        reader = io.FileIO(fd, "r", closefd=False)
+        writer = io.FileIO(fd, "w", closefd=False)
+        super().__init__(
+            io.BufferedRWPair(reader, writer),  # pyright: ignore[reportArgumentType]
+            encoding="utf-8",
+            errors="strict",
+            newline="\n",
+            line_buffering=True,
+        )
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def discard_input(self) -> None:
+        """Drop typed-ahead input not yet read; an ``OSError`` when the terminal refuses."""
+        try:
+            termios.tcflush(self._fd, termios.TCIFLUSH)
+        except termios.error as exc:
+            raise OSError(f"pending terminal input cannot be discarded: {exc}") from exc
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        try:
+            super().close()
+        finally:
+            os.close(self._fd)
+
+
 def sleep(seconds: float) -> None:
     """Pause the calling thread (bounded retry loops)."""
     time.sleep(seconds)
 
 
-def open_tty() -> TextIO:
+def open_tty() -> Terminal:
     """Open the controlling terminal for reading and writing.
 
-    TODO(#33): the human confirmation adds the foreground-process-group check on top of this.
+    Anything that reads an answer from a person uses ``open_foreground_tty`` instead.
     """
     try:
         fd = os.open(TTY_PATH, os.O_RDWR | os.O_NOCTTY)
     except OSError as exc:
         raise NoTerminalError(f"cannot open {TTY_PATH}: {exc.strerror or exc}") from exc
-    return os.fdopen(fd, "r+")
+    try:
+        return Terminal(fd)
+    except (OSError, ValueError) as exc:
+        os.close(fd)
+        raise NoTerminalError(f"cannot use {TTY_PATH}: {exc}") from exc
+
+
+def open_foreground_tty() -> Terminal:
+    """The controlling terminal, only when this process is its foreground process group.
+
+    The confirmation of ``accept`` and ``undo`` prompts here and nowhere else: never standard
+    input, a pipe or the environment. ``tcgetpgrp(fd)`` must equal ``getpgrp()`` (a background
+    job raises ``NotForegroundError``; a descriptor that is not a terminal, or one that cannot
+    be queried or flushed, raises ``NoTerminalError``). Input typed or piped in before this
+    call is discarded (``TCIFLUSH``), so a stale answer can never confirm. The caller closes the
+    stream; on any error here it is already closed.
+    """
+    tty = open_tty()
+    try:
+        fd = tty.fileno()
+        try:
+            foreground = os.tcgetpgrp(fd) == os.getpgrp()
+        except OSError as exc:
+            raise NoTerminalError("the controlling terminal cannot be queried") from exc
+        if not foreground:
+            raise NotForegroundError("this process is not the foreground job of the terminal")
+        try:
+            termios.tcflush(fd, termios.TCIFLUSH)
+        except (OSError, termios.error) as exc:
+            raise NoTerminalError("pending terminal input cannot be discarded") from exc
+    except BaseException:
+        tty.close()
+        raise
+    return tty
 
 
 def user_name() -> str:
@@ -380,6 +456,11 @@ def read_nofollow(path: str, max_bytes: int) -> FileRead:
     if max_bytes < 0:
         raise ValueError("max_bytes must not be negative")
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    return _read_open(fd, max_bytes)
+
+
+def _read_open(fd: int, max_bytes: int) -> FileRead:
+    """Read an open descriptor as ``read_nofollow`` does, and close it."""
     try:
         info = os.fstat(fd)
         if not stat_module.S_ISREG(info.st_mode):
@@ -396,6 +477,40 @@ def read_nofollow(path: str, max_bytes: int) -> FileRead:
         return FileRead(data[:max_bytes], info.st_mode, info.st_uid, True, len(data) > max_bytes)
     finally:
         os.close(fd)
+
+
+def read_nofollow_below(root: str, parts: tuple[str, ...], max_bytes: int) -> FileRead:
+    """Read ``root/parts[0]/.../parts[-1]`` without following a link at any component.
+
+    ``root`` and every directory below it are opened with ``O_NOFOLLOW | O_DIRECTORY`` relative
+    to the previous descriptor; the last part is opened as ``read_nofollow`` does. A symlink at
+    any component raises ``OSError`` with ``ELOOP``; a missing one ``FileNotFoundError``; a
+    component that is a regular file where a directory belongs ``ENOTDIR``.
+    """
+    if max_bytes < 0:
+        raise ValueError("max_bytes must not be negative")
+    if not parts:
+        raise ValueError("parts must not be empty")
+    held: list[int] = []
+    try:
+        current = os.open(root, _NOFOLLOW_DIR)
+        held.append(current)
+        for name in parts[:-1]:
+            try:
+                nxt = os.open(name, _NOFOLLOW_DIR, dir_fd=current)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR) and stat_module.S_ISLNK(
+                    os.stat(name, dir_fd=current, follow_symlinks=False).st_mode
+                ):
+                    raise OSError(errno.ELOOP, "a link in the path") from exc
+                raise
+            held.append(nxt)
+            current = nxt
+        fd = os.open(parts[-1], _NOFOLLOW_FILE | os.O_NOFOLLOW, dir_fd=current)
+    finally:
+        for h in held:
+            os.close(h)
+    return _read_open(fd, max_bytes)
 
 
 # --- State directory, file locks and process identity (issue #6) -------------------------------

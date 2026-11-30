@@ -354,6 +354,7 @@ def recheck(
     source: str,
     target_class: str | None = None,
     require_entry: bool = True,
+    structural: bool = False,
 ) -> Resolved:
     """Open a stored target again for accept, apply or undo.
 
@@ -364,7 +365,8 @@ def recheck(
     ``target_unconfigured``: removing a target from the config withdraws the proposals drafted
     through it. Undo and recovery pass ``require_entry=False``: they are structural only, so
     the tier is still recomputed and a changed file is still ``stale``, but no entry is needed
-    (the result then has no ``entry_index``). ``source`` ``flag`` needs no entry. A bad
+    (the result then has no ``entry_index``). ``structural`` (undo) also skips the content checks
+    of the open (``targets.safe_open``). ``source`` ``flag`` needs no entry. A bad
     ``source`` or a missing class is a programming error (``ValueError``).
     """
     if source not in SOURCES:
@@ -380,5 +382,7 @@ def recheck(
     if plugin is not None:
         raise plugin
     _refuse_if_refused(_decide(ctx, path, executable=False))
-    opened = targets.reopen(path, expected, max_bytes=ctx.max_bytes, roots=ctx.roots)
+    opened = targets.reopen(
+        path, expected, max_bytes=ctx.max_bytes, roots=ctx.roots, structural=structural
+    )
     return _resolved(ctx, opened, source, entry)

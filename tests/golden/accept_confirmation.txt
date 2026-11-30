@@ -1,0 +1,29 @@
+proposal: sp-aaaaaaaa
+retro: ra-aaaaaaaa
+candidate: c1
+target: /H/w/skills/SKILL.md
+tier: ordinary
+risk: medium (tool-written)
+revision: 1
+state: ready
+pre-image: ea153c824af7
+plan: <PLAN>
+== model text: rationale ==
+| Because.
+== model text from retro: candidate ==
+| Run tests first.
+== model text from retro: cited findings ==
+| f1: Skipped tests
+== diff: +1 -1 lines, changed share 33.3% of 6 lines, 8 diff lines ==
+| @@ -1,6 +1,6 @@
+|  # Review
+| \s
+| -Always run tests.
+| +Run tests first.
+|  Keep notes short.
+| \s
+|  Done.
+== warnings ==
+| none
+tier ordinary; +1 -1; warnings: none; plan <PLAN12>
+Apply this change? Type y and press Enter to confirm, anything else declines: 
