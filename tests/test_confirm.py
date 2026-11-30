@@ -39,9 +39,7 @@ def test_sensitive_prompt_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
     ["", "\n", "n\n", "Y\n", "yes\n", " y\n", "y \n", "y", "y\r\n", "yy\n", "\ty\n", "y\x00\n",
      "у\n", "y\n" + "x" * 100, "n\ny\n", "--yes\n"],
 )  # fmt: skip
-def test_anything_but_the_exact_line_declines(
-    monkeypatch: pytest.MonkeyPatch, answer: str
-) -> None:
+def test_anything_but_the_exact_line_declines(monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
     faketty.install(monkeypatch, answer)
     with pytest.raises(CliError) as err:
         ask()
