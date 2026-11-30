@@ -435,7 +435,7 @@ def test_a_target_swapped_for_other_bytes_after_confirmation_is_stale_and_kept(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        apply, "pre_accept_hook", lambda _c, _i: applied_target.write_text("mine\n")
+        apply, "pre_accept_hook", lambda _c, _i: (applied_target.write_text("mine\n"), ())[1]
     )
     code, _, _ = undo(capsys)
     assert code == 20
@@ -460,7 +460,7 @@ def test_a_target_replaced_by_a_link_after_confirmation_is_stale_and_untouched(
         applied_target.unlink()
         applied_target.symlink_to(victim)
 
-    monkeypatch.setattr(apply, "pre_accept_hook", lambda _c, _i: swap())
+    monkeypatch.setattr(apply, "pre_accept_hook", lambda _c, _i: (swap(), ())[1])
     code, _, _ = undo(capsys)
     assert code == 20 and victim.read_text() == "precious\n"
     assert applied_target.is_symlink() and row(db)["state"] == "applied"

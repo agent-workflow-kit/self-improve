@@ -3,7 +3,8 @@
 Accept order step 13 on (docs/interface.md, Accept order and Apply recovery), for ``accept`` and
 ``undo`` alike (the undo command calls ``execute`` with its own plan):
 
-1. renew the lease, run the ``pre-accept`` hook (TODO(#40)), renew again;
+1. renew the lease, run the ``pre-accept`` hook (``accepthooks.py``; a veto or a hold ends
+   here with nothing written), renew again;
 2. ``audit.prepare``, insert the ``applies`` intent row (``audit_offset`` = the audit size), then
    ``attempted()``; a failed first append deletes the row and nothing is written;
 3. accept only: write the pre-image copy from the verified bytes, rename, re-read, hash;
@@ -13,7 +14,8 @@ Accept order step 13 on (docs/interface.md, Accept order and Apply recovery), fo
    weaker rename), check the swapped-out file is the verified original (exchange back and report
    ``stale`` when not), remove it, ``fsync`` the directory;
 5. one hash decision, ``decide``, shared with recovery; the outcome record, the state change (a
-   compare-and-set fenced on the lease) and the deletion of the intent row.
+   compare-and-set fenced on the lease) and the deletion of the intent row; then the
+   ``post-accept`` hook (live ends only: ``recover`` never fires a hook).
 
 Every syscall goes through ``gateway`` (a test injects a fault at any single step). Nothing here
 runs ``git``, ``patch`` or a shell. Recovery is wired into ``accept``, ``undo``, ``prune``,
@@ -55,6 +57,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import (
+    accepthooks,
     audit,
     gateway,
     leases,
@@ -728,17 +731,22 @@ class _Keepalive:
         self.lease = renewed
 
 
-# --- hooks (TODO(#40)) ------------------------------------------------------------------------
+# --- hooks (``accepthooks.py``) ---------------------------------------------------------------
 
 
-def pre_accept_hook(_c: ConfirmedPlan, _inv: Invocation) -> None:
-    """TODO(#40): the ``pre-accept`` hook (Accept order step 13): exit 11 vetoes, 13 holds; the
-    audit record and the write have not happened yet. TODO(#36): hook concurrency proofs."""
+def pre_accept_hook(c: ConfirmedPlan, _inv: Invocation) -> tuple[str, ...]:
+    """The ``pre-accept`` hook (Accept order step 13): exit 11 vetoes, 13 holds (both raise a
+    ``CliError``); the intent row, the audit record and the write have not happened yet. Returns
+    the hooks' ``decision_id`` values. Never called from recovery."""
+    return accepthooks.run_pre_accept(c, _Keepalive(c.db, c.lease))
 
 
-def post_accept_hook(_c: ConfirmedPlan, _inv: Invocation, _result: str) -> None:
-    """TODO(#40): the ``post-accept`` hook (best effort, at most once; never from recovery).
-    Accept order step 15 (forget the draft session) follows this call in ``apply_confirmed``."""
+def post_accept_hook(
+    c: ConfirmedPlan, _inv: Invocation, result: str, post_sha256: str | None
+) -> None:
+    """The ``post-accept`` hook: after the outcome record and the state change, best effort, at
+    most once; nothing it does changes the stored result. Never called from recovery."""
+    accepthooks.run_post_accept(c, result, post_sha256, _Keepalive(c.db, c.lease))
 
 
 # --- the outcome ------------------------------------------------------------------------------
@@ -870,10 +878,14 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
         raise CliError("refused.backup_corrupt")
     try:
         keep()
-        pre_accept_hook(c, inv)  # step 13
+        found = pre_accept_hook(c, inv) or ()  # step 13
         keep()
     except LeaseLost:
         raise CliError("refused.already_running") from None
+    # The command's own ids first, then the hooks' (no repeats, at most ``MAX_DECISION_IDS``).
+    decision_ids = list(c.decision_ids)
+    decision_ids.extend(i for i in found if i not in decision_ids)
+    decision_ids = decision_ids[: audit.MAX_DECISION_IDS]
     obj = proposals.to_object(p)
     pending = audit.prepare(
         audit.AuditContext(
@@ -892,7 +904,7 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
                 pre_sha256=d.identity.sha256,
                 post_sha256=hashlib.sha256(d.post).hexdigest(),
             ),
-            decision_ids=c.decision_ids,
+            decision_ids=tuple(decision_ids),
         )
     )
     parent_names, leaf = _split(d.plan.path)
@@ -949,10 +961,10 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
     if (
         after is not None
         and _entered_a_state(d.action, decided)
-        and not retention.log_entered(after, inv.actor, inv.decision_ids)
+        and not retention.log_entered(after, inv.actor, decision_ids)
     ):
         inv.note("warning: the log record could not be written")
-    post_accept_hook(c, inv, result)
+    post_accept_hook(c, inv, result, row.post_sha256 if decided == "written" else None)
     if d.action == "accept" and after is not None and _entered_a_state(d.action, decided):
         sessioncleanup.forget_after_state_entry(c.db, after)  # step 15; prune retries a failure
     return Outcome(decided, result, sequence.weaker, tuple(sequence.notes), after)

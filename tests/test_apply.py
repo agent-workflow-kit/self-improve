@@ -265,7 +265,7 @@ def test_a_lease_taken_over_stops_before_any_write(
 
 def _hook(monkeypatch: pytest.MonkeyPatch, action: Callable[[], object]) -> None:
     """Run ``action`` after the confirmation and the lease, before the write sequence."""
-    monkeypatch.setattr(apply, "pre_accept_hook", lambda _c, _i: action())
+    monkeypatch.setattr(apply, "pre_accept_hook", lambda _c, _i: (action(), ())[1])
 
 
 def test_an_edit_after_the_plan_is_stale_never_an_overwrite(

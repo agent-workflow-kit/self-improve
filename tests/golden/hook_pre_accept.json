@@ -1,0 +1,15 @@
+{
+  "action": "accept",
+  "event_id": "ev-aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "hook": "pre-accept",
+  "labels": [],
+  "object_id": "sp-aaaaaaaa",
+  "object_type": "proposal",
+  "plan_sha256": "P",
+  "proposal_id": "sp-aaaaaaaa",
+  "reads_third_party": false,
+  "tainted": false,
+  "target_path": "X",
+  "tier": "ordinary",
+  "tool": "self-improve"
+}
