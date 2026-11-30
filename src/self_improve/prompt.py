@@ -97,9 +97,10 @@ def substitute(template: str, values: Mapping[str, str]) -> str:
     return _PLACEHOLDER.sub(lambda m: values[m.group(1)], template)
 
 
-# Zero-width non-joiner, zero-width joiner and variation selector-16: they are part of
-# ordinary text (hearts, ZWJ emoji, keycaps, Persian) only between two visible characters.
-_JOINERS = frozenset({0x200C, 0x200D, 0xFE0F})
+# Zero-width non-joiner and joiner are part of ordinary text (ZWJ emoji, Persian) only between
+# two visible characters; variation selector-16 (hearts, keycaps) only after one.
+_JOINERS = frozenset({0x200C, 0x200D})
+_VS16 = 0xFE0F
 
 
 def _visible(ch: str) -> bool:
@@ -110,12 +111,17 @@ def _between_visible(text: str, offset: int) -> bool:
     return 0 < offset < len(text) - 1 and _visible(text[offset - 1]) and _visible(text[offset + 1])
 
 
+def _after_visible(text: str, offset: int) -> bool:
+    return offset > 0 and _visible(text[offset - 1])
+
+
 def check_instruction(text: str) -> str:
     """The reviewer's instruction as appended: text, non-empty, bounded, without NUL, lone
     surrogates, invisible text (categories Cc other than LF and tab, Cf, Co, Cs, Cn, Zl, Zp and
     the edit rules' invisible list: bidirectional controls, zero-width and tag characters,
-    variation selectors; U+200C, U+200D and U+FE0F are allowed only between two visible
-    characters) and CR (a line the reviewer sees must be the line the model gets)."""
+    variation selectors; U+200C and U+200D are allowed only between two visible characters,
+    U+FE0F only right after a visible character, also before whitespace or at the end) and CR (a line the reviewer sees must be the line the
+    model gets)."""
     if not isinstance(text, str) or not text.strip():
         raise PromptError("the reviewer's instruction is empty")
     if len(text) > INSTRUCTION_MAX_CHARS:
@@ -130,6 +136,8 @@ def check_instruction(text: str) -> str:
         if not edit.refused_char(char):
             continue
         if ord(char) in _JOINERS and _between_visible(text, offset):
+            continue
+        if ord(char) == _VS16 and _after_visible(text, offset):
             continue
         raise PromptError(
             f"the reviewer's instruction holds a control or invisible character: "

@@ -419,6 +419,9 @@ def test_instructions_with_invisible_text_are_refused(ch: str) -> None:
     "text",
     [
         "love \u2764\ufe0f!",  # heart with variation selector
+        "love \u2764\ufe0f you",  # followed by whitespace
+        "\u2764\ufe0f thanks",
+        "done \u2764\ufe0f",  # at the end
         "family \U0001f468\u200d\U0001f469\u200d\U0001f467 ok",  # ZWJ sequence
         "press 1\ufe0f\u20e3 now",  # keycap
         "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645",  # Persian ZWNJ
@@ -441,6 +444,9 @@ def test_joiners_between_visible_characters_are_allowed(text: str) -> None:
         "a\u200d\u00adb",
         "a\u200d\u202eb",
         "a\ufe0f\ufe0fb",
+        "\ufe0fabc",
+        " \ufe0f",
+        "a\ufe0f\ufe0f",
         "a\n\ufe0fb",
     ],
 )
