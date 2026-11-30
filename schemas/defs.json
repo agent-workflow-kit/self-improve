@@ -473,7 +473,7 @@
         "new"
       ],
       "additionalProperties": false,
-      "description": "One exact find/replace pair against the staged target text. old is non-empty; uniqueness and old != new are tool-enforced."
+      "description": "One exact find/replace pair against the staged target text. old is non-empty (the tool applies this as the edit rule: an empty old in a drafting artifact is invalid_edit old_not_found, not artifact_invalid); uniqueness and old != new are tool-enforced."
     },
     "candidate_snapshot": {
       "type": "object",

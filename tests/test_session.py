@@ -168,6 +168,7 @@ def test_a_done_run_reaches_the_artifact_step_and_the_session_is_kept(
     assert [s for s in steps(fake) if s not in ("version", "start_dry_run")] == [
         "start", "exec", "status"]  # fmt: skip
     (_, staged, got) = seam.seen[0]
+    assert got.artifact is not None
     assert got.csession_id == ID and got.run == 1 and got.run_token == staged.run_token
     assert got.artifact.path == "/fake/artifact/proposal.json" and got.cost_usd == 0.01
     assert row("csession_id, runs, state") == (ID, 1, "no_change")
@@ -632,11 +633,8 @@ STATUS_BREAKS = [
     {"current_run": 2},
     {"state": "working"},
     {"run": {"mode": "interactive"}},
-    {"run": {"report": {"implicit": True, "summary": None,
-                        "artifact": {"name": "result.md"}}}},
     {"run": {"report": None, "outcome": None, "end_reason": None, "state": "working",
              "exit_code": None}},
-    {"run": {"report": {"artifact": None}}},
     {"run": {"report": {"artifact": {"sha256": "1" * 64}}}},
     {"run": {"run": 2}},
     {"csession_id": "cs-bcdefghi"},
@@ -652,6 +650,52 @@ def test_a_done_run_whose_status_does_not_agree_is_never_read(
     assert status == 12 and doc["error"]["details"]["reason"] == "claude_session_error"
     assert seam.seen == []
     assert doc["proposals"][0]["state"] == "failed" and lease_count() == 0
+
+
+NO_ARTIFACT = [
+    (  # implicit: both reports name the artifact, the status says implicit
+        {"run": {"report": {"implicit": True, "summary": None, "artifact": {"name": "result.md"}}}},
+        {"report": {"artifact": {"name": "result.md"}}},
+    ),
+    (  # no artifact on either side
+        {"run": {"report": {"artifact": None}}},
+        {"report": {"artifact": None}},
+    ),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("status_change, exec_change", NO_ARTIFACT)
+def test_an_implicit_report_or_a_missing_artifact_reaches_the_step_as_no_artifact(
+    fake: FakeScript, seam: Seam, work: Path, capsys: pytest.CaptureFixture[str],
+    status_change: Any, exec_change: Any,
+) -> None:  # fmt: skip
+    fake.script("claude-session", "status", {"doc": status_change})
+    fake.script("claude-session", "exec", {"doc": exec_change})
+    propose(capsys, work)
+    (_, _, got) = seam.seen[0]
+    assert got.implicit is True
+    assert got.artifact is None
+
+
+ONE_SIDED = [
+    ("status", {"run": {"report": {"artifact": None}}}),
+    ("exec", {"report": {"artifact": None}}),
+    ("status", {"run": {"report": {"artifact": {"name": "other.json"}}}}),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("target, change", ONE_SIDED)
+def test_an_artifact_on_one_side_only_or_with_another_name_is_never_read(
+    fake: FakeScript, seam: Seam, work: Path, capsys: pytest.CaptureFixture[str],
+    target: str, change: Any,
+) -> None:  # fmt: skip
+    if target == "status":
+        fake.script("claude-session", "status", {"doc": change})
+    else:
+        fake.script("claude-session", "exec", {"doc": change})
+    status, doc, _ = propose(capsys, work)
+    assert status == 12 and doc["error"]["details"]["reason"] == "claude_session_error"
+    assert seam.seen == []
 
 
 @pytest.mark.parametrize("raw", ["", "nope", "{}"])
