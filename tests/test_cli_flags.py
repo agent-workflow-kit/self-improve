@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import signal
@@ -74,6 +75,18 @@ def stub_cron_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(cmd_cron, "install", stub)
     monkeypatch.setattr(cmd_cron, "uninstall", stub)
+
+
+@pytest.fixture(autouse=True)
+def stub_handlers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every handler is stubbed: these tests check parsing and flag placement only, so no
+    command's own tests (or a sibling's) ever need to edit this file."""
+
+    def stub(_inv: Invocation) -> int:
+        raise CliError("internal", "This command is not implemented yet (stubbed).")
+
+    stubbed = {c.name: dataclasses.replace(c, run=stub) for c in discover()}
+    monkeypatch.setattr(cli, "_commands", lambda: stubbed)
 
 
 def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
