@@ -1,0 +1,65 @@
+{
+  "checks": [
+    {
+      "name": "config",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "config_safety",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "state_dir",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "claude_session",
+      "ok": false,
+      "reason": "claude_session_missing"
+    },
+    {
+      "name": "session_audit",
+      "ok": false,
+      "reason": "session_audit_missing"
+    },
+    {
+      "name": "plugin",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "profile",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "skill_preflight",
+      "ok": true,
+      "reason": null
+    },
+    {
+      "name": "crontab",
+      "ok": false,
+      "reason": "crontab_unavailable"
+    },
+    {
+      "name": "env_file",
+      "ok": false,
+      "reason": "crontab_unavailable"
+    }
+  ],
+  "error": {
+    "code": "failed",
+    "message": "claude-session is not installed."
+  },
+  "ok": false,
+  "pinned": {
+    "claude_session": "0.45.2",
+    "session_audit": "0.30.0"
+  },
+  "unicode_version": "<unicode>",
+  "warnings": []
+}
