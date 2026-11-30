@@ -715,7 +715,8 @@ def test_dry_run_writes_nothing_without_a_state_dir(
 ) -> None:
     mixed(fake, work)
     code, doc, _ = cli(capsys, RETRO, "--all", "--dry-run")
-    assert code == 20
+    assert code == 0
+    assert [c["action"] for c in doc["candidates"]] == ["draft", "unresolved", "refused"]
     assert not (gateway.state_dir() / "state.db").exists()
     assert step.seen == []
 
