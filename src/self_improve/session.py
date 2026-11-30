@@ -504,7 +504,14 @@ def _sandbox_and_artifact(
     ):
         return None
     mine = outcome.report.artifact if outcome.report is not None else None
-    if mine is not None and report.artifact is not None and mine.sha256 != report.artifact.sha256:
+    theirs = report.artifact
+    if (mine is None) != (theirs is None):  # an artifact on one side only: fail closed
+        return None
+    if (
+        mine is not None
+        and theirs is not None
+        and (mine.sha256 != theirs.sha256 or mine.name != theirs.name)
+    ):
         return None
     if report.implicit or report.artifact is None:
         return None, True

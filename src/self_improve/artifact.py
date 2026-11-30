@@ -20,7 +20,8 @@ Artifact validation and Edit rules).
 The model's text is data: nothing from the artifact is ever put in argv, an environment, a
 message or a log line, and no path is read from it (the schema has no path key). Any unexpected
 exception while reading or validating becomes ``artifact_invalid`` (never exit 1); a signal
-(``BaseException``) is not caught. On success the artifact's content (``outcome``, ``rationale``,
+(``BaseException``) fails the row ``interrupted`` while the lease is held and is re-raised. On
+success the artifact's content (``outcome``, ``rationale``,
 ``replacements``) is stored in the proposal row and the session's frozen copy is not relied on
 afterwards. ``changed_lines``, ``changed_ratio`` and the warnings are not columns: ``show``
 derives them again from the stored pairs against the live target.
@@ -28,6 +29,7 @@ derives them again from the stored pairs against the live target.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import os
@@ -95,7 +97,11 @@ def _invalid() -> Failure:
 
 def read_frozen(frozen: csdocs.Artifact) -> bytes:
     """Steps 2 and 3. Returns the bytes of a regular file whose size and hash are the reported
-    ones; raises ``Failure("artifact_invalid")`` otherwise (a link, a missing or oversize file)."""
+    ones; raises ``Failure("artifact_invalid")`` otherwise (a link, a missing or oversize file).
+
+    Only the last component of the path is opened no-follow: the path comes from claude-session's
+    ``status``, not from the model, so its directories are not checked; the size and hash equal to
+    the report are the backstop."""
     if frozen.name != ARTIFACT_NAME or not 0 <= frozen.size <= MAX_ARTIFACT_BYTES:
         raise _invalid()
     try:
@@ -251,10 +257,11 @@ def apply_edit(prepared: Prepared, doc: Document) -> edit.EditResult:
 
 def target_unchanged(prepared: Prepared, staged: staging.Staged) -> bool:
     """Re-read the target through the no-follow walk of the safe open and compare the hash. A
-    target that is gone, no longer a regular file, a link or unreadable counts as changed.
+    target that is gone, no longer a regular file, a link, unreadable (or a context that cannot be
+    built) counts as changed.
     The content checks are skipped (``structural``): only the bytes matter here."""
-    ctx = resolve.build_context(prepared.cfg)
     try:
+        ctx = resolve.build_context(prepared.cfg)
         opened = targets.safe_open(
             prepared.resolved.path,
             max_bytes=ctx.max_bytes,
@@ -335,25 +342,48 @@ def artifact_step(prepared: Prepared, staged: staging.Staged, collected: Collect
     or ``stale``), then raise the failure's ``CliError`` for a failure. The lease is released by
     ``session.draft_step``."""
     try:
-        done = validate(prepared, staged, collected)
-    except Failure as failure:
-        found = failure
-    except Exception:  # noqa: BLE001  (never exit 1: an unreadable artifact is an invalid one)
-        found = _invalid()
-    else:
+        try:
+            done = validate(prepared, staged, collected)
+        except Failure as failure:
+            found = failure
+        except Exception:  # noqa: BLE001  (never exit 1: an unreadable artifact is an invalid one)
+            found = _invalid()
+        else:
+            with prepared.db.write() as tx:
+                proposals.transition(
+                    tx, prepared.row.id, done.event, lease=prepared.lease, fields=done.fields
+                )
+            return
+        costs: dict[str, Any] = {}
+        if collected.cost_usd is not None:
+            costs["cost_usd"] = collected.cost_usd
+        if collected.num_turns is not None:
+            costs["num_turns"] = collected.num_turns
+        with prepared.db.write() as tx:
+            if found.reason == "stale":
+                proposals.transition(
+                    tx, prepared.row.id, "draft_stale", lease=prepared.lease, fields=costs
+                )
+            else:
+                proposals.transition(
+                    tx, prepared.row.id, "draft_failed", lease=prepared.lease,
+                    reason=found.reason, fields=costs,
+                )  # fmt: skip
+    except BaseException as signal:
+        if not isinstance(signal, Exception):  # a signal or an interrupt: fail the row, re-raise
+            _fail_interrupted(prepared)
+        raise
+    raise _error(found)
+
+
+def _fail_interrupted(prepared: Prepared) -> None:
+    """The lease is still held: ``drafting`` becomes ``failed (interrupted)`` (a row that already
+    left ``drafting`` or a lost lease is left as it is). Never raises."""
+    with contextlib.suppress(Exception):
         with prepared.db.write() as tx:
             proposals.transition(
-                tx, prepared.row.id, done.event, lease=prepared.lease, fields=done.fields
+                tx, prepared.row.id, "draft_failed", lease=prepared.lease, reason="interrupted"
             )
-        return
-    with prepared.db.write() as tx:
-        if found.reason == "stale":
-            proposals.transition(tx, prepared.row.id, "draft_stale", lease=prepared.lease)
-        else:
-            proposals.transition(
-                tx, prepared.row.id, "draft_failed", lease=prepared.lease, reason=found.reason
-            )
-    raise _error(found)
 
 
 __all__ = [

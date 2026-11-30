@@ -653,19 +653,49 @@ def test_a_done_run_whose_status_does_not_agree_is_never_read(
 
 
 NO_ARTIFACT = [
-    {"run": {"report": {"implicit": True, "summary": None, "artifact": {"name": "result.md"}}}},
-    {"run": {"report": {"artifact": None}}},
+    (  # implicit: both reports name the artifact, the status says implicit
+        {"run": {"report": {"implicit": True, "summary": None, "artifact": {"name": "result.md"}}}},
+        {"report": {"artifact": {"name": "result.md"}}},
+    ),
+    (  # no artifact on either side
+        {"run": {"report": {"artifact": None}}},
+        {"report": {"artifact": None}},
+    ),
 ]  # fmt: skip
 
 
-@pytest.mark.parametrize("change", NO_ARTIFACT)
+@pytest.mark.parametrize("status_change, exec_change", NO_ARTIFACT)
 def test_an_implicit_report_or_a_missing_artifact_reaches_the_step_as_no_artifact(
-    fake: FakeScript, seam: Seam, work: Path, capsys: pytest.CaptureFixture[str], change: Any
-) -> None:
-    fake.script("claude-session", "status", {"doc": change})
+    fake: FakeScript, seam: Seam, work: Path, capsys: pytest.CaptureFixture[str],
+    status_change: Any, exec_change: Any,
+) -> None:  # fmt: skip
+    fake.script("claude-session", "status", {"doc": status_change})
+    fake.script("claude-session", "exec", {"doc": exec_change})
     propose(capsys, work)
     (_, _, got) = seam.seen[0]
-    assert got.implicit is True and (got.artifact is None or got.artifact.name == "result.md")
+    assert got.implicit is True
+    assert got.artifact is None
+
+
+ONE_SIDED = [
+    ("status", {"run": {"report": {"artifact": None}}}),
+    ("exec", {"report": {"artifact": None}}),
+    ("status", {"run": {"report": {"artifact": {"name": "other.json"}}}}),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("target, change", ONE_SIDED)
+def test_an_artifact_on_one_side_only_or_with_another_name_is_never_read(
+    fake: FakeScript, seam: Seam, work: Path, capsys: pytest.CaptureFixture[str],
+    target: str, change: Any,
+) -> None:  # fmt: skip
+    if target == "status":
+        fake.script("claude-session", "status", {"doc": change})
+    else:
+        fake.script("claude-session", "exec", {"doc": change})
+    status, doc, _ = propose(capsys, work)
+    assert status == 12 and doc["error"]["details"]["reason"] == "claude_session_error"
+    assert seam.seen == []
 
 
 @pytest.mark.parametrize("raw", ["", "nope", "{}"])

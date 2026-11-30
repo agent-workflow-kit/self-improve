@@ -211,16 +211,16 @@ def test_the_stored_copy_is_what_the_artifact_said_not_the_frozen_file(
 # --- step 1: no artifact ----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("implicit, art", [(False, None)])
-def test_an_implicit_report_or_a_missing_artifact_is_no_artifact(
+def test_a_missing_artifact_is_no_artifact(
     fake: FakeScript, work: Path, capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch, implicit: bool, art: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
     fake.script(
         "claude-session",
         "status",
-        {"doc": {"run": {"report": {"implicit": implicit, "artifact": art}}}},
+        {"doc": {"run": {"report": {"implicit": False, "artifact": None}}}},
     )
+    fake.script("claude-session", "exec", {"doc": {"report": {"artifact": None}}})
     code, doc, _ = draft(capsys, work)
     failed_with(code, doc, "no_artifact")
     assert steps(fake)[-1] == "forget"
@@ -235,6 +235,7 @@ def test_implicit_wins_over_a_present_artifact(
         "status",
         {"doc": {"run": {"report": {"implicit": True, "summary": None, "artifact": result}}}},
     )
+    fake.script("claude-session", "exec", {"doc": {"report": {"artifact": result}}})
     code, doc, _ = draft(capsys, work)
     failed_with(code, doc, "no_artifact")
 
@@ -537,7 +538,8 @@ RULE_CASES: dict[str, tuple[str, Callable[[Any], Any]]] = {
     "refused_char": (TEXT, pairs(("Body.", "x​"))),
     "line_ending": (TEXT, pairs(("Body.", "a\r\nb"))),
     "ratio": (MANY, pairs(*[(f"line{i:03d}\n", "") for i in range(10)])),
-    "diff_too_long": (MANY, pairs(("line001", "x\n" * 700))),
+    "diff_too_long": (MANY, pairs(("line001", "x\n" * 700))),  # (a) the pair and line precheck
+    "diff_too_long_hunk_line": (TEXT, pairs(("Body.", "x" * 2001))),  # (c) 2001 + LF bytes
     "contains_secret": (TEXT, pairs(("Body.", "key AKIAIOSFODNN7EXAMPLE here"))),
     "frontmatter_key": (TEXT, pairs(("Body.", "Body.\n---"))),
     "exec_or_import_line": (TEXT, pairs(("Body.", "Body.\n!ls"))),
@@ -557,6 +559,7 @@ def test_every_edit_rule_gives_invalid_edit_with_its_rule(
         "old_not_found_empty_old": "old_not_found",
         "old_not_unique_same_old_twice": "old_not_unique",
         "exec_or_import_line_at": "exec_or_import_line",
+        "diff_too_long_hunk_line": "diff_too_long",
     }.get(case, case)
     failed_with(code, doc, "invalid_edit", rule)
     assert doc["error"]["details"]["retryable"] is False
@@ -602,6 +605,45 @@ def test_the_diff_length_limit_comes_from_the_config(
     install(monkeypatch, Step(frozen))
     code, doc, _ = draft(capsys, work)
     failed_with(code, doc, "invalid_edit", "diff_too_long")
+
+
+def test_a_rendered_diff_over_the_limit_is_diff_too_long_not_the_precheck(
+    fake: FakeScript, frozen: Path, work: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch, isolated_environment: Path,
+) -> None:  # fmt: skip
+    """(b): the pairs pass the precheck (1 line each, max_lines 4) but the rendered diff is long."""
+    write_config(isolated_environment, "display:\n  max_lines: 4\n")
+    seen: list[str] = []
+    real = artifact.edit.apply_pairs
+
+    def spy_apply(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return real(*args, **kwargs)
+        except artifact.edit.InvalidEdit as exc:
+            seen.append(exc.detail)
+            raise
+
+    monkeypatch.setattr(artifact.edit, "apply_pairs", spy_apply)
+    install(monkeypatch, Step(frozen, pairs(("line001", "A"), ("line020", "B"))))
+    code, doc, _ = draft(capsys, work, MANY)
+    failed_with(code, doc, "invalid_edit", "diff_too_long")
+    assert seen == ["the rendered diff is over 4 lines"]
+
+
+def test_a_final_newline_failure_is_invalid_edit_with_its_rule(
+    fake: FakeScript, frozen: Path, work: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    """The rule is unreachable through real pairs (tests/test_edit.py covers the helper); the
+    step must still map it."""
+
+    def refuse(*_a: Any, **_k: Any) -> Any:
+        raise artifact.edit.InvalidEdit("final_newline", "x")
+
+    monkeypatch.setattr(artifact.edit, "apply_pairs", refuse)
+    install(monkeypatch, Step(frozen))
+    code, doc, _ = draft(capsys, work)
+    failed_with(code, doc, "invalid_edit", "final_newline")
 
 
 def test_the_pair_count_cap_comes_from_the_config(
@@ -800,3 +842,97 @@ def test_without_a_readable_frozen_file_the_default_step_fails_closed(
     code, doc, _ = draft(capsys, work)  # the fake reports /fake/artifact/proposal.json: absent
     failed_with(code, doc, "artifact_invalid")
     assert steps(fake)[-1] == "forget"
+
+
+# --- review round 1: costs, stale context, signals ---------------------------------------------
+
+
+def test_a_failed_and_a_stale_row_keep_the_cost_and_turns_of_the_run(
+    fake: FakeScript, frozen: Path, work: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    install(monkeypatch, Step(frozen, pairs(("zzz", "b"))))
+    code, doc, _ = draft(capsys, work)
+    failed_with(code, doc, "invalid_edit", "old_not_found")
+    assert stored("cost_usd, num_turns") == (0.01, 3)
+
+
+def test_a_stale_row_keeps_the_cost_and_turns_of_the_run(
+    fake: FakeScript, frozen: Path, work: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    install(
+        monkeypatch, Step(frozen, before=lambda p: Path(p.resolved.path).write_text(TEXT + "x\n"))
+    )
+    code, doc, _ = draft(capsys, work)
+    stale_ok(code, doc)
+    assert stored("cost_usd, num_turns") == (0.01, 3)
+
+
+def test_a_context_that_cannot_be_built_at_step_8_counts_as_stale(
+    fake: FakeScript, frozen: Path, work: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    def broken(_prepared: Any) -> None:
+        def boom(*_a: Any, **_k: Any) -> Any:
+            raise OSError("no context")
+
+        monkeypatch.setattr(artifact.resolve, "build_context", boom)
+
+    install(monkeypatch, Step(frozen, before=broken))
+    code, doc, _ = draft(capsys, work)
+    stale_ok(code, doc)
+
+
+def test_a_signal_during_the_edit_rules_fails_the_row_interrupted_and_is_reraised(
+    fake: FakeScript, frozen: Path, work: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    from self_improve.sigexit import SignalExit
+
+    def term(*_a: Any, **_k: Any) -> Any:
+        raise SignalExit(143)
+
+    monkeypatch.setattr(artifact.edit, "apply_pairs", term)
+    install(monkeypatch, Step(frozen))
+    path = skill(work, "demo", TEXT)
+    code = main(["propose", RETRO, "--candidate", "c1", "--target", str(path)])
+    assert code == 143
+    assert stored("state, reason") == ("failed", "interrupted")
+    assert lease_count() == 0 and slots() == 1
+
+
+def test_a_keyboard_interrupt_while_reading_fails_the_row_interrupted_and_is_reraised(
+    fake: FakeScript, frozen: Path, work: Path, capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    def stop(*_a: Any, **_k: Any) -> Any:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(artifact, "read_frozen", stop)
+    install(monkeypatch, Step(frozen))
+    path = skill(work, "demo", TEXT)
+    code = main(["propose", RETRO, "--candidate", "c1", "--target", str(path)])
+    assert code == 130
+    assert stored("state, reason") == ("failed", "interrupted")
+    assert lease_count() == 0 and slots() == 1
+
+
+def test_the_json_depth_limit_is_eight_and_is_what_the_parser_gets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Any deeper document is also schema-invalid, so the limit is only visible at the parser."""
+    seen: list[int] = []
+    real = parse.load_strict_json
+
+    def spy_load(text: str, *, max_depth: int) -> Any:
+        seen.append(max_depth)
+        return real(text, max_depth=max_depth)
+
+    monkeypatch.setattr(parse, "load_strict_json", spy_load)
+    with pytest.raises(artifact.Failure):
+        artifact.parse_document(b"[" * 9 + b"]" * 9)
+    assert seen == [8] and artifact.MAX_JSON_DEPTH == 8
+    assert real("[" * 8 + "]" * 8, max_depth=8) is not None
+    with pytest.raises(parse.ParseError):
+        real("[" * 9 + "]" * 9, max_depth=8)
