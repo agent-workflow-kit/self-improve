@@ -5,12 +5,15 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from self_improve import gateway
 
+from . import execguard
 from .conftest import REAL_HOME_ENV
 from .execguard import RealExecRefused
 
@@ -112,3 +115,80 @@ def test_the_interpreter_and_the_fakes_are_allowed(fakebin: Path) -> None:
     assert subprocess.run([sys.executable, "-c", "pass"], check=False).returncode == 0
     r = gateway.run([str(fakebin / "claude-session"), "--version"], timeout=20)
     assert r.returncode == 0
+
+
+# --- the sh syntax check is allowed through every wrapper, and only that argv ---------------
+
+SH_N = ["/bin/sh", "-n"]
+REFUSED_SH = [
+    ["/bin/sh", "-c", "true"],
+    ["/bin/sh"],
+    ["/bin/sh", "-n", "x"],
+    ["/bin/sh", "-n", "-c", "true"],
+    ["sh", "-n"],
+]
+OS_V_FORMS = ("execv", "execve", "execvp", "execvpe", "spawnv", "spawnve", "spawnvp", "spawnvpe")
+OS_L_FORMS = ("execl", "execle", "execlp", "execlpe", "spawnl", "spawnle", "spawnlp", "spawnlpe")
+OS_SPAWN_FORMS = ("posix_spawn", "posix_spawnp")
+
+
+def _call_os_form(fn: Callable[..., Any], name: str, path: str, argv: list[str]) -> Any:
+    """Call the os-level exec/spawn function ``name`` the way its signature wants."""
+    env: dict[str, str] = {}
+    lead: tuple[Any, ...] = (os.P_WAIT,) if name.startswith("spawn") else ()
+    if name in OS_SPAWN_FORMS:
+        return fn(path, argv, env)
+    if name in OS_V_FORMS:
+        extra = (env,) if name.endswith(("ve", "vpe")) else ()
+        return fn(*lead, path, argv, *extra)
+    extra = (env,) if name.endswith(("le", "lpe")) else ()
+    return fn(*lead, path, *argv, *extra)
+
+
+@pytest.mark.parametrize("name", [*OS_V_FORMS, *OS_L_FORMS, *OS_SPAWN_FORMS])
+def test_only_the_exact_sh_n_argv_passes_every_os_wrapper(name: str) -> None:
+    reached: list[str] = []
+    guarded = execguard.wrap(name, lambda *a, **k: reached.append(name) or 0)
+    _call_os_form(guarded, name, "/bin/sh", SH_N)
+    assert reached == [name]
+    for argv in REFUSED_SH:
+        with pytest.raises(RealExecRefused):
+            _call_os_form(guarded, name, "/bin/sh", argv)
+    with pytest.raises(RealExecRefused):
+        _call_os_form(guarded, name, "/usr/bin/crontab", ["crontab", "-l"])
+    with pytest.raises(RealExecRefused):  # right argv, wrong program
+        _call_os_form(guarded, name, "/usr/bin/env", SH_N)
+    assert reached == [name]
+
+
+@pytest.mark.parametrize("name", OS_SPAWN_FORMS)
+def test_posix_spawn_runs_the_sh_syntax_check_for_real(name: str) -> None:
+    actions = [(os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0)]
+    pid = getattr(os, name)("/bin/sh", SH_N, {}, file_actions=actions)
+    assert os.waitpid(pid, 0)[1] == 0
+
+
+@pytest.mark.parametrize("argv", REFUSED_SH)
+def test_popen_refuses_every_other_sh_argv(argv: list[str]) -> None:
+    with pytest.raises(RealExecRefused):
+        subprocess.run(argv, input=b"", check=False)
+    with pytest.raises(RealExecRefused):
+        subprocess.run(["/bin/sh", "-n"], executable="/usr/bin/env", input=b"", check=False)
+
+
+def test_popen_allows_sh_n_and_refuses_a_crontab_by_absolute_path() -> None:
+    assert subprocess.run(SH_N, input=b"true\n", check=False).returncode == 0
+    with pytest.raises(RealExecRefused):
+        subprocess.run(["/usr/bin/crontab", "-l"], check=False)
+
+
+@pytest.mark.parametrize("posix_spawn", [True, False])
+def test_the_cron_sh_n_helper_works_on_either_subprocess_spawn_path(
+    monkeypatch: pytest.MonkeyPatch, posix_spawn: bool
+) -> None:
+    from .test_cron import sh_n
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "_USE_POSIX_SPAWN", posix_spawn)
+        assert sh_n("exec true\n") == 0
+        assert sh_n("if then\n") != 0

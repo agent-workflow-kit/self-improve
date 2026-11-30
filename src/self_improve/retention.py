@@ -53,6 +53,8 @@ class Report:
     expired: list[str] = field(default_factory=list)
     """Ids moved to ``rejected`` (``expired``) by this run (not part of the output)."""
     log_failed: bool = False
+    notes: list[str] = field(default_factory=list)
+    """Lines for standard error (not part of the output document)."""
 
 
 @dataclass(frozen=True)
@@ -109,7 +111,7 @@ def count_removable(db: Store, windows: Windows) -> Report:
     )
     report.removed.proposals = len(ids)
     # TODO(#35): pre-images past retention.backups. TODO(#28): finished draft sessions and frozen
-    # artifacts. TODO(#34): temp files recorded in intent rows and apply recovery.
+    # artifacts.
     return report
 
 
@@ -133,8 +135,15 @@ def run(db: Store, windows: Windows, actor: Actor | None, *, decision_ids: list[
         if not _renew(db, lease, report):
             return report
         when = gateway.now()
-        # TODO(#34, #26, #32): recovery of expired applies rows and drafting or edit leases runs
-        # here first and fills ``recoveries``.
+        # Apply recovery first (local import: ``apply`` uses this module's log helper).
+        # TODO(#26, #32): recovery of drafting and edit leases runs here too.
+        from . import apply, statedir
+
+        recovery = apply.recover(db, statedir.StateDir(db.path.parent))
+        report.recoveries.extend(recovery.recovered)
+        report.removed.temp_files += recovery.temp_files
+        report.warnings.extend(recovery.warnings)
+        report.notes.extend(recovery.notes)
         report.expired = proposals.expire_open(db, open_seconds=windows.open, now=when)
         # TODO(#28, #40): forget the draft sessions of the expired rows and fire their hooks.
         ids = proposals.removable_ids(
@@ -149,7 +158,7 @@ def run(db: Store, windows: Windows, actor: Actor | None, *, decision_ids: list[
         if not _renew(db, lease, report):
             return report
         _prune_slots(db, when)
-        # TODO(#35): pre-images; TODO(#28): sessions and artifacts; TODO(#34): temp files.
+        # TODO(#35): pre-images; TODO(#28): sessions and artifacts.
         if not _renew(db, lease, report):
             return report
         report.log_failed = not _log_run(db, report, actor, decision_ids)
