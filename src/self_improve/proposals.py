@@ -1074,6 +1074,11 @@ def _well_formed(column: str) -> str:
     return f"({column} GLOB '{_TS_GLOB}' AND datetime({head}) = replace({head}, 'T', ' '))"
 
 
+def well_formed(column: str) -> str:
+    """``_well_formed`` for the other modules that compare a stored timestamp with a cutoff."""
+    return _well_formed(column)
+
+
 def retention_cutoffs(
     *, proposals_seconds: int, backups_seconds: int, open_seconds: int, now: datetime
 ) -> tuple[str, str, str]:

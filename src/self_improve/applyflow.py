@@ -3,7 +3,7 @@
 This module runs the checks, builds the plan, shows it, asks for the confirmation and takes the
 proposal's lease and the target's lock; then it hands a ``ConfirmedPlan`` to the executor the
 command passes in. The write sequence, the pre-image copy, the audit records and the recovery
-belong to that executor (``apply.execute`` for ``accept``; TODO(#35) for ``undo``).
+belong to that executor (``apply.execute`` for both ``accept`` and ``undo``).
 
 Everything is derived again from the stored proposal and the live file (never from the stored
 plan hash, tier or any text a model wrote), and every check fails closed:
@@ -29,6 +29,7 @@ from typing import Any
 
 from . import (
     apply,
+    audit,
     config,
     confirm,
     edit,
@@ -121,8 +122,7 @@ class Derived:
 
 @dataclass(frozen=True)
 class ConfirmedPlan:
-    """The hand-off to the write sequence (``apply.execute`` for ``accept``; TODO(#35) for
-    ``undo``).
+    """The hand-off to the write sequence (``apply.execute`` for ``accept`` and ``undo``).
 
     The human (or ``--yes --expect-plan``) confirmed exactly ``derived.plan_sha256``; step 12
     re-ran steps 4 to 6 under the held lease and found the same plan and the same review. The
@@ -535,7 +535,6 @@ def derive(
         )
     else:
         if current.sha256 != post_sha:  # step 5
-            # TODO(#35): name a later applied proposal on the same path in details.proposal_id.
             raise _stale(action)
         backup = _read_backup(state, p.id, pre_sha)  # step 6
         pre_bytes, post_bytes = opened.data, backup  # the write replaces the current bytes
@@ -654,6 +653,25 @@ def _record(
         inv.note("warning: the log record could not be written")
 
 
+def _name_later(conn: sqlite3.Connection, p: Proposal, error: CliError) -> CliError:
+    """``target_changed`` names the latest applied proposal on the same path that was applied after
+    ``p`` (``details.proposal_id``), when one exists: undo that one first. Anything else is
+    returned as it is."""
+    if error.details.get("reason") != "target_changed":
+        return error
+    applied_at = p.data["applied_at"]
+    if p.target_path is None or not isinstance(applied_at, str):
+        return error
+    found = conn.execute(
+        "SELECT id FROM proposals WHERE target_path = ? AND state = 'applied' AND id <> ?"
+        " AND applied_at > ? ORDER BY applied_at DESC, id DESC LIMIT 1",
+        (p.target_path, p.id, applied_at),
+    ).fetchone()
+    if found is None or audit.PROPOSAL_ID_RE.match(found[0]) is None:
+        return error
+    return CliError("refused.target_changed", proposal_id=found[0])
+
+
 def _attempt(
     db: store.Store,
     p: Proposal,
@@ -666,7 +684,9 @@ def _attempt(
         return make()
     except StepFailure as failure:
         _record(db, p, failure, inv, lease)
-        raise failure.error from None
+        with db.read() as conn:
+            named = _name_later(conn, p, failure.error)
+        raise named from None
 
 
 # --- the command -----------------------------------------------------------------------------
@@ -702,7 +722,7 @@ def run(inv: Invocation, action: str, execute: Executor) -> int:
             try:
                 derived = derive(action, p, cfg, ctx, state, budget)
             except StepFailure as failure:  # steps 4 to 6 change no state under --dry-run
-                raise failure.error from None
+                raise _name_later(conn, p, failure.error) from None
         if inv.json:
             inv.emit(derived.document(cfg))
         else:

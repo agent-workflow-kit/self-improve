@@ -1,7 +1,7 @@
 """The write sequence and its crash recovery: the only module that writes a user file.
 
 Accept order step 13 on (docs/interface.md, Accept order and Apply recovery), for ``accept`` and
-``undo`` alike (the undo command, TODO(#35), calls ``execute`` with its own plan):
+``undo`` alike (the undo command calls ``execute`` with its own plan):
 
 1. renew the lease, run the ``pre-accept`` hook (TODO(#40)), renew again;
 2. ``audit.prepare``, insert the ``applies`` intent row (``audit_offset`` = the audit size), then
@@ -454,9 +454,10 @@ def store_pre_image(state: statedir.StateDir, proposal_id: str, data: bytes) -> 
                 gateway.close_fd(fd)
 
 
-def remove_pre_image(state: statedir.StateDir, proposal_id: str) -> None:
+def remove_pre_image(state: statedir.StateDir, proposal_id: str) -> bool:
     """Delete every entry of ``backups/<id>`` (``pre`` and a partial ``.tmp-*`` copy a kill left)
-    and the directory (best effort; the copy is a retention matter, never a reason to fail)."""
+    and the directory (best effort; the copy is a retention matter, never a reason to fail).
+    Returns True when the directory itself is gone afterwards by this call."""
     root = backups = folder = -1
     try:
         root = gateway.open_sync_dir_path(str(state.root))
@@ -469,9 +470,9 @@ def remove_pre_image(state: statedir.StateDir, proposal_id: str) -> None:
                 continue
         gateway.close_fd(folder)
         folder = -1
-        gateway.rmdir_at(backups, proposal_id)
+        return gateway.rmdir_at(backups, proposal_id)
     except OSError:
-        pass
+        return False
     finally:
         for fd in (folder, backups, root):
             if fd >= 0:
@@ -766,8 +767,11 @@ def _commit_outcome(
 
 def _drop_failed_pre_image(state: statedir.StateDir, row: Intent, decided: Decision) -> None:
     """Pre-image copy per the table: accept ``unchanged`` removes it (``stale`` keeps it: it may
-    be the only copy of the original). TODO(#35): the undo column and retention."""
-    if row.action == "accept" and decided == "unchanged":
+    be the only copy of the original); undo ``written`` removes it (the proposal is ``undone``);
+    an undo that did not write keeps it, the proposal stays ``applied`` and can be retried.
+    Called after the state change is committed, so a crash in between leaves a copy that the next
+    ``prune`` removes (an ``undone`` proposal keeps none)."""
+    if (row.action, decided) in (("accept", "unchanged"), ("undo", "written")):
         remove_pre_image(state, row.proposal_id)
 
 
@@ -781,7 +785,7 @@ class Outcome:
 
 
 def execute(c: ConfirmedPlan, inv: Invocation) -> int:
-    """Accept order step 13 on, for an accept (``apply`` of an undo plan is TODO(#35))."""
+    """Accept order step 13 on, for an accept or an undo plan."""
     outcome = apply_confirmed(c, inv)
     if outcome.decided == "unchanged":
         raise CliError("failed.write_failed")
@@ -843,6 +847,10 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
         keep()
     except LeaseLost:
         raise CliError("refused.already_running") from None
+    if d.action == "undo" and hashlib.sha256(d.post).hexdigest() != p.data["pre_sha256"]:
+        # The held bytes are the stored pre-image (step 6, again at step 12): nothing else is
+        # ever written by an undo.
+        raise CliError("refused.backup_corrupt")
     obj = proposals.to_object(p)
     pending = audit.prepare(
         audit.AuditContext(
@@ -1048,8 +1056,7 @@ def _recover_one(
         except CliError:
             report.stuck += 1
             return
-        if row.action == "accept" and decided == "unchanged":
-            remove_pre_image(state, row.proposal_id)
+        _drop_failed_pre_image(state, row, decided)
         if after is not None:
             retention.log_entered(after, None, [])
         report.recovered.append(  # settled: from here on the row is never counted stuck

@@ -8,7 +8,8 @@ A prune run, in order: take the ``prune`` lease; ``retention.open`` expiry (``re
 ``expired``); delete the closed rows past their window in one transaction, re-checking each row
 inside that transaction (a row that got a live lease, an ``applies`` row or a new state since
 ``removable_ids`` read it is kept); delete ``draft_slots`` rows older than 2 days; log the counts.
-The log files and the audit file are never touched, and no file is removed here.
+The log files and the audit file are never touched; the only files removed are the pre-image
+folders (``preimages``).
 """
 
 from __future__ import annotations
@@ -110,8 +111,18 @@ def count_removable(db: Store, windows: Windows) -> Report:
         now=when,
     )
     report.removed.proposals = len(ids)
-    # TODO(#35): pre-images past retention.backups. TODO(#28): finished draft sessions and frozen
-    # artifacts.
+    from . import preimages, statedir
+
+    report.removed.backups = len(
+        preimages.removable_ids(
+            db,
+            statedir.StateDir(db.path.parent),
+            backups_seconds=windows.backups,
+            now=when,
+            deleting=set(ids),
+        )
+    )
+    # TODO(#28): finished draft sessions and frozen artifacts.
     return report
 
 
@@ -158,13 +169,24 @@ def run(db: Store, windows: Windows, actor: Actor | None, *, decision_ids: list[
         if not _renew(db, lease, report):
             return report
         _prune_slots(db, when)
-        # TODO(#35): pre-images; TODO(#28): sessions and artifacts.
+        _prune_pre_images(db, windows, when, report)
+        # TODO(#28): sessions and artifacts.
         if not _renew(db, lease, report):
             return report
         report.log_failed = not _log_run(db, report, actor, decision_ids)
     finally:
         leases.release(db, lease)
     return report
+
+
+def _prune_pre_images(db: Store, windows: Windows, when: datetime, report: Report) -> None:
+    """Remove the pre-image folders past their retention (after the rows are deleted, so a
+    deleted ``stale`` row's copy goes with it)."""
+    from . import preimages, statedir
+
+    state = statedir.StateDir(db.path.parent)
+    ids = preimages.removable_ids(db, state, backups_seconds=windows.backups, now=when)
+    report.removed.backups = preimages.remove(state, ids)
 
 
 def _renew(db: Store, lease: leases.Lease, report: Report) -> bool:
