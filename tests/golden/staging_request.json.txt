@@ -1,0 +1,32 @@
+{
+  "context": [
+    {
+      "name": "context-1.md",
+      "sha256": "1ee232df47462fa4a561adbe24ea4a0b67b6d79f9b5f6e15cb8a7ba80f2de117"
+    },
+    {
+      "name": "context-2",
+      "sha256": "1ee232df47462fa4a561adbe24ea4a0b67b6d79f9b5f6e15cb8a7ba80f2de117"
+    },
+    {
+      "name": "context-3.gz",
+      "sha256": "594e519ae499312b29433b7dd8a97ff068defcba9755b6d5d00e84c524d67b06"
+    }
+  ],
+  "limits": {
+    "max_changed_lines": 6,
+    "max_changed_ratio": 0.3,
+    "max_diff_lines": 600,
+    "max_pairs": 20,
+    "new_text_max_bytes": 65536,
+    "target_max_bytes": 262144
+  },
+  "proposal_id": "sp-abcd2345",
+  "revision": 1,
+  "risk": "medium",
+  "run": 1,
+  "run_token": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+  "target_class": "skill",
+  "target_name": "target.md",
+  "target_sha256": "93ab7562ce4913786258f2e126cf7f4058bb71a3071cf84e9b3121ffdd4e053d"
+}
