@@ -433,7 +433,10 @@ def _check_crontab(ctx: Context) -> Result:
 
 @check("env_file")
 def _check_env_file(ctx: Context) -> Result:
-    info = _installed_block(ctx)
+    try:
+        info = _installed_block(ctx)
+    except BlockUnreadable:
+        return failed("env_file", "block_unreadable", "The installed block is not in the tool's format.")
     if info is None or info.env_file is None:
         return passed("env_file")
     problem = envfile.problem(info.env_file)
