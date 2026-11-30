@@ -902,3 +902,39 @@ def test_v1_database_with_a_row_migrates_to_the_real_latest_version(state_root: 
             assert s.conn.execute("SELECT again FROM proposals").fetchone()[0] == 0
             assert s.conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 1
             assert s.conn.execute("SELECT value FROM meta").fetchone()[0] == "2"
+
+
+# --- concurrent first run ---------------------------------------------------------------------
+
+FIRST_RUN_ROUNDS = 20
+FIRST_RUN_OPENERS = 3
+
+
+def test_concurrent_first_run_open_never_fails(state_root: Path) -> None:
+    """Several callers opening a brand-new store at the same instant all succeed."""
+    import threading
+
+    state = statedir.ensure_state_dir()
+    failures: list[str] = []
+
+    def opener(barrier: threading.Barrier, round_number: int) -> None:
+        barrier.wait(timeout=10)
+        try:
+            with store.open_store(state=state):
+                pass
+        except BaseException as exc:  # noqa: BLE001 - collected and asserted below
+            failures.append(f"round {round_number}: {type(exc).__name__}: {exc}")
+
+    for round_number in range(FIRST_RUN_ROUNDS):
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{state.db_path}{suffix}").unlink(missing_ok=True)
+        barrier = threading.Barrier(FIRST_RUN_OPENERS)
+        threads = [
+            threading.Thread(target=opener, args=(barrier, round_number))
+            for _ in range(FIRST_RUN_OPENERS)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+    assert failures == []
