@@ -6,8 +6,10 @@ the test opens (the commands under test only ever open it read-only).
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import random
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,10 +17,11 @@ from typing import Any
 
 import pytest
 
-from self_improve import cli, gateway, listing, proposals, store
+from self_improve import cli, gateway, listing, proposals, render, showview, store
 from tests.fakes import FakeScript
 from tests.golden import Golden
 from tests.schemacheck import assert_valid
+from tests.schemacheck import errors as schema_errors
 
 NOW = datetime(2026, 6, 10, 12, 0, tzinfo=UTC)
 T0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
@@ -448,7 +451,7 @@ def test_trust_key_changed_warning(
 
 
 def test_prefix_resolution(capsys: pytest.CaptureFixture[str], db: store.Store) -> None:
-    put(db, "sp-abcdefgh", "ready")
+    put(db, "sp-abcdefgh", "ready", **STATES_WITH_ROW["ready"])
     for ref in ("sp-abcd", "sp-abcdefg", "sp-abcdefgh"):
         assert shown(capsys, ref)[0] == 0
     assert shown(capsys, "sp-abcx")[0] == 10
@@ -528,3 +531,361 @@ def test_show_does_not_modify_the_database(
     assert shown(capsys, "sp-aaaaaaaa")[0] == 0
     assert db.path.read_bytes() == before
     assert proposals.get(db.conn, "sp-aaaaaaaa") is not None
+
+
+# --- item 1: the whole stored row is held to the schema ------------------------------------------
+
+BAD = "bogus-secret"
+RECORD = {"rule": "ssh_dir", "plugin": None, "version": None, "source": None}
+TAMPER_MATRIX: list[tuple[str, dict[str, Any]]] = [
+    ("ready", {"target_path": "relative-" + BAD}),
+    ("ready", {"target_path": "/w/a\x00" + BAD + ".md"}),
+    ("ready", {"target_path": ""}),
+    ("ready", {"target_path": "/" + "a" * 4096}),
+    ("ready", {"cost_usd": -1.0}),
+    ("ready", {"cost_usd": BAD}),
+    ("ready", {"num_turns": -1}),
+    ("ready", {"num_turns": BAD}),
+    ("ready", {"target_size": -1}),
+    ("ready", {"target_size": BAD}),
+    ("ready", {"target_size": 2**33}),
+    ("ready", {"reason": "user"}),
+    ("ready", {"source": BAD}),
+    ("ready", {"runs": 1001}),
+    ("ready", {"csession_id": BAD}),
+    ("ready", {"outcome": None}),
+    ("ready", {"plan_sha256": None}),
+    ("ready", {"post_sha256": None}),
+    ("ready", {"refusal": json.dumps(RECORD)}),
+    ("ready", {"finished_at": T0}),
+    ("ready", {"updated_at": BAD}),
+    ("ready", {"labels": '["a=1","a=1"]'}),
+    ("ready", {"last_revision_error": json.dumps({"reason": BAD, "run": 2, "at": "x"})}),
+    ("ready", {"last_revision_error": "[]"}),
+    ("ready", {"last_revision_error": json.dumps({"reason": "user", "run": 2,
+                                                  "at": store.format_ts(T0)})}),
+    ("ready", {"last_revision_error": json.dumps({"reason": "session_failed", "run": 1,
+                                                  "at": store.format_ts(T0)})}),
+    ("refused", {"refusal": json.dumps(dict(RECORD, rule="Bad " + BAD))}),
+    ("refused", {"refusal": json.dumps({"rule": "ssh_dir"})}),
+    ("refused", {"refusal": "[]"}),
+    ("refused", {"refusal": None}),
+    ("refused", {"reason": "user"}),
+    ("refused", {"reason": None}),
+    ("refused", {"finished_at": None}),
+    ("failed", {"reason": "user"}),
+    ("failed", {"reason": None}),
+    ("rejected", {"reason": "invalid_edit"}),
+    ("applied", {"applied_at": None}),
+    ("applied", {"post_sha256": None}),
+    ("applied", {"target_sha256": None}),
+    ("applied", {"reason": "user"}),
+    ("undone", {"undone_at": None}),
+    ("undone", {"finished_at": None}),
+    ("unresolved", {"plan_sha256": "c" * 64}),
+    ("unresolved", {"outcome": "edit"}),
+    ("unresolved", {"revision": 1}),
+    ("unresolved", {"runs": 1}),
+    ("unresolved", {"replacements": json.dumps(PAIRS)}),
+    ("unresolved", {"target_path": "/w/a.md", "tier": "ordinary"}),
+    ("unresolved", {"tier": "ordinary"}),
+    ("no_change", {"outcome": "edit"}),
+    ("no_change", {"rationale": None}),
+    ("no_change", {"replacements": json.dumps(PAIRS)}),
+    ("stale", {"plan_sha256": "c" * 64}),
+    ("drafting", {"last_revision_error": json.dumps({"reason": "session_failed", "run": 2,
+                                                     "at": store.format_ts(T0)})}),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("state", "tamper"), TAMPER_MATRIX, ids=[f"{i}-{s}" for i, (s, _) in enumerate(TAMPER_MATRIX)]
+)
+def test_show_holds_every_stored_value_to_the_schema(
+    capsys: pytest.CaptureFixture[str], db: store.Store, state: str, tamper: dict[str, Any]
+) -> None:
+    put(db, "sp-aaaaaaaa", state, **{**STATES_WITH_ROW[state], **tamper})
+    for argv in (["show", "sp-aaaaaaaa"], ["--json", "show", "--diff", "sp-aaaaaaaa"]):
+        code, out, err = run(capsys, *argv)
+        assert code == 12, (argv, out, err)
+        assert BAD not in out + err
+
+
+def test_non_finite_numbers_are_corrupt() -> None:
+    base = json.loads((Path(__file__).parent / "golden" / "show" / "ready.json").read_text())
+    for key in ("cost_usd", "changed_ratio"):
+        for value in (float("inf"), float("nan")):
+            obj = dict(base, **{key: value})
+            with pytest.raises(Exception, match="unrecognized"):
+                showview._check_object(obj)  # pyright: ignore[reportPrivateUsage]
+
+
+HOSTILE_VALUES: list[Any] = [
+    None, True, False, -1, 0, 1, 2, 3.0, 1.5, 2**33, "", " ", "x", "x\n", "a" * 5000, "\x00",
+    [], {}, ["a"], [None], {"a": 1},
+]  # fmt: skip
+
+
+def _paths(doc: Any, prefix: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    """Every path to a value, two levels deep (a field, and a member of an object or list)."""
+    out: list[tuple[Any, ...]] = []
+    if isinstance(doc, dict):
+        for k, v in doc.items():
+            out.append((*prefix, k))
+            if len(prefix) < 1:
+                out += _paths(v, (*prefix, k))
+    elif isinstance(doc, list) and doc:
+        out.append((*prefix, 0))
+        if len(prefix) < 1:
+            out += _paths(doc[0], (*prefix, 0))
+    return out
+
+
+def _mutate(doc: Any, path: tuple[Any, ...], value: Any, delete: bool = False) -> Any:
+    out = copy.deepcopy(doc)
+    node = out
+    for step in path[:-1]:
+        node = node[step]
+    if delete:
+        del node[path[-1]]
+    else:
+        node[path[-1]] = value
+    return out
+
+
+def _agree(obj: Any, schema: str, check: Any) -> None:
+    valid = schema_errors(obj, schema) == []
+    try:
+        check(obj)
+        accepted = True
+    except Exception as exc:  # the corrupt-store error is the only expected refusal
+        assert "unrecognized" in str(exc), exc
+        accepted = False
+    assert accepted == valid, (schema, obj, schema_errors(obj, schema)[:3])
+
+
+def _golden_json(name: str) -> Any:
+    return json.loads((Path(__file__).parent / "golden" / name).read_text())
+
+
+def test_differential_proposal_check_matches_the_schema() -> None:
+    check = showview._check_object  # pyright: ignore[reportPrivateUsage]
+    schema = "defs.json#/$defs/proposal"
+    bases = {s: _golden_json(f"show/{s}.json") for s in STATES_WITH_ROW}
+    for base in bases.values():
+        _agree(base, schema, check)
+    for base in bases.values():
+        for other in STATES_WITH_ROW:  # every state over every other state's fields
+            _agree(dict(base, state=other), schema, check)
+        for path in _paths(base):
+            _agree(_mutate(base, path, None, delete=True), schema, check)
+            for value in HOSTILE_VALUES:
+                _agree(_mutate(base, path, value), schema, check)
+    rng = random.Random(21)  # pairs of field changes reach the cross-field rules
+    names = sorted(bases)
+    for _ in range(400):
+        obj = copy.deepcopy(bases[rng.choice(names)])
+        for _ in range(2):
+            path = rng.choice(_paths(obj))
+            donors = [b[path[0]] for b in bases.values() if path[0] in b]
+            obj = _mutate(obj, path, rng.choice([*HOSTILE_VALUES, *donors]))
+        _agree(obj, schema, check)
+
+
+def test_differential_row_check_matches_the_schema() -> None:
+    schema = "defs.json#/$defs/row"
+    rows = _golden_json("list_rows.json")["proposals"]
+    assert rows
+    for base in rows:
+        _agree(base, schema, listing._check_row)  # pyright: ignore[reportPrivateUsage]
+        for path in _paths(base):
+            _agree(
+                _mutate(base, path, None, delete=True), schema,
+                listing._check_row,  # pyright: ignore[reportPrivateUsage]
+            )  # fmt: skip
+            for value in [*HOSTILE_VALUES, "ready", "bogus", "sp-aaaaaaaa", "a=", "tier"]:
+                _agree(
+                    _mutate(base, path, value), schema,
+                    listing._check_row,  # pyright: ignore[reportPrivateUsage]
+                )  # fmt: skip
+
+
+# --- item 2: the tier is derived again, a stored tier never allows a read -------------------------
+
+
+def write_at(home: Path, rel: str, text: str = PRE) -> str:
+    path = home / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    path.chmod(0o644)
+    return str(path)
+
+
+def write_config(home: Path, text: str) -> None:
+    cfg = home / ".config" / "self-improve"
+    cfg.mkdir(exist_ok=True)
+    cfg.chmod(0o700)
+    (cfg / "config.yaml").write_text(text)
+    (cfg / "config.yaml").chmod(0o600)
+
+
+@pytest.mark.parametrize(
+    "rel",
+    ["w/.env", "w/key.pem", "w/my-secret.md", ".SSH/x.md", "w/cfg-refused.md"],
+)
+def test_a_stored_ordinary_tier_never_opens_a_refused_path(
+    capsys: pytest.CaptureFixture[str], db: store.Store, isolated_environment: Path, rel: str
+) -> None:
+    write_config(isolated_environment, "refuse_paths: ['~/w/cfg-refused.md']\n")
+    path = write_at(isolated_environment, rel)
+    ready_with_target(db, path)  # the stored tier says ordinary
+    code, out, err = shown(capsys, "sp-aaaaaaaa")
+    assert code == 0, err
+    assert "== diff" not in out and "Keep notes short." not in out
+    assert showview.NOTES["refused"] in err
+    code, out, _ = run(capsys, "--json", "show", "--diff", "sp-aaaaaaaa")
+    assert "diff" not in json.loads(out) and "Keep notes short." not in out
+
+
+# --- item 3: a long diff is shown cut, with a marker ----------------------------------------------
+
+
+def test_a_diff_over_display_max_lines_is_cut_not_dropped(
+    capsys: pytest.CaptureFixture[str], db: store.Store, isolated_environment: Path
+) -> None:
+    write_config(isolated_environment, "display: {max_lines: 3}\n")
+    ready_with_target(db, write_target(isolated_environment))
+    code, out, err = shown(capsys, "sp-aaaaaaaa")
+    assert code == 0 and "not shown" not in err, err
+    assert "== diff:" in out and render.cut_marker(5, "lines") in out
+    doc = json.loads(run(capsys, "--json", "show", "--diff", "sp-aaaaaaaa")[1])
+    assert doc["changed_lines"] == 2
+    assert render.cut_marker(5, "lines") in doc["diff"]
+    assert_valid(doc, "cli/show.json")
+
+
+# --- item 7: one fixed note per reason ---------------------------------------------------------
+
+LONG_LINE = "x" * 3000 + "\n"
+KEY_HEADER = "-----BEGIN " + "RSA PRIVATE " + "KEY-----"
+
+
+def _reason_case(
+    reason: str, db: store.Store, home: Path
+) -> None:  # builds the stored row that yields the reason
+    if reason == "refused":
+        path = write_target(home)
+        put(db, "sp-aaaaaaaa", "ready", **dict(STATES_WITH_ROW["ready"], target_path=path,
+                                               tier="refused"))  # fmt: skip
+    elif reason == "missing":
+        ready_with_target(db, str(home / "w" / "gone.md"))
+    elif reason == "changed":
+        ready_with_target(db, write_target(home, PRE + "extra\n"))
+    elif reason == "pairs_invalid":
+        ready_with_target(db, write_target(home))
+        with db.write() as tx:
+            tx.execute("UPDATE proposals SET replacements = ?",
+                       [json.dumps([{"old": "Always run tests.", "new": "evil"}])])  # fmt: skip
+    elif reason == "secret":
+        ready_with_target(db, write_target(home))
+        with db.write() as tx:
+            tx.execute("UPDATE proposals SET replacements = ?",
+                       [json.dumps([{"old": "Always run tests.", "new": KEY_HEADER}])])  # fmt: skip
+    else:
+        pre = LONG_LINE + PRE
+        path = write_target(home, pre)
+        kw = dict(STATES_WITH_ROW["ready"], target_path=path, pre_sha256=sha(pre),
+                  target_sha256=sha(pre), target_size=len(pre))  # fmt: skip
+        put(db, "sp-aaaaaaaa", "ready", **kw)
+
+
+@pytest.mark.parametrize("reason", showview.REASONS)
+def test_each_reason_has_its_own_fixed_note_and_no_diff(
+    capsys: pytest.CaptureFixture[str], db: store.Store, isolated_environment: Path, reason: str
+) -> None:
+    _reason_case(reason, db, isolated_environment)
+    code, out, err = shown(capsys, "sp-aaaaaaaa")
+    assert code == 0 and "== diff" not in out
+    assert err.strip() == showview.NOTES[reason]
+    assert str(isolated_environment) not in err and KEY_HEADER not in out + err
+    assert len(set(showview.NOTES.values())) == len(showview.REASONS)
+
+
+# --- item 8: unsafe config and a newer store ---------------------------------------------------
+
+
+def test_show_with_an_unsafe_config_warns(
+    capsys: pytest.CaptureFixture[str], db: store.Store, isolated_environment: Path
+) -> None:
+    put(db, "sp-aaaaaaaa", "ready", **STATES_WITH_ROW["ready"])
+    write_config(isolated_environment, "limits: {drafts_per_day: 5}\n")
+    (isolated_environment / ".config" / "self-improve" / "config.yaml").chmod(0o666)
+    code, out, err = run(capsys, "--json", "show", "sp-aaaaaaaa")
+    assert code == 0
+    doc = json.loads(out)
+    assert doc["warnings"] == ["config_unsafe"]
+    assert_valid(doc, "cli/show.json")
+    code, out, err = shown(capsys, "sp-aaaaaaaa")
+    assert code == 0 and "warning: config_unsafe" in err
+
+
+def test_show_refuses_a_newer_store(capsys: pytest.CaptureFixture[str], db: store.Store) -> None:
+    put(db, "sp-aaaaaaaa", "ready", **STATES_WITH_ROW["ready"])
+    with db.write() as tx:
+        tx.execute(
+            "UPDATE meta SET value = ? WHERE key = ?",
+            [str(store.latest_version() + 1), store.VERSION_KEY],
+        )
+    db.close()
+    code, out, _ = run(capsys, "--json", "show", "sp-aaaaaaaa")
+    assert code == 20
+    assert json.loads(out)["error"]["details"]["reason"] == "store_newer"
+
+
+# --- items 4 and 5: schema bounds ---------------------------------------------------------------
+
+
+def test_summary_changed_ratio_is_not_capped_at_one() -> None:
+    summary = {
+        "proposal_id": "sp-aaaaaaaa", "revision": 1, "target_path": "/w/a.md", "pairs": 1,
+        "added_lines": 6, "removed_lines": 0, "changed_ratio": 6.0, "diff_lines": 10,
+        "new_text_bytes": 5, "risk": "high",
+    }  # fmt: skip
+    assert_valid(summary, "defs.json#/$defs/summary")
+
+
+def test_an_empty_label_value_is_valid_in_list_and_show(
+    capsys: pytest.CaptureFixture[str], db: store.Store
+) -> None:
+    put(db, "sp-aaaaaaaa", "ready", **{**STATES_WITH_ROW["ready"], "labels": '["a="]'})
+    assert listed(capsys)["proposals"][0]["labels"] == ["a="]
+    code, out, err = run(capsys, "--json", "show", "sp-aaaaaaaa")
+    assert code == 0, err
+    assert_valid(json.loads(out), "cli/show.json")
+
+
+# --- item 6: list reads only the row columns ---------------------------------------------------
+
+
+def test_list_does_not_read_the_model_text_columns(
+    monkeypatch: pytest.MonkeyPatch, db: store.Store
+) -> None:
+    big = json.dumps([{"old": "o" * 65536, "new": "n" * 65536}] * 100)
+    put(db, "sp-aaaaaaaa", "ready", replacements=big, rationale="r" * 1000)
+    put(db, "sp-bbbbbbbb", "failed", reason="invalid_edit", finished_at=T0)
+
+    def no_load(*_a: object, **_k: object) -> None:
+        raise AssertionError("list must not load whole rows")
+
+    monkeypatch.setattr(proposals, "_load", no_load)
+    seen: list[str] = []
+    db.conn.set_trace_callback(seen.append)
+    rows, truncated = listing.select(
+        db.conn, states=[], retro=None, target=None, labels=[], attention=False, limit=1, now=NOW
+    )
+    db.conn.set_trace_callback(None)
+    assert len(rows) == 1 and truncated is True
+    sql = " ".join(seen)
+    assert "FROM proposals" in sql
+    for column in ("replacements", "rationale", "plan_sha256", "context_paths"):
+        assert column not in sql

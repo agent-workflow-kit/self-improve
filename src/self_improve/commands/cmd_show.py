@@ -27,13 +27,13 @@ def run(inv: Invocation) -> int:
         db.close()
     if p is None:  # removed between the two reads
         raise CliError("not_found", "No such proposal.")
-    obj, review, info = showview.build(p, cfg)
-    if info is None and obj["replacements"]:
-        inv.note("The diff is not shown: the target is not the recorded pre-image.")
+    obj, review, info, why = showview.build(p, cfg)
+    if why is not None:
+        inv.note(showview.NOTES[why])
     if inv.json:
         obj["warnings"] = showview.merge_warnings(obj["warnings"], cfg)
         if args.diff and info is not None:
-            obj["diff"] = showview.diff_string(info)
+            obj["diff"] = showview.diff_string(info, cfg.get("display.max_lines"))
         inv.emit(obj)
         return 0
     sys.stdout.write(showview.view(review))

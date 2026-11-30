@@ -78,7 +78,7 @@
     },
     "label": {
       "type": "string",
-      "minLength": 3,
+      "minLength": 2,
       "maxLength": 321,
       "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}=[A-Za-z0-9._:/#@+=,-]{0,256}(?![\\s\\S])",
       "description": "One k=v label (guide section 9 multiset form; notice-route reads it)."
@@ -423,8 +423,7 @@
         },
         "changed_ratio": {
           "type": "number",
-          "minimum": 0,
-          "maximum": 1
+          "minimum": 0
         },
         "diff_lines": {
           "type": "integer",
