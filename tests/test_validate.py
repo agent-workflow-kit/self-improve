@@ -6,6 +6,7 @@ Siblings and ``crontab`` are the fakes in ``tests/fakebin``; the real ones are n
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import unicodedata
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from self_improve import cli, draft, retro, store, validatechecks
+from self_improve import cli, draft, gateway, retro, store, validatechecks
 
 from .fakecron import FakeCrontab
 from .fakes import FakeScript
@@ -166,7 +167,9 @@ def test_invalid_config_is_exit_2_and_other_checks_still_run(
     assert checks["plugin"]["reason"] == "config_invalid"
 
 
-@pytest.mark.parametrize("tool", ["Agent", "Task", "WebFetch", "NotebookEdit", "MultiEdit"])
+@pytest.mark.parametrize(
+    "tool", ["Agent", "Task", "WebFetch", "WebSearch", "NotebookEdit", "mcp__x"]
+)
 def test_draft_tools_the_profile_denies_are_config_invalid(
     good: FakeScript, isolated_environment: Path, capsys: pytest.CaptureFixture[str], tool: str
 ) -> None:
@@ -196,9 +199,50 @@ def test_tools_the_custom_profile_denies_are_refused_with_their_aliases(
 
 
 def test_denied_tools_helper() -> None:
-    assert validatechecks.denied_tools(["Read", "Task"], []) == ["Task"]
-    assert validatechecks.denied_tools(["Read", "Agent"], ["Task"]) == ["Agent"]
-    assert validatechecks.denied_tools(["Read", "Bash"], ["Bash(x:*)"]) == []
+    assert draft.denied_tools(["Read", "Task"], ["Task"]) == ["Task", ]  # fmt: skip
+    assert draft.denied_tools(["Read", "Agent"], ["Task"]) == ["Agent"]
+    assert draft.denied_tools(["Read", "Bash"], ["Bash(x:*)"]) == []
+    assert draft.denied_tools(["Read", "Write", "MultiEdit"], ["Edit"]) == ["Write", "MultiEdit"]
+    assert draft.denied_tools(["Read", "WebFetch", "mcp__a"], ["Web*", "mcp__*"]) == [
+        "WebFetch",
+        "mcp__a",
+    ]
+
+
+def custom_profile(home: Path, deny: str, tools: str) -> None:
+    profile = home / "p.yaml"
+    profile.write_text(f"permissions:\n  deny: {deny}\n")
+    profile.chmod(0o600)
+    write_config(home, f"draft:\n  permission_profile: {profile}\n  tools: {tools}\n")
+
+
+@pytest.mark.parametrize(
+    ("deny", "tools"),
+    [
+        ("[Edit]", "[Read, Write]"),
+        ("[Edit]", "[Read, MultiEdit]"),
+        ("['Web*']", "[Read, WebFetch]"),
+    ],
+)
+def test_profile_deny_aliases_and_wildcards_are_refused(
+    good: FakeScript,
+    isolated_environment: Path,
+    capsys: pytest.CaptureFixture[str],
+    deny: str,
+    tools: str,
+) -> None:
+    custom_profile(isolated_environment, deny, tools)
+    code, doc = validate(capsys)
+    assert code == 2 and "draft.tools" in doc["error"]["message"]
+
+
+@pytest.mark.parametrize("deny", ["5", "Read", "{Read: 1}", "null"])
+def test_a_deny_that_is_not_a_list_names_no_tool(
+    good: FakeScript, isolated_environment: Path, capsys: pytest.CaptureFixture[str], deny: str
+) -> None:
+    custom_profile(isolated_environment, deny, "[Read, Write]")
+    code, doc = validate(capsys)
+    assert code == 0 and by_name(doc)["config"]["ok"] is True
 
 
 def test_config_flag_reads_that_file(
@@ -513,12 +557,128 @@ def test_registry_refuses_unknown_and_duplicate_checks() -> None:
         validatechecks.check("config")(lambda _c: None)
 
 
-def test_probe_runs_the_offline_checks(
-    good: FakeScript, capsys: pytest.CaptureFixture[str]
-) -> None:
-    code, doc = validate(capsys, "--probe")
-    assert code == 0 and "launch_plan" not in by_name(doc)  # TODO(#41): the probe checks
-
-
 def test_config_with_probe_is_still_usage_error(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["validate", "--probe", "--config", "/x/c.yaml"]) == 2
+
+
+# --- review round 1 ---------------------------------------------------------------------------
+
+
+def test_probe_only_checks_without_a_registration_fail(
+    good: FakeScript, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # TODO(#41): registering the real checks replaces the placeholder failure.
+    code, doc = validate(capsys, "--probe")
+    checks = by_name(doc)
+    assert code == 12
+    for name in ("launch_plan", "retro_list"):
+        assert checks[name]["ok"] is False and checks[name]["reason"] == "check_error"
+
+
+def test_an_unregistered_offline_check_is_a_failure_not_a_skip(
+    good: FakeScript, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delitem(validatechecks._CHECKS, "session_audit")
+    code, doc = validate(capsys)
+    assert code == 12 and by_name(doc)["session_audit"]["reason"] == "check_error"
+
+
+def test_missing_siblings_and_crontab(
+    isolated_environment: Path,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    golden,  # noqa: ANN001
+) -> None:
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    # gateway.CRONTAB_PROGRAM is an absolute path the exec guard refuses to run, so the missing
+    # binary is simulated at the gateway call: exactly what an OSError from Popen becomes.
+    monkeypatch.setattr(
+        gateway,
+        "crontab_read",
+        lambda: gateway.CrontabResult(None, b"", b"", error="FileNotFoundError"),
+    )
+    code, doc = validate(capsys)
+    checks = by_name(doc)
+    assert code == 12
+    assert checks["claude_session"]["reason"] == "claude_session_missing"
+    assert checks["session_audit"]["reason"] == "session_audit_missing"
+    assert checks["crontab"]["reason"] == "crontab_unavailable"
+    assert checks["env_file"]["reason"] == "crontab_unavailable"
+    assert doc["error"]["code"] == "failed"
+    golden.check_json("validate_missing_siblings.json", {**doc, "unicode_version": "<unicode>"})
+
+
+def test_a_non_cli_error_in_config_is_exit_2_config_invalid(
+    good: FakeScript, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(**_kw: Any) -> None:
+        raise OSError("disk on fire")
+
+    monkeypatch.setattr("self_improve.config.load", boom)
+    code, doc = validate(capsys)
+    checks = by_name(doc)
+    assert code == 2 and doc["error"]["code"] == "config_invalid"
+    assert checks["config"]["reason"] == "config_invalid"
+    assert "fire" not in json.dumps(doc)
+    assert checks["claude_session"]["ok"]
+
+
+def test_a_crash_inside_the_config_check_is_still_config_invalid(
+    good: FakeScript, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def boom(_ctx: validatechecks.Context) -> None:
+        raise RuntimeError("x")
+
+    monkeypatch.setitem(validatechecks._CHECKS, "config", boom)
+    code, doc = validate(capsys)
+    assert code == 2 and doc["error"]["code"] == "config_invalid"
+
+
+def hostile_dropin(home: Path, name: str) -> Path:
+    drop = home / ".config" / "self-improve" / "config.d"
+    drop.mkdir(parents=True, exist_ok=True)
+    drop.chmod(0o755)
+    evil = drop / name
+    evil.write_text("me:\n  name: y\n")
+    evil.chmod(0o666)
+    return evil
+
+
+def test_hostile_name_is_escaped_exactly_once(
+    good: FakeScript, isolated_environment: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_config(isolated_environment, "me:\n  name: x\n")
+    hostile_dropin(isolated_environment, "a\nb\\c.yaml")
+    _, doc = validate(capsys)
+    message = doc["error"]["message"]
+    assert "config.d/a\\x0ab\\\\c.yaml" in message
+    assert "\\\\x0a" not in message
+
+
+def test_a_long_hostile_name_is_cut_between_escape_tokens(
+    good: FakeScript, isolated_environment: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_config(isolated_environment, "me:\n  name: x\n")
+    hostile_dropin(isolated_environment, "\n" * 200 + ".yaml")
+    _, doc = validate(capsys)
+    message = doc["error"]["message"]
+    assert len(message) <= 2048 and message.isascii()
+    assert re.search(r"(\\x0a)+\\<cut: \d+ more characters>", message)
+
+
+def test_unsafe_config_keeps_its_word_when_another_file_fails_to_load(
+    good: FakeScript, isolated_environment: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_config(isolated_environment, "me:\n  name: x\n", mode=0o660)
+    drop = isolated_environment / ".config" / "self-improve" / "config.d"
+    drop.mkdir()
+    drop.chmod(0o755)
+    (drop / "a.yaml").write_text("{{{ not yaml")
+    (drop / "a.yaml").chmod(0o600)
+    code, doc = validate(capsys)
+    checks = by_name(doc)
+    assert code == 2 and checks["config"]["ok"] is False
+    assert checks["config_safety"]["reason"] == "group_writable"

@@ -139,6 +139,58 @@ def build_block(
     return "\n".join(lines) + "\n"
 
 
+# --- reading a block back ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BlockInfo:
+    """What an installed block says: whether it has a scan line and the env file it sources."""
+
+    has_scan: bool
+    env_file: str | None
+
+
+class BlockUnreadable(Exception):
+    """The block is not in the tool's own format (edited by hand)."""
+
+
+def _script_of(command: str) -> str:
+    words = shlex.split(command.replace("\\%", "%"))
+    if len(words) != 3 or words[0] != "/bin/sh" or words[1] != "-c":
+        raise BlockUnreadable
+    return words[2]
+
+
+def _script_words(script: str) -> list[str]:
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=";")
+    lexer.whitespace_split = True
+    return list(lexer)
+
+
+def parse_block(block: bytes) -> BlockInfo:
+    """Read the scan line and the env file path from a block written by ``build_block`` (the
+    inverse of ``cron_command``'s quoting)."""
+    has_scan = False
+    env_file: str | None = None
+    for raw in block.decode("utf-8", "replace").split("\n"):
+        line = raw.rstrip("\r")
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split(None, 5)
+        if len(fields) != 6:
+            raise BlockUnreadable
+        try:
+            words = _script_words(_script_of(fields[5]))
+        except ValueError:
+            raise BlockUnreadable from None
+        if any(a == "self-improve" and b == "scan" for a, b in zip(words, words[1:], strict=False)):
+            has_scan = True
+        for i, word in enumerate(words[:-2]):
+            if word == "." and words[i + 2] == ";":
+                env_file = words[i + 1]
+    return BlockInfo(has_scan, env_file)
+
+
 # --- finding the block -------------------------------------------------------------------------
 
 

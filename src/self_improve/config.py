@@ -642,6 +642,21 @@ def _unsafe_message(problems: list[Unsafe]) -> str:
     return text
 
 
+def unsafe_entries(config_path: str | None = None) -> tuple[Unsafe, ...]:
+    """The ownership walk alone, in the order ``load`` reports it: nothing is parsed and a file
+    that cannot be read is skipped. For a caller that must name the unsafe rule when ``load``
+    failed for another reason."""
+    problems, candidates = _plan(config_path, Path(gateway.home_dir()))
+    for candidate in candidates:
+        try:
+            _text, problem = _read(candidate)
+        except _Problem:
+            continue
+        if problem:
+            problems.append(problem)
+    return tuple(problems)
+
+
 def load(
     *, strict: bool, config_path: str | None = None, env: Mapping[str, str] | None = None
 ) -> Config:

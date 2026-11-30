@@ -15,16 +15,15 @@ messages and escaped text only.
 
 from __future__ import annotations
 
-import json
 import re
-import shlex
 import sqlite3
 import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config, cronblock, draft, envfile, gateway, render, store
+from . import config, cronblock, draft, envfile, render, store
+from .cronblock import BlockInfo, BlockUnreadable
 from .errors import CliError
 
 CHECK_ORDER = (
@@ -51,12 +50,10 @@ WARNING_ORDER = (
 )
 MAX_MESSAGE = 2048
 _TOKEN = re.compile(r"[a-z][a-z0-9_]{0,63}")
-_BARE_TOOL = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
-
-ALWAYS_DENIED_TOOLS = frozenset({"Agent", "Task", "WebFetch", "NotebookEdit", "MultiEdit"})
-"""Tool names claude-session never offers a session (denied whatever the profile says)."""
-TOOL_ALIASES = (frozenset({"Agent", "Task"}),)
-"""Names claude-session treats as one tool: denying one denies the others."""
+_PRINTABLE = re.compile(r"[^\x20-\x7e]")
+CONFIG_PATH_CHARS = 190
+"""Characters of an unsafe path shown (each can escape to ten, so the message stays under
+``MAX_MESSAGE``)."""
 
 
 # --- results ---------------------------------------------------------------------------------
@@ -90,7 +87,9 @@ def from_error(name: str, exc: CliError, reason: str | None = None) -> Result:
 
 
 def _clip(text: str) -> str:
-    return render.escape_line(text)[:MAX_MESSAGE] or "The check failed."
+    """A ``CliError`` message is a fixed string or already safe printable text: it is kept as
+    is (never escaped a second time), with anything outside printable ASCII shown as ``?``."""
+    return _PRINTABLE.sub("?", text)[:MAX_MESSAGE] or "The check failed."
 
 
 # --- context and registry ----------------------------------------------------------------------
@@ -103,7 +102,6 @@ class Context:
         self.config_path = config_path
         self.probe = probe
         self._config: config.Config | CliError | None = None
-        self._denied: frozenset[str] | None = None
         self.state_warnings: tuple[str, ...] = ()
         self.block_read = False
         self.block_info: BlockInfo | None = None
@@ -115,6 +113,11 @@ class Context:
                 self._config = config.load(strict=False, config_path=self.config_path)
             except CliError as exc:
                 self._config = exc
+            except Exception:
+                # Any other failure to load is still a config failure (exit 2), cached once.
+                self._config = CliError(
+                    "config_invalid", "The config could not be loaded.", field="config"
+                )
         return self._config
 
     def config(self) -> config.Config:
@@ -127,13 +130,6 @@ class Context:
     def config_or_none(self) -> config.Config | None:
         loaded = self.load()
         return None if isinstance(loaded, CliError) else loaded
-
-    def profile_denied(self) -> frozenset[str]:
-        """Bare tool names the permission profile denies (empty when it cannot be read; the
-        ``profile`` check reports that)."""
-        if self._denied is None:
-            self._denied = frozenset(_profile_denied(self.config()))
-        return self._denied
 
 
 Check = Callable[[Context], Result | None]
@@ -179,15 +175,20 @@ def run(ctx: Context) -> Report:
     report = Report()
     found: set[str] = set()
     for name in CHECK_ORDER:
-        fn = _CHECKS.get(name)
-        if fn is None or (name in PROBE_ONLY and not ctx.probe):
+        if name in PROBE_ONLY and not ctx.probe:
             continue
+        fn = _CHECKS.get(name)
+        code = "config_invalid" if name == "config" else "failed"
         try:
+            if fn is None:
+                # TODO(#41): registering the real launch_plan and retro_list checks replaces
+                # this placeholder; a check with no function never passes silently.
+                raise RuntimeError(name)
             result = fn(ctx) or passed(name)
         except CliError as exc:
             result = from_error(name, exc)
         except Exception:
-            result = failed(name, "check_error", "The check failed internally.")
+            result = failed(name, "check_error", "The check failed internally.", code=code)
         report.results.append(result)
         found.update(result.warnings)
     found.update(ctx.state_warnings)
@@ -203,35 +204,10 @@ def run(ctx: Context) -> Report:
 # --- config, config_safety ---------------------------------------------------------------------
 
 
-def _profile_denied(cfg: config.Config) -> set[str]:
-    try:
-        bundled = draft.bundled_plugin_dir()
-        path = draft.profile_path(cfg, draft.Preflight(cfg.get("draft.skill"), (), bundled))
-        profile = draft.read_profile(path, bundled=bundled)
-        data = gateway.read_nofollow(profile.path, draft.PROFILE_MAX_BYTES).data
-        document = json.loads(draft.canonical_profile_bytes(path, data))
-        entries = document["permissions"]["deny"]
-    except (CliError, OSError, KeyError, TypeError, ValueError):
-        return set()
-    names = {e for e in entries if isinstance(e, str) and _BARE_TOOL.fullmatch(e)}
-    return names
-
-
-def denied_tools(tools: Iterable[str], denied: Iterable[str]) -> list[str]:
-    """The configured tool names a launch can never have: the plan's tools list is post-denial,
-    so such a name makes the tools clause mismatch on every launch."""
-    gone = set(ALWAYS_DENIED_TOOLS) | set(denied)
-    for group in TOOL_ALIASES:
-        if gone & group:
-            gone |= group
-    return [t for t in tools if t in gone]
-
-
 @check("config")
 def _check_config(ctx: Context) -> Result:
     cfg = ctx.config()
-    bad = denied_tools(cfg.get("draft.tools"), ctx.profile_denied())
-    if bad:
+    if draft.denied_draft_tools(cfg):
         raise CliError(
             "config_invalid",
             "draft.tools names a tool the permission profile denies.",
@@ -240,28 +216,25 @@ def _check_config(ctx: Context) -> Result:
     return passed("config")
 
 
+def _unsafe_result(entries: tuple[config.Unsafe, ...]) -> Result:
+    first = entries[0]
+    reason = first.reason if _TOKEN.fullmatch(first.reason) else "unsafe"
+    extra = f" ({len(entries) - 1} more)" if len(entries) > 1 else ""
+    shown = render.escape_line_cut(first.path, CONFIG_PATH_CHARS)  # escaped here, once
+    return failed("config_safety", reason, f"The config is unsafe ({reason}): {shown}{extra}")
+
+
 @check("config_safety")
 def _check_config_safety(ctx: Context) -> Result:
     cfg = ctx.config_or_none()
-    if cfg is None:
-        # The load failed: only the ownership walk can still say whether the files are unsafe
-        # (a strict load refuses on it before any file is parsed).
-        try:
-            config.load(strict=True, config_path=ctx.config_path)
-        except CliError as exc:
-            if exc.details.get("reason") == "config_unsafe":
-                return failed("config_safety", "unsafe", _clip(exc.message))
+    if cfg is not None:
+        return _unsafe_result(cfg.unsafe) if cfg.unsafe else passed("config_safety")
+    # The load failed: only the ownership walk can still say whether the files are unsafe.
+    try:
+        entries = config.unsafe_entries(ctx.config_path)
+    except Exception:
         return passed("config_safety")
-    if cfg.unsafe:
-        first = cfg.unsafe[0]
-        reason = first.reason if _TOKEN.fullmatch(first.reason) else "unsafe"
-        extra = f" ({len(cfg.unsafe) - 1} more)" if len(cfg.unsafe) > 1 else ""
-        return failed(
-            "config_safety",
-            reason,
-            _clip(f"The config is unsafe ({reason}): {render.escape_line(first.path)}{extra}"),
-        )
-    return passed("config_safety")
+    return _unsafe_result(entries) if entries else passed("config_safety")
 
 
 @warning
@@ -302,13 +275,6 @@ def _check_state_dir(ctx: Context) -> Result:
 
 
 # --- the siblings ---------------------------------------------------------------------------
-
-
-def _dotted(version: tuple[int, int, int]) -> str:
-    return ".".join(str(part) for part in version)
-
-
-PINNED_CLAUDE_SESSION = _dotted(draft.MIN_VERSION)
 
 
 @check("claude_session")
@@ -359,61 +325,13 @@ def _check_skill_preflight(ctx: Context) -> Result:
 # --- crontab, env_file ----------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class BlockInfo:
-    """What the installed block says: whether it has a scan line and the env file it sources."""
-
-    has_scan: bool
-    env_file: str | None
-
-
-class BlockUnreadable(Exception):
-    """The block is not in the tool's own format (edited by hand)."""
-
-
-def _script_of(command: str) -> str:
-    words = shlex.split(command.replace("\\%", "%"))
-    if len(words) != 3 or words[0] != "/bin/sh" or words[1] != "-c":
-        raise BlockUnreadable
-    return words[2]
-
-
-def _script_words(script: str) -> list[str]:
-    lexer = shlex.shlex(script, posix=True, punctuation_chars=";")
-    lexer.whitespace_split = True
-    return list(lexer)
-
-
-def parse_block(block: bytes) -> BlockInfo:
-    """Read the scan line and the env file path from a block written by ``cron install``."""
-    has_scan = False
-    env_file: str | None = None
-    for raw in block.decode("utf-8", "replace").split("\n"):
-        line = raw.rstrip("\r")
-        if not line or line.startswith("#"):
-            continue
-        fields = line.split(None, 5)
-        if len(fields) != 6:
-            raise BlockUnreadable
-        try:
-            words = _script_words(_script_of(fields[5]))
-        except ValueError:
-            raise BlockUnreadable from None
-        if any(a == "self-improve" and b == "scan" for a, b in zip(words, words[1:], strict=False)):
-            has_scan = True
-        for i, word in enumerate(words[:-2]):
-            if word == "." and words[i + 2] == ";":
-                env_file = words[i + 1]
-    return BlockInfo(has_scan, env_file)
-
-
 def _installed_block(ctx: Context) -> BlockInfo | None:
     """The managed block of the crontab (``None`` when there is none), read once per run."""
     if not ctx.block_read:
         ctx.block_read = True
         try:
             split = cronblock.split_crontab(cronblock.read_crontab())
-            ctx.block_info = None if split.block is None else parse_block(split.block)
+            ctx.block_info = None if split.block is None else cronblock.parse_block(split.block)
         except (CliError, BlockUnreadable) as exc:
             ctx.block_error = exc
     if ctx.block_error is not None:
