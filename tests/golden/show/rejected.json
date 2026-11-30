@@ -1,0 +1,54 @@
+{
+  "applied_at": null,
+  "candidate": {
+    "findings": [
+      {
+        "detail": null,
+        "id": "f1",
+        "title": "Skipped tests"
+      },
+      {
+        "detail": null,
+        "id": "f2",
+        "title": null
+      }
+    ],
+    "proposal": "Run tests first.\nThen commit.",
+    "risk": "medium",
+    "sessions": [
+      "s1"
+    ],
+    "target_class": "skill",
+    "target_hint": "demo"
+  },
+  "candidate_id": "c1",
+  "changed_lines": null,
+  "changed_ratio": null,
+  "context_paths": [],
+  "cost_usd": null,
+  "created_at": "2026-06-01T12:00:00.000000Z",
+  "csession_id": null,
+  "drafted_at": null,
+  "finished_at": "2026-06-01T12:00:00.000000Z",
+  "id": "sp-aaaaaaaa",
+  "labels": [],
+  "last_revision_error": null,
+  "num_turns": null,
+  "outcome": null,
+  "plan_sha256": null,
+  "post_sha256": null,
+  "rationale": null,
+  "reason": "user",
+  "refusal": null,
+  "replacements": [],
+  "retro_id": "ra-aaaaaaaa",
+  "retro_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "revision": 0,
+  "runs": 0,
+  "source": null,
+  "state": "rejected",
+  "target": null,
+  "undone_at": null,
+  "updated_at": "2026-06-01T12:00:00.000000Z",
+  "warnings": []
+}

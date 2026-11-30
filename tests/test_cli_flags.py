@@ -44,6 +44,16 @@ MINIMAL: dict[str, list[str]] = {
     "export": ["export"],
     "cron": ["cron", "install"],
 }
+IMPLEMENTED = {"list": 0, "show": 10}
+"""Commands whose handler exists, with the exit code of ``MINIMAL`` on an empty state directory
+(the others fail as ``internal`` with exit 1)."""
+
+
+def reached(code: int, command: str) -> bool:
+    """The command got past parsing to its handler (exit 1 for a stub)."""
+    return code == IMPLEMENTED.get(command, 1)
+
+
 GATED_ARGV: dict[str, list[str]] = {
     "dry_run": ["--dry-run"],
     "yes": ["--yes"],
@@ -102,6 +112,9 @@ def test_every_command_parses_and_reaches_its_handler(
     capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     code, out, err = run(capsys, *MINIMAL[name])
+    if name in IMPLEMENTED:
+        assert code == IMPLEMENTED[name]
+        return
     # Handlers are not implemented yet: a parsed command fails as an internal error, not exit 2.
     assert code == 1
     assert out == ""
@@ -116,7 +129,10 @@ def test_gated_flags_are_accepted_only_where_documented(
     cmd = next(c for c in discover() if c.name == command)
     code, out, _ = run(capsys, *with_gated(command, key), "--json")
     if key in cmd.flags:
-        assert code == 1
+        if command in IMPLEMENTED and key == "config":  # the handler reads the missing file
+            assert error_of(out)["code"] == "config_invalid"
+        else:
+            assert code != 2 if command in IMPLEMENTED else code == 1
     else:
         assert code == 2
         err = error_of(out)
@@ -175,7 +191,8 @@ def test_gated_flags_before_the_command_name_are_placed_like_after_it(
 ) -> None:
     code, out, _ = run(capsys, "--json", *argv)
     if field is None:
-        assert code == 1  # reached the (unimplemented) handler
+        # reached the handler (a stub, or a real one that may find nothing)
+        assert code != 2 if argv[-1] in IMPLEMENTED else code == 1
     else:
         assert code == 2
         assert error_of(out)["details"]["field"] == field
@@ -333,7 +350,7 @@ def test_well_formed_input_passes_the_checks(
     capsys: pytest.CaptureFixture[str], argv: list[str]
 ) -> None:
     code, _, err = run(capsys, *argv)
-    assert code == 1, err
+    assert code != 2 if argv[0] in IMPLEMENTED else code == 1, err
 
 
 def test_mode_interactive_is_unsupported(capsys: pytest.CaptureFixture[str]) -> None:

@@ -1,0 +1,29 @@
+proposal: sp-aaaaaaaa
+retro: ra-aaaaaaaa
+candidate: c1
+target: /w/a.md
+tier: ordinary
+risk: medium (tool-written)
+revision: 1
+state: ready
+pre-image: ea153c824af7
+plan: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+== model text: rationale ==
+| Because.
+== model text from retro: candidate ==
+| Run tests first.
+| Then commit.
+== model text from retro: cited findings ==
+| f1: Skipped tests
+| f2: 
+== diff: +1 -1 lines, changed share 33.3% of 6 lines, 8 diff lines ==
+| @@ -1,6 +1,6 @@
+|  # Review
+| \s
+| -Always run tests.
+| +Run tests first.
+|  Keep notes short.
+| \s
+|  Done.
+== warnings ==
+| none

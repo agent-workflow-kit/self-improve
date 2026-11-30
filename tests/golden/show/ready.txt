@@ -1,0 +1,20 @@
+proposal: sp-aaaaaaaa
+retro: ra-aaaaaaaa
+candidate: c1
+target: /w/a.md
+tier: ordinary
+risk: medium (tool-written)
+revision: 1
+state: ready
+pre-image: ea153c824af7
+plan: cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+== model text: rationale ==
+| Because.
+== model text from retro: candidate ==
+| Run tests first.
+| Then commit.
+== model text from retro: cited findings ==
+| f1: Skipped tests
+| f2: 
+== warnings ==
+| none
