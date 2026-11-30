@@ -409,6 +409,19 @@ def test_an_unreadable_skill_directory_does_not_match_every_hint(work: Path) -> 
         (skills / "locked").chmod(0o755)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_a_skill_entry_that_cannot_be_stat_ed_does_not_match_by_name(work: Path) -> None:
+    locked = work / "locked"
+    make(locked / "mine" / "SKILL.md")
+    ctx = ctx_for([entry(str(locked / "mine"), "skill", name="named")])
+    locked.chmod(0)
+    try:
+        for hint in ("mine", "named"):
+            assert hinted(ctx, hint, "skill") == resolve.Unresolved("no_match")
+    finally:
+        locked.chmod(0o755)
+
+
 def test_the_hint_length_cap_follows_the_schema(work: Path) -> None:
     ctx = ctx_for([entry(make(work / "CLAUDE.md"), name="a" * 200)])
     assert isinstance(hinted(ctx, "a" * 200), resolve.Resolved)
@@ -437,7 +450,9 @@ def test_no_code_path_passes_the_hint_to_the_file_system(
     monkeypatch.setattr(targets, "safe_open", spy_open)
     for hint in ("My-Skill", "my_skill", "a/b", "..", "../x", "/etc/passwd", "~/x", "a" * 65):
         assert hinted(ctx, hint, "skill") == resolve.Unresolved("no_match")
-    assert not any(hint in p for p in stats + opens for hint in ("My-Skill", "my_skill", "passwd"))
+    assert not any(
+        hint in p for p in stats + opens for hint in ("My-Skill", "my_skill", "passwd", "a" * 65)
+    )
     assert not any(".." in p.split("/") or "a/b" in p for p in stats + opens)
     stats.clear()
     got = hinted(ctx, "my-skill", "skill")

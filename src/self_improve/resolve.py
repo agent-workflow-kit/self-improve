@@ -247,17 +247,23 @@ def _exists(path: str) -> bool:
         return False
 
 
-def _is_directory(path: str) -> bool:
+def _is_directory(path: str) -> bool | None:
+    """True for a directory, False for a missing or non-directory path, ``None`` when the stat
+    fails for another reason (EACCES, ELOOP, ...): the path is then neither known nor matchable."""
     try:
         found = gateway.stat_follow(path)
     except OSError:
-        return False
+        return None
     return found is not None and stat.S_ISDIR(found.st_mode)
 
 
 def _entry_paths(entry: Entry, key: str, hint: str, target_class: str) -> set[str]:
     found: set[str] = set()
-    if target_class == "skill" and _is_directory(entry.path):
+    is_directory = _is_directory(entry.path) if target_class == "skill" else False
+    if is_directory is None:
+        # an unreadable entry path never matches by name (it would be refused at open)
+        is_directory = True
+    if target_class == "skill" and is_directory:
         # a directory entry is never itself the target: only <dir>/<hint>/SKILL.md can match
         if _SKILL_NAME.fullmatch(hint):
             candidate = f"{entry.path}/{hint}/SKILL.md"
