@@ -340,9 +340,7 @@ def test_skill_directory_entry_matches_a_hint_when_skill_md_exists(work: Path) -
 
 def test_skill_directory_without_the_file_is_unresolved(work: Path) -> None:
     (work / "skills" / "my-skill").mkdir(parents=True)
-    assert hinted(skill_ctx(work / "skills"), "my-skill", "skill") == resolve.Unresolved(
-        "no_match"
-    )
+    assert hinted(skill_ctx(work / "skills"), "my-skill", "skill") == resolve.Unresolved("no_match")
 
 
 @pytest.mark.parametrize("hint", ["My-Skill", "my_skill", "-skill", "a" * 65, "a/b", "..", "."])
@@ -377,23 +375,21 @@ def test_skill_directory_name_and_directory_match_together_are_ambiguous(work: P
 
 
 # --- accept-time recheck ---------------------------------------------------------------------
-
-
 def test_recheck_requires_the_target_to_still_be_configured(work: Path) -> None:
     path = make(work / "CLAUDE.md")
     ctx = ctx_for([entry(path, name="main")])
     first = hinted(ctx, "main")
     assert isinstance(first, resolve.Resolved)
-    again = resolve.recheck(ctx, first.path, first.opened.identity, source="config",
-                            target_class="instructions_file")  # fmt: skip
-    assert again.opened.identity == first.opened.identity
+    cls = "instructions_file"
+    ident = first.opened.identity
+    again = resolve.recheck(ctx, path, ident, source="config", target_class=cls)
+    assert again.opened.identity == ident
     assert (again.source, again.entry_index) == ("config", 0)
-    removed = ctx_for([])
-    assert refusal_rule(resolve.recheck, removed, first.path, first.opened.identity,
-                        source="config", target_class="instructions_file") == "target_unconfigured"  # fmt: skip
-    other_class = ctx_for([entry(path, "config", name="main")])
-    assert refusal_rule(resolve.recheck, other_class, first.path, first.opened.identity,
-                        source="config", target_class="instructions_file") == "target_unconfigured"  # fmt: skip
+    for changed in (ctx_for([]), ctx_for([entry(path, "config", name="main")])):
+        rule = refusal_rule(
+            resolve.recheck, changed, path, ident, source="config", target_class=cls
+        )
+        assert rule == "target_unconfigured"
 
 
 def test_recheck_recomputes_the_tier_from_the_current_config(work: Path) -> None:

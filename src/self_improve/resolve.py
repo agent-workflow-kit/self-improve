@@ -199,9 +199,7 @@ def _final_tier(ctx: TargetContext, opened: targets.OpenedTarget) -> targets.Tie
     return decision
 
 
-def _open(
-    ctx: TargetContext, path: str, source: str, entry: Entry | None
-) -> Resolved:
+def _open(ctx: TargetContext, path: str, source: str, entry: Entry | None) -> Resolved:
     """The plugin-cache rule, the string tier (a refused path is never opened), the safe open,
     then the final tier with the real execute bit and the identity tier."""
     plugin = targets.plugin_cache_refusal(path)
@@ -289,9 +287,7 @@ def match_hint(
     return matches[0]
 
 
-def resolve_hint(
-    ctx: TargetContext, target_class: str, hint: str | None
-) -> Resolved | Unresolved:
+def resolve_hint(ctx: TargetContext, target_class: str, hint: str | None) -> Resolved | Unresolved:
     """A candidate's hint through the ``targets`` config, then the same checks as a flag.
 
     ``Unresolved`` is a normal outcome (no model runs); a unique match that fails a check raises
