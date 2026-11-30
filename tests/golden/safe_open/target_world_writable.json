@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "refused",
+    "details": {
+      "reason": "refused_target",
+      "rule": "target_world_writable"
+    },
+    "message": "The target is refused."
+  }
+}

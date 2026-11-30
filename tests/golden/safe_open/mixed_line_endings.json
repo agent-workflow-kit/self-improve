@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "refused",
+    "details": {
+      "reason": "refused_target",
+      "rule": "mixed_line_endings"
+    },
+    "message": "The target is refused."
+  }
+}

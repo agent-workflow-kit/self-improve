@@ -1,0 +1,21 @@
+proposal: sp-k3m7q2xa
+retro: ra-qa2b3c4d
+candidate: c1
+target: /work/skills/review/SKILL.md
+tier: ordinary
+risk: high (tool-written)
+revision: 0
+state: refused
+pre-image: \<none>
+plan: \<none>
+== model text: rationale ==
+| Tests were skipped in 3 sessions.
+| Add a rule.\t
+== model text from retro: candidate ==
+| Tell the model to run tests first.
+| \\n is not a newline.
+== model text from retro: cited findings ==
+| f1: Skipped tests \x1b[31m twice
+| f2: Long\ttitle\s
+== warnings ==
+| none
