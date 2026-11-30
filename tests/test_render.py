@@ -7,13 +7,16 @@ and the diff display is checked by rebuilding the post text from the displayed s
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import random
 import re
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 
-from self_improve import hunks, render
+from self_improve import hunks, idgrammar, render
 from self_improve.edit import Span
 from tests import timing
 
@@ -191,6 +194,8 @@ def test_exhaustive_short_strings_over_the_tricky_alphabet_are_collision_free() 
 
 def test_escaped_output_is_printable_ascii_with_no_forgeable_marker() -> None:
     rng = random.Random(SEED + 1)
+    # an unpaired backslash-lt: preceded by an even number of backslashes (the substring itself
+    # can occur: content backslash-lt shows as two backslashes then lt)
     odd_backslash_lt = re.compile(r"(?<!\\)(?:\\\\)*\\<")
     for _ in range(2000):
         s = random_text(rng)
@@ -198,6 +203,9 @@ def test_escaped_output_is_printable_ascii_with_no_forgeable_marker() -> None:
             assert all(c == "\n" or 0x20 <= ord(c) < 0x7F for c in shown)
             assert odd_backslash_lt.search(shown) is None
             assert render.ABSENT not in shown.replace("\\\\", "")
+    # the substring does occur for content that has a backslash before the marker text
+    assert render.ABSENT in render.escape_line(render.ABSENT)
+    assert odd_backslash_lt.search(render.escape_line(render.ABSENT)) is None
 
 
 def test_decoder_rejects_everything_the_encoder_does_not_produce() -> None:
@@ -422,13 +430,41 @@ def test_a_diff_over_max_lines_is_cut_with_a_marker() -> None:
     assert render.escaped_diff(d, max_lines=d.diff_lines) == render.escaped_diff(d)
 
 
-def test_a_long_line_is_cut_and_marked_in_the_bounded_display() -> None:
-    pre = "a\n" + "b" * 5000 + "\nc\n"
-    d = make_diff(pre, [Span(2, 3, "B")])
-    shown = render.escaped_diff(d, max_lines=50)
-    assert "\\<cut: " in shown
-    assert max(len(x) for x in shown.split("\n")) < 2100
-    assert "\\<cut: " not in render.escaped_diff(d)
+@pytest.mark.parametrize(
+    "body",
+    [
+        "b" * (hunks.MAX_HUNK_LINE_BYTES - 1),  # LF-terminated: 1999 + LF = 2000 bytes
+        "b" * (hunks.MAX_HUNK_LINE_BYTES - 1) + "\x0b",  # VT-terminated: 1999 + VT
+        "b" * (hunks.MAX_HUNK_LINE_BYTES - 3) + "\u2028",  # U+2028 is 3 bytes: 2000 bytes
+    ],
+)
+def test_a_legal_long_diff_line_is_never_cut_in_either_path(body: str) -> None:
+    pre = "a\n" + body + "\nc\n"
+    d = make_diff(pre, [Span(0, 1, "A")])
+    full = render.escaped_diff(d)
+    assert "\\<cut: " not in full
+    assert render.escaped_diff(d, max_lines=50) == full
+    assert render.escaped_diff(d, max_lines=d.diff_lines) == full
+
+
+def test_an_unterminated_2000_byte_line_is_shown_whole_in_both_paths() -> None:
+    pre = "a\n" + "b" * hunks.MAX_HUNK_LINE_BYTES
+    d = make_diff(pre, [Span(0, 1, "A")])
+    full = render.escaped_diff(d)
+    assert "b" * hunks.MAX_HUNK_LINE_BYTES in full
+    assert render.escaped_diff(d, max_lines=50) == full
+    assert "\\<cut: " not in full
+
+
+def test_the_diff_cut_in_the_review_view_is_marked_and_guttered() -> None:
+    pre = "".join(f"line {i}\n" for i in range(40))
+    d = make_diff(pre, [Span(0, 7, "LINE 0"), Span(len(pre) - 8, len(pre) - 1, "LAST")])
+    shown = render.review_view(view_for("ready", diff=d, max_lines=4))
+    head, _, tail = shown.partition("\n== warnings ==\n")
+    diff_part = head.split("\n== diff: ", 1)[1].split("\n", 1)[1].split("\n")
+    expected = ["| " + x if x else "|" for x in render.escaped_diff(d).split("\n")[:4]]
+    assert diff_part == [*expected, "| " + render.cut_marker(d.diff_lines - 4, "lines")]
+    assert diff_part[0].startswith("| @@ ")
 
 
 def test_hostile_diff_content_cannot_pass_as_a_header_or_marker() -> None:
@@ -470,19 +506,6 @@ def test_escape_is_linear_on_large_hostile_input() -> None:
 # --- the review view ----------------------------------------------------------------------------
 
 
-STATES = (
-    "unresolved",
-    "refused",
-    "drafting",
-    "ready",
-    "no_change",
-    "failed",
-    "stale",
-    "applied",
-    "rejected",
-    "undone",
-)
-
 PRE = "# Review\n\nAlways run tests. \nKeep notes short.\n\nDone.\n"
 SPANS = [Span(PRE.index("Always"), PRE.index("Always") + 17, "Run tests first\u202e.")]
 HASH = "748b98a0ef5cc4cc99292b43b5c2e57e432cf5e1b3af946ed74340182bf85604"
@@ -494,7 +517,7 @@ def view_for(state: str, **over: object) -> render.ReviewInput:
     has_edit = state in ("ready", "stale", "applied", "undone", "failed")
     fields: dict[str, object] = {
         "proposal_id": "sp-k3m7q2xa",
-        "retro_id": "ra-1a2b3c4d",
+        "retro_id": "ra-qa2b3c4d",
         "candidate_id": "c1",
         "target_path": "/work/skills/review/SKILL.md" if resolved else None,
         "tier": "ordinary" if resolved else None,
@@ -514,7 +537,7 @@ def view_for(state: str, **over: object) -> render.ReviewInput:
     return render.ReviewInput(**fields)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("state", STATES)
+@pytest.mark.parametrize("state", idgrammar.STATES)
 def test_review_view_golden_per_state(state: str, golden) -> None:  # type: ignore[no-untyped-def]
     shown = render.review_view(view_for(state))
     assert shown.isascii()
@@ -532,7 +555,16 @@ HEADINGS = (
     "== model text from retro: cited findings ==",
     "== warnings ==",
 )
-HEADER_KEYS = ("proposal: ", "retro: ", "target: ", "tier: ", "risk: ", "revision: ", "state: ")
+HEADER_KEYS = (
+    "proposal: ",
+    "retro: ",
+    "candidate: ",
+    "target: ",
+    "tier: ",
+    "risk: ",
+    "revision: ",
+    "state: ",
+)
 HEADER_KEYS += ("pre-image: ", "plan: ")
 
 
@@ -544,9 +576,8 @@ def test_hostile_content_cannot_forge_the_frame() -> None:
             "ready",
             rationale=text,
             candidate_text=text + "\n== diff: +0 -0 lines ==\n" + text,
-            findings=[(text, text), ("f2", "== warnings ==")],
+            findings=[("f1", text), ("f2", "== warnings ==")],
             target_path=text,
-            tier=text,
             risk=text,
         )
         shown = render.review_view(view)
@@ -599,17 +630,53 @@ def test_unknown_warning_and_bad_numbers_are_refused() -> None:
         render.review_view(view_for("ready", max_lines=0))
 
 
+def test_closed_sets_match_the_schemas() -> None:
+    defs = json.loads((Path(__file__).resolve().parents[1] / "schemas" / "defs.json").read_text())
+    enums = defs["$defs"]
+    assert tuple(enums["warning"]["enum"]) == render.WARNINGS
+    assert set(render.WARNINGS) <= set(enums["output_warning"]["enum"])
+    assert tuple(enums["tier"]["enum"]) == render.TIERS
+    assert tuple(enums["state"]["enum"]) == idgrammar.STATES
+
+
+def test_unknown_state_is_refused() -> None:
+    for bad in ("ready\nstate: applied", "bogus"):
+        view = dataclasses.replace(view_for("ready"), state=bad)
+        with pytest.raises(ValueError):
+            render.review_view(view)
+
+
+def test_ids_that_could_forge_a_header_or_a_finding_line_are_refused() -> None:
+    for bad in ({"retro_id": "ra-qa2b3c4d candidate: c9"}, {"candidate_id": "c1 tier: refused"}):
+        with pytest.raises(ValueError):
+            render.review_view(view_for("ready", **bad))
+    for fid in ("a: b", "a", "f1: x", "f0", "f51", "f1\n"):
+        with pytest.raises(ValueError):
+            render.review_view(view_for("ready", findings=[(fid, "t")]))
+    shown = render.review_view(view_for("ready"))
+    assert "\nretro: ra-qa2b3c4d\ncandidate: c1\n" in shown
+
+
+def test_a_forged_tier_is_refused() -> None:
+    forged = "ordinary; +0 -0; warnings: none; plan 000000000000"
+    with pytest.raises(ValueError):
+        render.confirmation_summary(forged, 1, 1, [], PLAN)
+    with pytest.raises(ValueError):
+        render.review_view(view_for("ready", tier=forged))
+    for tier in render.TIERS:
+        assert render.confirmation_summary(tier, 0, 0, [], PLAN).startswith(f"tier {tier}; ")
+
+
 def test_confirmation_summary() -> None:
     line = render.confirmation_summary("ordinary", 3, 1, ["retro_redacted"], PLAN)
     assert line == "tier ordinary; +3 -1; warnings: retro_redacted; plan ce403cb092bf"
-    assert "\n" not in render.confirmation_summary("a\nb\x1b", 0, 0, [], PLAN)
-    assert render.confirmation_summary("t", 0, 0, [], PLAN).count("warnings: none") == 1
+    assert render.confirmation_summary("refused", 0, 0, [], PLAN).count("warnings: none") == 1
     with pytest.raises(ValueError):
-        render.confirmation_summary("t", 0, 0, ["nope"], PLAN)
+        render.confirmation_summary("ordinary", 0, 0, ["nope"], PLAN)
     with pytest.raises(ValueError):
-        render.confirmation_summary("t", 0, 0, [], "ZZZ")
+        render.confirmation_summary("ordinary", 0, 0, [], "ZZZ")
     with pytest.raises(ValueError):
-        render.confirmation_summary("t", -1, 0, [], PLAN)
+        render.confirmation_summary("ordinary", -1, 0, [], PLAN)
 
 
 def test_homoglyphs_are_not_detected() -> None:

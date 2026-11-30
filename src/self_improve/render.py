@@ -29,9 +29,11 @@ Every backslash is doubled, so a backslash in the output always starts one of th
 the decoder is a fixed table. The decoder is strict (it accepts exactly what the encoder
 produces), so ``unescape(escape(x)) == x`` and ``escape(unescape(y)) == y`` on its domain.
 
-A cut is marked with ``\\<cut: ...>``. ``\\<`` is not a token, so no escaped text can contain it
-(a content backslash is always the second half of ``\\\\``): a marker cannot be forged by content,
-and it names how much was not shown. The same ``\\<none>`` stands for an absent value.
+A cut is marked with ``\\<cut: ...>``. ``\\<`` is not a token: a ``\\<`` preceded by an even number
+of backslashes (an unpaired ``\\<``) never occurs in escaped text, because a content backslash is
+always the first half of a doubled pair (content ``\\<`` shows as ``\\\\<``). The tool-written
+marker is the unpaired one, so content cannot forge it, and it names how much was not shown. The
+same unpaired ``\\<none>`` stands for an absent value.
 
 Frame: section headings and header lines start in column 0 and are written by this module; every
 line of untrusted text sits behind the gutter ``| `` and is escaped, so no content can start a
@@ -48,6 +50,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from . import idgrammar
 from .hunks import MAX_HUNK_LINE_BYTES, Diff
 
 FIELD_LINE_CHARS = MAX_HUNK_LINE_BYTES
@@ -72,6 +75,9 @@ WARNINGS = (
     "context_skipped",
 )
 """The closed warning names of the review view."""
+
+TIERS = ("ordinary", "sensitive", "refused")
+"""The closed tier names (``schemas/defs.json`` ``tier``)."""
 
 _NEEDS_ESCAPE = re.compile(r"[^ -\[\]-~]")
 _TOKEN = re.compile(r"\\(?:[\\trs]|x[0-9a-f]{2}|u[0-9a-f]{4}|U[0-9a-f]{8})")
@@ -217,13 +223,19 @@ def escaped_diff(diff: Diff, max_lines: int | None = None) -> str:
 
     With ``max_lines`` the diff is cut after that many lines and the cut is marked; with ``None``
     nothing is cut (the ``show --diff --json`` string; the caller has already refused a diff over
-    ``display.max_lines``); then a line over ``FIELD_LINE_CHARS`` characters is cut and marked too.
-    The full string (``None``) never cuts.
+    ``display.max_lines``). A line is never cut in either mode: a hunk line the limit accepts (at
+    most ``MAX_HUNK_LINE_BYTES`` bytes of text with its terminator) is shown whole, and a longer
+    one is refused before a diff exists, so the two modes show every line identically.
     """
     lines = diff_display_lines(diff)
     if max_lines is None:
         return "".join(_escape_one_line(x) + "\n" for x in lines)
-    return "".join(x + "\n" for x in _escape_lines_cut(lines, max_lines))
+    if isinstance(max_lines, bool) or max_lines < 1:
+        raise ValueError("max_lines must be a positive integer")
+    out = [_escape_one_line(x) for x in lines[:max_lines]]
+    if len(lines) > max_lines:
+        out.append(cut_marker(len(lines) - max_lines, "lines"))
+    return "".join(x + "\n" for x in out)
 
 
 # --- the review view ------------------------------------------------------------------------------
@@ -271,6 +283,18 @@ def _check_warnings(warnings: Sequence[str]) -> None:
             raise ValueError(f"unknown warning {name!r}")
 
 
+def _id(value: str, regex: re.Pattern[str], name: str) -> str:
+    if not isinstance(value, str) or regex.fullmatch(value) is None:
+        raise ValueError(f"{name} is not a valid id")
+    return value
+
+
+def _tier(value: str | None) -> str | None:
+    if value is not None and value not in TIERS:
+        raise ValueError(f"unknown tier {value!r}")
+    return value
+
+
 def _int(value: int, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer")
@@ -281,11 +305,15 @@ def review_view(view: ReviewInput) -> str:
     """The Review view text: header, rationale, candidate, findings, diff (when present) and
     warnings. Ends with a newline. Every untrusted string goes through the escape."""
     _check_warnings(view.warnings)
+    if view.state not in idgrammar.STATES:
+        raise ValueError(f"unknown state {view.state!r}")
+    findings = [(_id(i, idgrammar.FINDING_RE, "finding id"), title) for i, title in view.findings]
     out = [
         f"proposal: {_one(view.proposal_id)}",
-        f"retro: {_one(view.retro_id)} candidate: {_one(view.candidate_id)}",
+        f"retro: {_id(view.retro_id, idgrammar.RETRO_ID_RE, 'retro id')}",
+        f"candidate: {_id(view.candidate_id, idgrammar.CANDIDATE_RE, 'candidate id')}",
         f"target: {_one(view.target_path)}",
-        f"tier: {_one(view.tier)}",
+        f"tier: {_one(_tier(view.tier))}",
         f"risk: {_one(view.risk)} (tool-written)",
         f"revision: {_int(view.revision, 'revision')}",
         f"state: {_one(view.state)}",
@@ -300,13 +328,10 @@ def review_view(view: ReviewInput) -> str:
     out.append("== model text from retro: candidate ==")
     out += _gutter(_escape_lines_cut(view.candidate_text.split("\n"), view.max_lines))
     out.append("== model text from retro: cited findings ==")
-    if not view.findings:
+    if not findings:
         out.append(GUTTER + ABSENT)
-    for finding_id, title in view.findings:
-        out.append(
-            f"{GUTTER}{escape_line_cut(finding_id, SHORT_FIELD_CHARS)}: "
-            f"{escape_line_cut(title, TITLE_CHARS)}"
-        )
+    for finding_id, title in findings:
+        out.append(f"{GUTTER}{finding_id}: {escape_line_cut(title, TITLE_CHARS)}")
     if view.diff is not None:
         d = view.diff
         out.append(
@@ -325,10 +350,12 @@ def confirmation_summary(
     """The one line directly above the prompt: tier, ``+added -removed``, warnings and the first
     12 hex characters of the plan hash."""
     _check_warnings(warnings)
+    if tier not in TIERS:
+        raise ValueError(f"unknown tier {tier!r}")
     if not re.fullmatch(r"[0-9a-f]{12,64}", plan_sha256):
         raise ValueError("plan_sha256 must be lowercase hex")
     names = ", ".join(warnings) or "none"
     return (
-        f"tier {escape_line_cut(tier, SHORT_FIELD_CHARS)}; +{_int(added, 'added')} "
+        f"tier {tier}; +{_int(added, 'added')} "
         f"-{_int(removed, 'removed')}; warnings: {names}; plan {plan_sha256[:12]}"
     )

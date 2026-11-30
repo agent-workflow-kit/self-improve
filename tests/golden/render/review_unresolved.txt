@@ -1,5 +1,6 @@
 proposal: sp-k3m7q2xa
-retro: ra-1a2b3c4d candidate: c1
+retro: ra-qa2b3c4d
+candidate: c1
 target: \<none>
 tier: \<none>
 risk: high (tool-written)
