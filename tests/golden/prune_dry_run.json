@@ -1,0 +1,12 @@
+{
+  "dry_run": true,
+  "recoveries": [],
+  "removed": {
+    "backups": 0,
+    "proposals": 1,
+    "session_artifacts": 0,
+    "sessions": 0,
+    "temp_files": 0
+  },
+  "warnings": []
+}
