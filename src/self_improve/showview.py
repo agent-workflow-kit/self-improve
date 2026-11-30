@@ -384,7 +384,7 @@ def build(
     if obj["last_revision_error"] is not None:
         names.add("last_revision_failed")
     # TODO(#18): retro_redacted needs the retro's redacted count, which the snapshot does not keep.
-    # TODO(#25): context_truncated and context_skipped need the staging result of the last run.
+    names.update(proposals.stored_context_warnings(p))
     # TODO(#34): weaker_apply_guarantee comes from the apply sequence's outcome.
     warnings = tuple(w for w in render.WARNINGS if w in names)
     if info is not None:

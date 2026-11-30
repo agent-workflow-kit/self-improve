@@ -903,3 +903,30 @@ def test_list_does_not_read_the_model_text_columns(
     assert "FROM proposals" in sql
     for column in ("replacements", "rationale", "plan_sha256", "context_paths"):
         assert column not in sql
+
+
+def test_show_reports_the_staged_context_warnings(
+    capsys: pytest.CaptureFixture[str], db: store.Store, isolated_environment: Path
+) -> None:
+    path = write_target(isolated_environment)
+    ready_with_target(db, path)
+    with db.write() as tx:
+        tx.execute(
+            "UPDATE proposals SET context_warnings = ?",
+            ['["context_truncated","context_skipped"]'],
+        )
+    doc = json.loads(run(capsys, "--json", "show", "sp-aaaaaaaa")[1])
+    assert doc["warnings"] == ["context_truncated", "context_skipped"]
+    assert_valid(doc, "cli/show.json")
+
+
+@pytest.mark.parametrize("bad", ["not json", '["other"]', '{"a": 1}', '"context_skipped"'])
+def test_show_fails_closed_on_a_damaged_context_warnings_value(
+    capsys: pytest.CaptureFixture[str], db: store.Store, isolated_environment: Path, bad: str
+) -> None:
+    path = write_target(isolated_environment)
+    ready_with_target(db, path)
+    with db.write() as tx:
+        tx.execute("UPDATE proposals SET context_warnings = ?", [bad])
+    code, out, _ = run(capsys, "--json", "show", "sp-aaaaaaaa")
+    assert code == 12 and "other" not in out

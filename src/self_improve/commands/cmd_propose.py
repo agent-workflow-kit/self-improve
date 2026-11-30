@@ -99,7 +99,7 @@ def error_document(error: CliError) -> dict[str, Any]:
 def _model_step_missing(prepared: prepare.Prepared) -> None:
     """Stands in until the drafting stage lands: the row fails closed, nothing is started.
 
-    TODO(#25): stage ``request.json``, the target and the context files, and the prompt file.
+    Staging is ``staging.stage_prepared(prepared)`` (issue #25); #26 calls it, then cleans up.
     TODO(#26): start, adopt and collect the session (reuses ``prepared.gate``).
     TODO(#29): the ``pre-draft`` hook, artifact validation, ``--again`` promotion and the
     ``post-attention`` hook; this function is replaced by the real step.

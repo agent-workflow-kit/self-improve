@@ -211,9 +211,16 @@ def _migrate_2(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE proposals ADD COLUMN again INTEGER NOT NULL DEFAULT 0")
 
 
+def _migrate_3(conn: sqlite3.Connection) -> None:
+    # #25: the closed ``context_truncated`` / ``context_skipped`` names of the last staged run, a
+    # JSON array; ``show`` reads them (the warnings of a review view).
+    conn.execute("ALTER TABLE proposals ADD COLUMN context_warnings TEXT")
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "initial schema", _migrate_1),
     Migration(2, "proposal again flag", _migrate_2),
+    Migration(3, "staged context warnings", _migrate_3),
 )
 """Append only. TODO(#18, #26, #28, #32, #34, #35, #37, #38): each owns at most one
 numbered migration here for the columns or tables it needs. #7 (audit pairs and the hash-only

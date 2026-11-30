@@ -134,6 +134,7 @@ COLUMNS = (
     "target_size", "pre_sha256", "post_sha256", "source", "revision", "runs", "outcome",
     "rationale", "replacements", "plan_sha256", "labels", "csession_id", "cost_usd", "num_turns",
     "created_at", "updated_at", "drafted_at", "applied_at", "undone_at", "finished_at", "again",
+    "context_warnings",
 )  # fmt: skip
 _SELECT = "SELECT " + ", ".join(COLUMNS) + " FROM proposals"
 _NEWEST = " ORDER BY created_at DESC, id DESC LIMIT 1"
@@ -516,6 +517,46 @@ def _json_value(column: str, value: object) -> object:
     if isinstance(value, (str, bytes)):
         raise ValueError(f"{column} takes a list or an object, not text")
     return json.dumps(value, separators=(",", ":"), sort_keys=True)
+
+
+CONTEXT_WARNING_NAMES = ("context_truncated", "context_skipped")
+"""The only names ``context_warnings`` may hold (``schemas/defs.json`` ``warning``)."""
+
+
+def set_context_warnings(
+    tx: sqlite3.Connection, proposal_id: str, names: Sequence[str], *, lease: Lease
+) -> None:
+    """Record which context warnings the last staged run had (a JSON array of closed names).
+
+    Not a state change: a row in ``drafting`` (first draft) or ``ready`` / ``no_change`` (an edit
+    run) keeps its state, fenced on the holder's ``lease``. ``show`` reads the names back.
+    """
+    if lease.object_id != proposal_id:
+        raise ValueError("the lease is for another object")
+    clean = [n for n in CONTEXT_WARNING_NAMES if n in set(names)]
+    if set(names) - set(CONTEXT_WARNING_NAMES):
+        raise ValueError("unknown context warning")
+    cas_proposal(
+        tx,
+        proposal_id,
+        expected=("drafting", "ready", "no_change"),
+        values={"context_warnings": json.dumps(clean, separators=(",", ":"))},
+        lease=lease,
+    )
+
+
+def stored_context_warnings(p: Proposal) -> tuple[str, ...]:
+    """The closed names stored by ``set_context_warnings``; a damaged value is a corrupt store."""
+    raw = p.data["context_warnings"]
+    if raw is None:
+        return ()
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        raise corrupt() from None
+    if not isinstance(value, list) or not set(value) <= set(CONTEXT_WARNING_NAMES):
+        raise corrupt()
+    return tuple(n for n in CONTEXT_WARNING_NAMES if n in value)
 
 
 def transition(

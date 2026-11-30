@@ -11,6 +11,7 @@ through ``stdin`` or files, never through argv or env.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import errno
 import math
@@ -813,3 +814,123 @@ def crontab_read() -> CrontabResult:
 def crontab_write(data: bytes) -> CrontabResult:
     """``crontab -`` with ``data`` on stdin: replaces the user's crontab."""
     return _crontab_call(["-"], data)
+
+
+# --- Randomness and private staged files (issue #25) -------------------------------------------
+# The only place that reads the OS random source for tokens and that creates the staged run
+# files. Everything is relative to a directory descriptor and never follows a link, so a swapped
+# component can only fail, never redirect a write. Tests patch ``random_bytes`` by attribute.
+
+RANDOM_MIN_BYTES = 16
+"""128 bits: the least a token or a fence id may be drawn from."""
+_PRIVATE_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NOCTTY | _CLOEXEC
+_PRIVATE_NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NOCTTY | _CLOEXEC
+
+
+def random_bytes(count: int) -> bytes:
+    """``count`` bytes (at least ``RANDOM_MIN_BYTES``) from the operating system's random source."""
+    if isinstance(count, bool) or not isinstance(count, int) or count < RANDOM_MIN_BYTES:
+        raise ValueError(f"at least {RANDOM_MIN_BYTES} random bytes are needed")
+    return os.urandom(count)
+
+
+def random_token(count: int = 24) -> str:
+    """A URL-safe token of ``[A-Za-z0-9_-]`` drawn from ``count`` random bytes (no padding)."""
+    raw = random_bytes(count)
+    if len(raw) != count:  # a patched source must keep the contract
+        raise ValueError("the random source returned the wrong number of bytes")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def open_private_dir(path: str) -> int:
+    """Open the existing directory ``path`` (its last component is never a symlink) for use as a
+    directory descriptor; it must be owned by this user and have mode 0700, else ``OSError``."""
+    fd = os.open(path, _PRIVATE_DIR)
+    try:
+        _check_private_dir(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _check_private_dir(fd: int) -> None:
+    info = os.fstat(fd)
+    if (
+        not stat_module.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat_module.S_IMODE(info.st_mode) != 0o700
+    ):
+        raise PermissionError(errno.EACCES, "not a private directory of this user")
+
+
+def make_private_dir_at(dir_fd: int, name: str, *, exist_ok: bool = False) -> int:
+    """Create (or, with ``exist_ok``, reopen) the 0700 directory ``name`` below ``dir_fd`` and
+    return a descriptor for it. A link, a foreign owner or another mode is ``OSError``."""
+    try:
+        os.mkdir(name, 0o700, dir_fd=dir_fd)
+    except FileExistsError:
+        if not exist_ok:
+            raise
+    fd = os.open(name, _PRIVATE_DIR, dir_fd=dir_fd)
+    try:
+        if os.fstat(fd).st_mode & 0o7777 != 0o700 and os.fstat(fd).st_uid == os.geteuid():
+            os.fchmod(fd, 0o700)  # a directory this call just made, under a strict umask
+        _check_private_dir(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def open_private_dir_at(dir_fd: int, name: str) -> int:
+    """Open the existing 0700 directory ``name`` below ``dir_fd`` without following a link."""
+    fd = os.open(name, _PRIVATE_DIR, dir_fd=dir_fd)
+    try:
+        _check_private_dir(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def write_private_file_at(dir_fd: int, name: str, data: bytes) -> None:
+    """Create ``name`` below ``dir_fd`` with mode 0600 (``O_EXCL``, never following a link) and
+    write ``data``; an existing name is ``FileExistsError``. The file is single-linked and
+    complete (or removed again) when this returns."""
+    if "/" in name or name in ("", ".", ".."):
+        raise ValueError("a staged file name is one path component")
+    fd = os.open(name, _PRIVATE_NEW_FILE, 0o600, dir_fd=dir_fd)
+    try:
+        os.fchmod(fd, 0o600)  # the mode argument is cut by the umask only, never widened
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+    except BaseException:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=dir_fd)
+        raise
+    os.close(fd)
+
+
+def unlink_at(dir_fd: int, name: str) -> None:
+    """Remove the file ``name`` below ``dir_fd``; absent is fine, a directory is refused."""
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(name, dir_fd=dir_fd)
+
+
+def rmdir_at(dir_fd: int, name: str) -> bool:
+    """Remove the empty directory ``name`` below ``dir_fd``; ``False`` when it is absent or not
+    empty (nothing else is removed)."""
+    try:
+        os.rmdir(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+            return False
+        raise
+    return True
