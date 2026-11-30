@@ -30,11 +30,13 @@ DOCUMENT_STEPS = [
     (CS, "resume", ["resume", "cs-abcdefgh", "--json"], PIN + "resume.json"),
     (CS, "resume_dry_run", RESUME_DRY, PIN + "exec-dry-run.json"),
     (CS, "stop", ["stop", "cs-abcdefgh", "--grace", "5s", "--json"], PIN + "stop.json"),
+    (CS, "forget", ["forget", "cs-abcdefgh", "--purge", "--json"], PIN + "forget.json"),
+    (CS, "forget", ["forget", "cs-abcdefgh", "--json"], PIN + "forget.json"),
+    (CS, "forget", ["forget", "cs-abcdefgh", "--purge", "--dry-run", "--json"],
+     PIN + "forget.json"),
     (SA, "retro_list", ["retro", "list", "--json"], "pinned/retro-list.json"),
     (SA, "retro_show", ["retro", "show", "ra-abcdefgh", "--json"], "pinned/retro-show.json"),
 ]  # fmt: skip
-# forget prints the real document (claude-session schemas/cli/forget.json), which is not pinned
-# yet: #28 pins it (todo marker in the fake).
 PLAIN_STEPS = [
     (CS, "forget", ["forget", "cs-abcdefgh", "--purge", "--json"]),
 ]
@@ -144,6 +146,17 @@ def test_stop_and_forget_failures_print_their_objects(
     fake_script.fail(CS, "forget", code=12)
     forget = doc_of(call(fakebin, CS, ["forget", SESSION_ID, "--purge", "--json"]))
     assert forget["forgotten"][0]["purged"] is False
+    assert errors(forget, PIN + "forget.json") == []
+
+
+def test_forget_of_a_forgotten_session_exits_10_with_the_not_found_envelope(
+    fake_script: FakeScript, fakebin: Path
+) -> None:
+    """claude-session cs-interface (forget): a retry after ``purged: false`` exits 10."""
+    fake_script.fail(CS, "forget", code=10)
+    r = call(fakebin, CS, ["forget", SESSION_ID, "--purge", "--json"])
+    assert r.returncode == 10 and errors(doc_of(r), ENVELOPE) == []
+    assert doc_of(r)["error"]["code"] == "not_found"
 
 
 @pytest.mark.parametrize(("tool", "step", "argv"), PLAIN_STEPS)
@@ -176,6 +189,48 @@ def test_the_stop_and_forget_defaults_follow_the_real_schemas(
     assert forget["skipped"] == [] and forget["forgotten"][0]["purged"] is True
     plain = doc_of(call(fakebin, CS, ["forget", SESSION_ID, "--json"]))
     assert "purged" not in plain["forgotten"][0]
+
+
+@pytest.mark.parametrize(
+    ("variant", "fields"),
+    [
+        ("live", {"already_final": False, "canceled": False, "recorded_by_stop": False,
+                  "outcome": "killed", "end_reason": "stopped", "run_exit_code": 15}),
+        ("canceled", {"already_final": False, "canceled": True, "recorded_by_stop": False,
+                      "outcome": "not-started", "end_reason": "canceled", "run_exit_code": 12}),
+        ("orphan", {"already_final": False, "canceled": False, "recorded_by_stop": True,
+                    "outcome": "lost", "run_exit_code": 17}),
+    ],
+)  # fmt: skip
+def test_the_stop_variants_follow_the_real_stopper(
+    fake_script: FakeScript, fakebin: Path, variant: str, fields: dict[str, Any]
+) -> None:
+    fake_script.script(CS, "stop", {"variant": variant})
+    r = call(fakebin, CS, ["stop", SESSION_ID, "--grace", "5s", "--json"])
+    doc = doc_of(r)
+    assert r.ok and errors(doc, PIN + "stop.json") == []
+    assert {k: doc[k] for k in fields} == fields and doc["ended"] is True
+    assert bool(doc["signals"]) is (variant != "canceled")
+    if variant == "orphan":
+        assert [s["role"] for s in doc["signals"]] == ["child"]
+
+
+def test_status_labels_are_what_the_last_start_set_sorted_with_the_kind(
+    fake_script: FakeScript, fakebin: Path
+) -> None:
+    argv = ["status", SESSION_ID, "--json"]
+    assert doc_of(call(fakebin, CS, argv))["labels"] == ["kind=improve"]
+    start = ["start", "--label", "owner=self-improve", "--label", "proposal=sp-aaaaaaaa",
+             "--label", "retro=ra-abcdefgh", "--json"]  # fmt: skip
+    call(fakebin, CS, start)
+    doc = doc_of(call(fakebin, CS, argv))
+    assert doc["labels"] == [
+        "kind=improve",
+        "owner=self-improve",
+        "proposal=sp-aaaaaaaa",
+        "retro=ra-abcdefgh",
+    ]
+    assert errors(doc, PIN + "status.json") == []
 
 
 def test_version_steps(fake_script: FakeScript, fakebin: Path) -> None:

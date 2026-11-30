@@ -5,7 +5,18 @@ from __future__ import annotations
 import argparse
 import sqlite3
 
-from .. import applyflow, config, gateway, idgrammar, proposals, retention, store
+from .. import (
+    applyflow,
+    config,
+    gateway,
+    idgrammar,
+    proposals,
+    recovery,
+    retention,
+    sessioncleanup,
+    statedir,
+    store,
+)
 from ..errors import CliError
 from ..proposals import Proposal
 from .base import STATE_CHANGING, Command, Invocation
@@ -33,9 +44,8 @@ def _load(conn: sqlite3.Connection, ref: str) -> Proposal:
 
 def run(inv: Invocation) -> int:
     retention.check_decision_ids(inv.decision_ids)  # exit 2 wins over an unsafe config (exit 20)
-    config.load(strict=True)
+    cfg = config.load(strict=True)
     ref: str = inv.args.proposal_id
-    # TODO(#32): apply and lease recovery runs here first (never under --dry-run).
     if inv.dry_run:
         db = store.open_store(read_only=True)
         if db is None:
@@ -51,6 +61,12 @@ def run(inv: Invocation) -> int:
             inv.say(f"would reject {p.id} ({p.state})")
         return 0
     with store.open_store() as db:
+        # apply and drafting-session recovery runs first (never under --dry-run)
+        recovered = recovery.recover_all(db, statedir.StateDir(db.path.parent), cfg)
+        for warning in recovered.warnings:
+            inv.note(f"warning: {warning}")
+        for note in recovered.notes:
+            inv.note(note)
         with db.write() as tx:
             current = _load(tx, ref)
             _check_state(current)
@@ -59,7 +75,9 @@ def run(inv: Invocation) -> int:
             assert after is not None
             # Built inside the transaction: a stored row the output cannot show rolls back.
             document = proposals.to_object(after)
-        # TODO(#28): forget the draft session (claude-session forget --purge); retried by prune.
+        # The draft session is forgotten after the row is committed (best effort, never blocks
+        # the result; ``prune`` retries a failure).
+        sessioncleanup.forget_after_state_entry(db, after)
         # TODO(#40): the post-attention hook for the new state.
         if not retention.log_entered(after, inv.actor, inv.decision_ids):
             inv.note("warning: the log record could not be written")

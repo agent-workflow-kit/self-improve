@@ -716,8 +716,8 @@ def note_revision_error(
 
 RUN_OPEN = "open"
 """The ``runs.state`` of a run that was recorded and not yet closed. A closed run holds
-claude-session's final state (``exited``, ``killed``, ...); recovery (issues #28 and #32) looks for
-open rows."""
+claude-session's final state (``exited``, ``killed``, ...); recovery (issue #28) closes open rows
+and the ``edit`` command (issue #32) validates a finished one."""
 RUN_KINDS = ("draft", "edit")
 _SESSION_ID = re.compile(r"cs-[a-z2-7]{8}")
 _RUN_TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}")
@@ -732,9 +732,11 @@ def record_run(
     run_token: str,
     csession_id: str,
     lease: Lease,
+    target_sha256: str | None = None,
 ) -> None:
     """Store the session id and the run on the proposal and insert the open ``runs`` row, in one
-    transaction, fenced on the holder's lease.
+    transaction, fenced on the holder's lease. ``target_sha256`` is the hash of the target bytes
+    the run staged: recovery of a finished run needs it (issue #28).
 
     A first draft (``kind="draft"``) needs the row in ``drafting`` and sets ``csession_id``; an
     edit needs ``ready`` or ``no_change`` and the same stored session. ``runs`` becomes ``run``
@@ -748,6 +750,8 @@ def record_run(
         raise ValueError("bad session id or run token")
     if not isinstance(run, int) or isinstance(run, bool) or not 1 <= run <= 1000:
         raise ValueError("bad run number")
+    if target_sha256 is not None:
+        _sha(target_sha256, "target_sha256")
     expected = ("drafting",) if kind == "draft" else ("ready", "no_change")
     values: dict[str, Any] = {"runs": run}
     if kind == "draft":
@@ -761,9 +765,9 @@ def record_run(
     cas_proposal(tx, proposal_id, expected=expected, values=values, lease=lease)
     try:
         tx.execute(
-            "INSERT INTO runs (proposal_id, run_number, kind, run_token, csession_id, state)"
-            " VALUES (?, ?, ?, ?, ?, ?)",
-            (proposal_id, run, kind, run_token, csession_id, RUN_OPEN),
+            "INSERT INTO runs (proposal_id, run_number, kind, run_token, csession_id, state,"
+            " target_sha256) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (proposal_id, run, kind, run_token, csession_id, RUN_OPEN, target_sha256),
         )
     except sqlite3.IntegrityError:
         raise ValueError("this run is already recorded") from None

@@ -320,3 +320,46 @@ def test_a_dry_run_stop_document_validates() -> None:
 def test_a_bad_stop_document_is_refused(change: dict[str, Any]) -> None:
     with pytest.raises(csdocs.DocError):
         csdocs.parse_stop(dump({**fake.stop_doc(1), **change}))
+
+
+# --- forget (issue #28) -----------------------------------------------------------------------
+
+
+def test_the_fake_forget_documents_validate_and_are_read() -> None:
+    for purge, purged in ((False, True), (True, True), (True, False)):
+        doc = fake.forget_doc(False, purge, purged)
+        assert schemacheck.errors(doc, PIN + "forget.json") == []
+        got = csdocs.parse_forget(dump(doc))
+        assert got.csession_id == ID and got.purged is (purged if purge else None)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"forgotten": []}, {"forgotten": [{"csession_id": "x"}]}, {"dry_run": "no"},
+     {"forgotten": [{"csession_id": ID, "forgotten_at": "t", "delete_after": "t", "purged": 1}]},
+     {"forgotten": [fake.forget_doc()["forgotten"][0]] * 2}, {"skipped": None}],
+)  # fmt: skip
+def test_a_bad_forget_document_is_refused(change: dict[str, Any]) -> None:
+    with pytest.raises(csdocs.DocError):
+        csdocs.parse_forget(dump({**fake.forget_doc(), **change}))
+
+
+def test_a_forget_document_for_another_session_is_refused() -> None:
+    doc = fake.forget_doc()
+    doc["forgotten"][0]["csession_id"] = "cs-bcdefghi"
+    got = csdocs.parse_forget(dump(doc))
+    assert got.csession_id == "cs-bcdefghi"  # the caller compares it with the id it asked for
+
+
+def test_status_carries_its_labels_and_session_directory() -> None:
+    doc = fake.status(1)
+    doc["labels"] = ["owner=self-improve", "proposal=sp-aaaaaaaa"]
+    got = csdocs.parse_status(dump(doc))
+    assert got.labels == ("owner=self-improve", "proposal=sp-aaaaaaaa")
+    assert got.csession_dir == "/fake/csession"
+
+
+def test_status_labels_must_be_a_list_of_strings() -> None:
+    for labels in ("owner=x", [1], None):
+        with pytest.raises(csdocs.DocError):
+            csdocs.parse_status(dump({**fake.status(1), "labels": labels}))

@@ -53,6 +53,8 @@ from . import (
     targets,
 )
 from .errors import CliError
+from .leases import Lease
+from .store import Store
 
 if TYPE_CHECKING:
     from .prepare import Prepared
@@ -90,6 +92,50 @@ class Failure(Exception):
 
 def _invalid() -> Failure:
     return Failure("artifact_invalid")
+
+
+@dataclass(frozen=True)
+class Basis:
+    """What validation needs of the proposal's drafting call: ``Basis.of(prepared)`` on the live
+    path, and rebuilt by recovery (``recovery.py``) from the stored row, the stored hash of the
+    staged target and the target as it is on disk now (its hash must equal that stored hash).
+
+    ``skills`` are the skills whose marker is accepted: the one launched on the live path; the
+    bundled one and the configured one in recovery, which does not know the ``--skill`` flag."""
+
+    cfg: config.Config
+    skills: tuple[str, ...]
+    data: bytes
+    """The staged target bytes (the safe open's one read)."""
+    path: str
+    tier: str
+    proposal_id: str
+    budget: parse.ParseBudget
+
+    @classmethod
+    def of(cls, prepared: Prepared) -> Basis:
+        return cls(
+            prepared.cfg,
+            (prepared.launch.skill,),
+            prepared.resolved.opened.data,
+            prepared.resolved.path,
+            prepared.resolved.tier,
+            prepared.row.id,
+            prepared.budget,
+        )
+
+
+@dataclass(frozen=True)
+class Identity:
+    """The echoes the artifact must carry: this run's proposal, token and staged target hash."""
+
+    proposal_id: str
+    run_token: str
+    target_sha256: str
+
+    @classmethod
+    def of(cls, staged: staging.Staged) -> Identity:
+        return cls(staged.proposal_id, staged.run_token, staged.target.sha256)
 
 
 # --- steps 2 and 3: the frozen file -----------------------------------------------------------
@@ -187,12 +233,12 @@ def parse_document(raw: bytes) -> Document:
 # --- steps 5 and 6: identity and marker -------------------------------------------------------
 
 
-def check_identity(doc: Document, staged: staging.Staged) -> None:
+def check_identity(doc: Document, identity: Identity) -> None:
     """Step 5. The echoes must be this run's: an artifact of an earlier run has the old token."""
     same = (
-        hmac.compare_digest(doc.proposal_id.encode(), staged.proposal_id.encode())
-        and hmac.compare_digest(doc.run_token.encode(), staged.run_token.encode())
-        and hmac.compare_digest(doc.target_sha256.encode(), staged.target.sha256.encode())
+        hmac.compare_digest(doc.proposal_id.encode(), identity.proposal_id.encode())
+        and hmac.compare_digest(doc.run_token.encode(), identity.run_token.encode())
+        and hmac.compare_digest(doc.target_sha256.encode(), identity.target_sha256.encode())
     )
     if not same:
         raise Failure("identity_mismatch")
@@ -215,9 +261,25 @@ def expected_marker(cfg: config.Config, skill: str) -> str:
     return text[:-1] if text.endswith("\n") else text
 
 
-def check_marker(doc: Document, expected: str) -> None:
-    if not hmac.compare_digest(doc.marker.encode(), expected.encode()):
+def check_marker(doc: Document, expected: str | tuple[str, ...]) -> None:
+    accepted = (expected,) if isinstance(expected, str) else expected
+    if not any(hmac.compare_digest(doc.marker.encode(), one.encode()) for one in accepted):
         raise Failure("marker_mismatch")
+
+
+def expected_markers(cfg: config.Config, skills: tuple[str, ...]) -> tuple[str, ...]:
+    """The markers of ``skills`` (one on the live path). A skill whose marker cannot be had is
+    left out; with none left the first failure is raised (``artifact_invalid``)."""
+    found: list[str] = []
+    first: Failure | None = None
+    for skill in dict.fromkeys(skills):
+        try:
+            found.append(expected_marker(cfg, skill))
+        except Failure as failure:
+            first = first or failure
+    if not found:
+        raise first or _invalid()
+    return tuple(found)
 
 
 # --- step 7: the edit rules -------------------------------------------------------------------
@@ -233,20 +295,20 @@ def edit_limits(cfg: config.Config) -> edit.EditLimits:
     )
 
 
-def apply_edit(prepared: Prepared, doc: Document) -> edit.EditResult:
+def apply_edit(basis: Basis, doc: Document) -> edit.EditResult:
     """The edit rules on the bytes the target check read (staged, never re-read here)."""
-    cfg = prepared.cfg
+    cfg = basis.cfg
     try:
         return edit.apply_pairs(
-            prepared.resolved.opened.data,
+            basis.data,
             doc.pairs,
-            name=prepared.resolved.path.rsplit("/", 1)[-1],
+            name=basis.path.rsplit("/", 1)[-1],
             limits=edit_limits(cfg),
             env=dict(os.environ),
             mask_env=cfg.get("redaction.mask_env"),
             home=gateway.home_dir(),
             mode="draft",
-            budget=prepared.budget,
+            budget=basis.budget,
         )
     except edit.InvalidEdit as exc:
         raise Failure("invalid_edit", exc.rule) from None
@@ -255,22 +317,22 @@ def apply_edit(prepared: Prepared, doc: Document) -> edit.EditResult:
 # --- step 8: the target is still the staged one ------------------------------------------------
 
 
-def target_unchanged(prepared: Prepared, staged: staging.Staged) -> bool:
+def target_unchanged(basis: Basis, identity: Identity) -> bool:
     """Re-read the target through the no-follow walk of the safe open and compare the hash. A
     target that is gone, no longer a regular file, a link, unreadable (or a context that cannot be
     built) counts as changed.
     The content checks are skipped (``structural``): only the bytes matter here."""
     try:
-        ctx = resolve.build_context(prepared.cfg)
+        ctx = resolve.build_context(basis.cfg)
         opened = targets.safe_open(
-            prepared.resolved.path,
+            basis.path,
             max_bytes=ctx.max_bytes,
             roots=ctx.roots,
             structural=True,
         )
     except (CliError, OSError, targets.PathError):
         return False
-    return hmac.compare_digest(opened.identity.sha256, staged.target.sha256)
+    return hmac.compare_digest(opened.identity.sha256, identity.target_sha256)
 
 
 # --- the result -------------------------------------------------------------------------------
@@ -286,37 +348,41 @@ class Validated:
 
 def validate(prepared: Prepared, staged: staging.Staged, collected: Collected) -> Validated:
     """Steps 1 to 8. Raises ``Failure``; any other exception is ``artifact_invalid`` (caller)."""
+    return validate_basis(Basis.of(prepared), Identity.of(staged), collected)
+
+
+def validate_basis(basis: Basis, identity: Identity, collected: Collected) -> Validated:
+    """Steps 1 to 8 for a ``Basis`` and an ``Identity`` (the live call's, or recovery's)."""
     frozen = collected.artifact
     if collected.implicit or frozen is None:
         raise Failure("no_artifact")
     doc = parse_document(read_frozen(frozen))
-    check_identity(doc, staged)
-    check_marker(doc, expected_marker(prepared.cfg, prepared.launch.skill))
-    pre = prepared.resolved.opened
+    check_identity(doc, identity)
+    check_marker(doc, expected_markers(basis.cfg, basis.skills))
     fields: dict[str, Any] = {
         "revision": REVISION,
         "outcome": doc.outcome,
         "rationale": doc.rationale,
-        "pre_sha256": staged.target.sha256,
-        "target_sha256": staged.target.sha256,
-        "target_size": len(pre.data),
+        "pre_sha256": identity.target_sha256,
+        "target_sha256": identity.target_sha256,
+        "target_size": len(basis.data),
     }
     if collected.cost_usd is not None:
         fields["cost_usd"] = collected.cost_usd
     if collected.num_turns is not None:
         fields["num_turns"] = collected.num_turns
     if doc.outcome == "edit":
-        result = apply_edit(prepared, doc)
+        result = apply_edit(basis, doc)
         fields["replacements"] = [{"old": old, "new": new} for old, new in doc.pairs]
         fields["post_sha256"] = result.post_sha256
         fields["plan_sha256"] = plan.Plan(
             action="accept",
-            proposal_id=prepared.row.id,
+            proposal_id=basis.proposal_id,
             revision=REVISION,
-            path=prepared.resolved.path,
-            tier=prepared.resolved.tier,
-            pre_sha256=staged.target.sha256,
-            size=len(pre.data),
+            path=basis.path,
+            tier=basis.tier,
+            pre_sha256=identity.target_sha256,
+            size=len(basis.data),
             edit_sha256=plan.edit_sha256(doc.pairs),
             post_sha256=result.post_sha256,
         ).sha256()
@@ -324,7 +390,7 @@ def validate(prepared: Prepared, staged: staging.Staged, collected: Collected) -
     else:
         fields["replacements"] = []
         event = "draft_no_change"
-    if not target_unchanged(prepared, staged):
+    if not target_unchanged(basis, identity):
         raise Failure("stale")
     return Validated(event, fields)
 
@@ -337,43 +403,58 @@ def _error(failure: Failure) -> CliError:
     return CliError(f"failed.{failure.reason}")
 
 
+def judge(basis: Basis, identity: Identity, collected: Collected) -> Validated | Failure:
+    """``validate_basis`` that never raises: a failed step is its ``Failure``, and any other
+    exception (an unreadable artifact) is ``artifact_invalid``, never exit 1."""
+    try:
+        return validate_basis(basis, identity, collected)
+    except Failure as failure:
+        return failure
+    except Exception:  # noqa: BLE001
+        return _invalid()
+
+
+def store_result(
+    db: Store,
+    lease: Lease,
+    proposal_id: str,
+    found: Validated | Failure,
+    collected: Collected,
+) -> None:
+    """Write the final state of a validated run (``ready`` or ``no_change``), ``stale`` or
+    ``failed`` with the failure's reason (and the run's cost and turns when known), fenced on the
+    holder's lease. The one writer for the live path and for recovery."""
+    if isinstance(found, Validated):
+        with db.write() as tx:
+            proposals.transition(tx, proposal_id, found.event, lease=lease, fields=found.fields)
+        return
+    costs: dict[str, Any] = {}
+    if collected.cost_usd is not None:
+        costs["cost_usd"] = collected.cost_usd
+    if collected.num_turns is not None:
+        costs["num_turns"] = collected.num_turns
+    with db.write() as tx:
+        if found.reason == "stale":
+            proposals.transition(tx, proposal_id, "draft_stale", lease=lease, fields=costs)
+        else:
+            proposals.transition(
+                tx, proposal_id, "draft_failed", lease=lease, reason=found.reason, fields=costs
+            )
+
+
 def artifact_step(prepared: Prepared, staged: staging.Staged, collected: Collected) -> None:
     """Validate the artifact and write the row's final state (``ready``, ``no_change``, ``failed``
     or ``stale``), then raise the failure's ``CliError`` for a failure. The lease is released by
     ``session.draft_step``."""
     try:
-        try:
-            done = validate(prepared, staged, collected)
-        except Failure as failure:
-            found = failure
-        except Exception:  # noqa: BLE001  (never exit 1: an unreadable artifact is an invalid one)
-            found = _invalid()
-        else:
-            with prepared.db.write() as tx:
-                proposals.transition(
-                    tx, prepared.row.id, done.event, lease=prepared.lease, fields=done.fields
-                )
-            return
-        costs: dict[str, Any] = {}
-        if collected.cost_usd is not None:
-            costs["cost_usd"] = collected.cost_usd
-        if collected.num_turns is not None:
-            costs["num_turns"] = collected.num_turns
-        with prepared.db.write() as tx:
-            if found.reason == "stale":
-                proposals.transition(
-                    tx, prepared.row.id, "draft_stale", lease=prepared.lease, fields=costs
-                )
-            else:
-                proposals.transition(
-                    tx, prepared.row.id, "draft_failed", lease=prepared.lease,
-                    reason=found.reason, fields=costs,
-                )  # fmt: skip
+        found = judge(Basis.of(prepared), Identity.of(staged), collected)
+        store_result(prepared.db, prepared.lease, prepared.row.id, found, collected)
     except BaseException as signal:
         if not isinstance(signal, Exception):  # a signal or an interrupt: fail the row, re-raise
             _fail_interrupted(prepared)
         raise
-    raise _error(found)
+    if isinstance(found, Failure):
+        raise _error(found)
 
 
 def _fail_interrupted(prepared: Prepared) -> None:
@@ -390,12 +471,17 @@ __all__ = [
     "Document",
     "Failure",
     "Validated",
+    "Basis",
+    "Identity",
     "apply_edit",
     "artifact_step",
     "check_identity",
     "check_marker",
     "edit_limits",
     "expected_marker",
+    "expected_markers",
+    "judge",
+    "store_result",
     "parse_document",
     "read_frozen",
     "target_unchanged",

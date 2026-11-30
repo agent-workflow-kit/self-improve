@@ -226,13 +226,28 @@ def _migrate_4(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE applies ADD COLUMN post_size INTEGER")
 
 
+def _migrate_5(conn: sqlite3.Connection) -> None:
+    # #28: the hash of the target a run staged (recovery validates a finished run against it) and
+    # the record of a draft session already forgotten (``prune`` retries only the others).
+    conn.execute("ALTER TABLE runs ADD COLUMN target_sha256 TEXT")
+    conn.execute(
+        """CREATE TABLE session_cleanup (
+            proposal_id TEXT PRIMARY KEY REFERENCES proposals (id) ON DELETE CASCADE,
+            csession_id TEXT NOT NULL,
+            result TEXT NOT NULL,
+            done_at TEXT NOT NULL
+        )"""
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "initial schema", _migrate_1),
     Migration(2, "proposal again flag", _migrate_2),
     Migration(3, "staged context warnings", _migrate_3),
     Migration(4, "apply post-image size", _migrate_4),
+    Migration(5, "run target hash and session cleanup", _migrate_5),
 )
-"""Append only. TODO(#18, #28, #32, #37, #38): each owns at most one
+"""Append only. TODO(#32, #37, #38): each owns at most one
 numbered migration here for the columns or tables it needs. #7 (audit pairs and the hash-only
 log) writes files, not state.db, and owns none."""
 
