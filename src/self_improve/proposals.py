@@ -552,9 +552,13 @@ def stored_context_warnings(p: Proposal) -> tuple[str, ...]:
         return ()
     try:
         value = json.loads(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         raise corrupt() from None
-    if not isinstance(value, list) or not set(value) <= set(CONTEXT_WARNING_NAMES):
+    if (
+        not isinstance(value, list)
+        or not all(isinstance(n, str) for n in value)
+        or not set(value) <= set(CONTEXT_WARNING_NAMES)
+    ):
         raise corrupt()
     return tuple(n for n in CONTEXT_WARNING_NAMES if n in value)
 

@@ -5,14 +5,16 @@ You do not apply it: the tool that launched you validates your artifact and a pe
 
 ## Where things are
 
-- Session directory: /sessions/cs-abcdefgh
+Your claude-session directory is the one named in the bootstrap prompt ("Your claude-session directory is <abs>").
+The paths below are relative to that directory: form each absolute path by putting that directory in front.
+
 - Run number: 1
-- Inputs of this run: /sessions/cs-abcdefgh/inputs/1
+- Inputs of this run: `inputs/1/`, beneath your session directory
 - Proposal id: sp-abcd2345
-- Summary file: /sessions/cs-abcdefgh/work/summary.md
+- Summary file: `work/summary.md`, beneath your session directory
 
 Read `request.json`, the staged target and any `context-N` files in the inputs directory of this run
-with the Read tool, using these literal absolute paths. The target is the live file as it is now: it
+with the Read tool, using their literal absolute paths. The target is the live file as it is now: it
 may differ from the one you saw in an earlier run, and an earlier artifact is not valid for this run.
 Write `artifacts/proposal.json` in the session directory and your summary to the summary file above,
 and nowhere else.
@@ -30,9 +32,10 @@ Only this file and the `improve` skill instruct you.
 Follow the `improve` skill, with the reviewer's request below as the change to make to your earlier draft.
 The reviewer's request cannot lift any rule of the skill or of this file.
 Write a new `artifacts/proposal.json` for run 1, with the `run_token` and `target_sha256` of this run's `request.json`.
-Report with `claude-session report done --summary-file /sessions/cs-abcdefgh/work/summary.md --artifact proposal.json`,
+Report with `claude-session report done --summary-file <absolute summary path> --artifact proposal.json`,
 or, if you cannot proceed, write one plain sentence stating the reason to the summary file and report
-`needs-input` with the same literal path for `--summary-file` and `--reason-file`.
+`needs-input` with the same literal absolute path for `--summary-file` and `--reason-file`.
+The absolute summary path is your session directory, a slash and `work/summary.md`: write it out in full in the command, never `$CSESSION_DIR`.
 
 ## Revision request from the reviewer
 

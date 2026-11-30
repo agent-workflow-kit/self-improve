@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from self_improve import cli, gateway, listing, proposals, render, showview, store
+from self_improve.errors import CliError
 from tests.fakes import FakeScript
 from tests.golden import Golden
 from tests.schemacheck import assert_valid
@@ -920,7 +921,22 @@ def test_show_reports_the_staged_context_warnings(
     assert_valid(doc, "cli/show.json")
 
 
-@pytest.mark.parametrize("bad", ["not json", '["other"]', '{"a": 1}', '"context_skipped"'])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "not json",
+        '["other"]',
+        '{"a": 1}',
+        '"context_skipped"',
+        "[[1]]",
+        "[{}]",
+        "[1]",
+        "[null]",
+        "[[]]",
+        "[" * 100_000 + "]" * 100_000,
+        '["context_skipped", {"x": 1}]',
+    ],
+)
 def test_show_fails_closed_on_a_damaged_context_warnings_value(
     capsys: pytest.CaptureFixture[str], db: store.Store, isolated_environment: Path, bad: str
 ) -> None:
@@ -930,3 +946,11 @@ def test_show_fails_closed_on_a_damaged_context_warnings_value(
         tx.execute("UPDATE proposals SET context_warnings = ?", [bad])
     code, out, _ = run(capsys, "--json", "show", "sp-aaaaaaaa")
     assert code == 12 and "other" not in out
+
+
+@pytest.mark.parametrize("bad", ["[[1]]", "[{}]", "[" * 100_000 + "]" * 100_000, "[1.5]"])
+def test_stored_context_warnings_fail_closed_without_echoing_the_value(bad: str) -> None:
+    row = proposals.Proposal({"context_warnings": bad})
+    with pytest.raises(CliError) as caught:
+        proposals.stored_context_warnings(row)
+    assert "1.5" not in str(caught.value)

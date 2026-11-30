@@ -422,29 +422,85 @@ def test_a_symlinked_proposal_directory_is_refused(
     assert list(outside.iterdir()) == []
 
 
-def test_an_existing_run_directory_is_never_reused(
+def test_a_stale_run_directory_is_replaced_not_a_bare_file_exists_error(
     state: statedir.StateDir, cfg: Any, screen: prepare.Screen
 ) -> None:
-    first = stage(state, cfg, screen)
-    marker = Path(first.inputs_dir, "target.md")
-    before = marker.read_bytes()
-    with pytest.raises(FileExistsError):
-        stage(state, cfg, screen)
-    assert marker.read_bytes() == before  # the first run's files are untouched
-    assert sorted(p.name for p in Path(first.inputs_dir).iterdir()) == [
+    (state.root / "inputs" / PID).mkdir(mode=0o700)
+    stale = state.root / "inputs" / PID / "1"
+    stale.mkdir(mode=0o700)
+    (stale / "request.json").write_text("old")
+    (stale / "left-over.txt").write_text("old")
+    staged = stage(state, cfg, screen)
+    assert sorted(p.name for p in Path(staged.inputs_dir).iterdir()) == [
         "request.json", "target.md",
     ]  # fmt: skip
+    assert request_of(staged)["proposal_id"] == PID
+    staged.cleanup()
+    assert listing(state) == [f"inputs/{PID}"]  # the proposal directory was not ours
 
 
-def test_a_pre_planted_file_name_is_not_followed(
+def test_a_stale_prompt_file_is_replaced(
+    state: statedir.StateDir, cfg: Any, screen: prepare.Screen
+) -> None:
+    stale = state.root / "prompts" / PID
+    stale.mkdir(parents=True, mode=0o700)
+    (stale / "run-1.md").write_text("old")
+    staged = stage(state, cfg, screen)
+    path = staged.write_prompt("draft", candidate=snapshot())
+    assert "old" not in Path(path).read_text()
+    staged.cleanup()
+    assert Path(path).exists() is False
+
+
+def test_a_stale_run_directory_with_a_subdirectory_is_refused_cleanly(
+    state: statedir.StateDir, cfg: Any, screen: prepare.Screen
+) -> None:
+    (state.root / "inputs" / PID).mkdir(mode=0o700)
+    stale = state.root / "inputs" / PID / "1"
+    stale.mkdir(mode=0o700)
+    (stale / "sub").mkdir(mode=0o700)
+    (stale / "request.json").write_text("old")
+    with pytest.raises(staging.StagingError):
+        stage(state, cfg, screen)
+    assert (stale / "sub").is_dir()  # nothing of it was followed or removed beyond files
+
+
+def test_a_stale_run_directory_that_is_a_link_is_refused_and_not_followed(
+    state: statedir.StateDir, cfg: Any, screen: prepare.Screen, tmp_path: Path
+) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    (outside / "keep").write_text("keep")
+    (state.root / "inputs" / PID).mkdir(mode=0o700)
+    os.symlink(outside, state.root / "inputs" / PID / "1")
+    with pytest.raises(staging.StagingError):
+        stage(state, cfg, screen)
+    assert (outside / "keep").read_text() == "keep"
+
+
+def test_a_pre_planted_link_in_the_run_directory_is_refused_not_followed(
     state: statedir.StateDir, cfg: Any, screen: prepare.Screen, tmp_path: Path
 ) -> None:
     victim = tmp_path / "victim"
     victim.write_text("keep")
+    (state.root / "inputs" / PID).mkdir(mode=0o700)
     run_dir = state.root / "inputs" / PID / "1"
-    run_dir.mkdir(parents=True, mode=0o700)
+    run_dir.mkdir(mode=0o700)
     os.symlink(victim, run_dir / "request.json")
-    with pytest.raises(FileExistsError):
+    with pytest.raises(staging.StagingError):
+        stage(state, cfg, screen)
+    assert victim.read_text() == "keep"
+    assert (run_dir / "request.json").is_symlink()
+
+
+def test_a_stale_prompt_that_is_not_a_regular_file_is_refused(
+    state: statedir.StateDir, cfg: Any, screen: prepare.Screen, tmp_path: Path
+) -> None:
+    victim = tmp_path / "victim"
+    victim.write_text("keep")
+    (state.root / "prompts" / PID).mkdir(mode=0o700)
+    os.symlink(victim, state.root / "prompts" / PID / "run-1.md")
+    with pytest.raises(staging.StagingError):
         stage(state, cfg, screen)
     assert victim.read_text() == "keep"
 
@@ -476,24 +532,23 @@ def test_the_prompt_file_is_private_and_under_the_proposal_directory(
     state: statedir.StateDir, cfg: Any, screen: prepare.Screen
 ) -> None:
     staged = stage(state, cfg, screen)
-    path = staged.write_prompt("draft", session_dir="/sessions/cs-abcdefgh", candidate=snapshot())
+    path = staged.write_prompt("draft", candidate=snapshot())
     assert Path(path) == state.root / "prompts" / PID / "run-1.md"
     info = Path(path).stat()
     assert stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
     assert stat.S_IMODE(Path(path).parent.stat().st_mode) == 0o700
     text = Path(path).read_text()
-    assert "/sessions/cs-abcdefgh/inputs/1" in text and PID in text
+    assert "inputs/1" in text and "work/summary.md" in text and PID in text
+    assert str(state.root) not in text  # session-relative: no absolute path of this machine
     with pytest.raises(FileExistsError):
-        staged.write_prompt("draft", session_dir="/sessions/cs-abcdefgh", candidate=snapshot())
+        staged.write_prompt("draft", candidate=snapshot())
 
 
 def test_a_revision_prompt_carries_the_instruction(
     state: statedir.StateDir, cfg: Any, screen: prepare.Screen
 ) -> None:
     staged = stage(state, cfg, screen, run=2)
-    path = staged.write_prompt(
-        "revise", session_dir="/sessions/cs-abcdefgh", candidate=snapshot(), instruction="Shorter."
-    )
+    path = staged.write_prompt("revise", candidate=snapshot(), instruction="Shorter.")
     assert Path(path).name == "run-2.md" and "Shorter." in Path(path).read_text()
 
 
@@ -504,7 +559,7 @@ def test_launch_flags_go_through_draft_launch_flags_with_only_paths_and_ids(
     staged = stage(state, cfg, screen, context=(ctx("/w/r.md"),))
     with pytest.raises(staging.StagingError):
         staged.launch_flags(launch)  # no prompt yet
-    path = staged.write_prompt("draft", session_dir="/sessions/cs-abcdefgh", candidate=snapshot())
+    path = staged.write_prompt("draft", candidate=snapshot())
     flags = staged.launch_flags(launch, labels=["k=v"])
     assert flags == draft.launch_flags(
         launch,
@@ -527,7 +582,7 @@ def test_cleanup_removes_every_file_and_directory(
     state: statedir.StateDir, cfg: Any, screen: prepare.Screen
 ) -> None:
     staged = stage(state, cfg, screen, context=(ctx("/w/r.md"),))
-    staged.write_prompt("draft", session_dir="/sessions/cs-abcdefgh", candidate=snapshot())
+    staged.write_prompt("draft", candidate=snapshot())
     assert listing(state) != []
     staged.cleanup()
     assert listing(state) == []
@@ -574,12 +629,32 @@ def test_a_failed_run_cleans_up_through_a_finally(
     state: statedir.StateDir, cfg: Any, screen: prepare.Screen
 ) -> None:
     staged = stage(state, cfg, screen)
-    staged.write_prompt("draft", session_dir="/sessions/cs-abcdefgh", candidate=snapshot())
+    staged.write_prompt("draft", candidate=snapshot())
     with pytest.raises(RuntimeError):
         try:
             raise RuntimeError("the run failed")
         finally:
             staged.cleanup()
+    assert listing(state) == []
+
+
+def test_cleanup_keeps_proposal_directories_it_did_not_create(
+    state: statedir.StateDir, cfg: Any, screen: prepare.Screen
+) -> None:
+    (state.root / "inputs" / PID).mkdir(mode=0o700)
+    (state.root / "prompts" / PID).mkdir(mode=0o700)
+    staged = stage(state, cfg, screen)
+    staged.write_prompt("draft", candidate=snapshot())
+    staged.cleanup()
+    assert listing(state) == [f"inputs/{PID}", f"prompts/{PID}"]
+
+
+def test_cleanup_removes_proposal_directories_it_created(
+    state: statedir.StateDir, cfg: Any, screen: prepare.Screen
+) -> None:
+    staged = stage(state, cfg, screen)
+    staged.write_prompt("draft", candidate=snapshot())
+    staged.cleanup()
     assert listing(state) == []
 
 
@@ -644,7 +719,6 @@ def test_a_bad_request_fails_the_hand_check_and_the_schema(fn: Callable[..., Non
 
 def test_the_prompt_and_staging_share_one_template_reading() -> None:
     assert prompt.PLACEHOLDERS == (
-        "session_dir",
         "run",
         "inputs_dir",
         "proposal_id",

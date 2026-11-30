@@ -25,8 +25,20 @@ Rules held here:
   relative to descriptors, so nothing is written outside the run's own directories;
 * the run token is fresh for every run (``gateway.random_token``).
 
-TODO(#26): start, adopt and collect; the first draft's session directory is not known before
-``claude-session start`` returns, see ``Staged.write_prompt``.
+The prompt is session-relative (``inputs/<run>``, ``work/summary.md``): the session directory is
+named in claude-session's bootstrap prompt, which only exists after ``start`` has taken the
+prompt file, so the prompt holds no absolute path and ``write_prompt`` needs no directory.
+
+A leftover run directory or prompt file of the same run (a crash before ``cleanup``) is removed
+first, descriptor-relative and without following links, when it holds regular files only; anything
+else is a ``StagingError``. ``cleanup`` removes only what this ``Staged`` created.
+
+TODO(#26): start, adopt and collect (call ``stage_prepared``, ``write_prompt`` and
+``launch_flags``, then ``Staged.cleanup()`` in a ``finally``). Also settle the run number: ``run``
+here and in ``request.json`` / ``inputs/<run>/`` must equal claude-session's run number, which
+claude-session allocates even when ``start --resume`` fails launch validation, so either count
+``runs`` for every started run (launch failure included) or take ``run`` from the start / resume
+output.
 TODO(#27): artifact validation reads ``Staged.run_token`` and ``Staged.target.sha256``.
 """
 
@@ -36,6 +48,7 @@ import hashlib
 import json
 import posixpath
 import re
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -201,6 +214,9 @@ class Staged:
     prompt_path: str | None = None
     _created_inputs: list[str] = field(default_factory=list)
     _created_prompt: list[str] = field(default_factory=list)
+    _made_prompt_dir: bool = False
+    _made_inputs_dir: bool = False
+    _made_run_dir: bool = False
 
     def input_paths(self) -> list[str]:
         """Absolute paths for ``--input-file``: ``request.json``, the target, then the context."""
@@ -214,22 +230,17 @@ class Staged:
         self,
         kind: prompt.Kind,
         *,
-        session_dir: str,
         candidate: Mapping[str, Any],
         instruction: str | None = None,
     ) -> str:
         """Build the prompt (``prompt.build``) and write it 0600 under ``prompts/<proposal_id>/``.
 
-        ``session_dir`` is claude-session's session directory (``csession_dir``). The returned
-        path is the ``--prompt-file`` of the start or the resume. A second call for the same run
-        fails (``FileExistsError``): a prompt is written once.
-
-        TODO(#26): for a first draft ``claude-session start`` allocates the session directory and
-        wants the prompt file at the same call; the caller must settle that order.
+        The text is session-relative and does not depend on the session directory (see the module
+        docstring). The returned path is the ``--prompt-file`` of the start or the resume. A second
+        call for the same run fails (``FileExistsError``): a prompt is written once.
         """
         text = prompt.build(
             kind,
-            session_dir=session_dir,
             run=self.run,
             proposal_id=self.proposal_id,
             candidate=candidate,
@@ -242,7 +253,8 @@ class Staged:
         finally:
             gateway.close_fd(root_fd)
         try:
-            mine = gateway.make_private_dir_at(top, self.proposal_id, exist_ok=True)
+            mine, made = _ensure_dir(top, self.proposal_id)
+            self._made_prompt_dir = self._made_prompt_dir or made
             try:
                 gateway.write_private_file_at(mine, name, text.encode("utf-8"))
             finally:
@@ -273,15 +285,38 @@ class Staged:
         """Remove the prompt file and the staged inputs of this run and their directories when
         empty. Idempotent; only names this module created are removed; a failure of one step
         does not stop the others."""
-        _remove(self.state, "prompts", self.proposal_id, None, self._created_prompt)
+        _remove(
+            self.state, "prompts", self.proposal_id, None, self._created_prompt,
+            made_run=False, made_proposal=self._made_prompt_dir,
+        )  # fmt: skip
         self._created_prompt.clear()
-        _remove(self.state, "inputs", self.proposal_id, str(self.run), self._created_inputs)
+        self._made_prompt_dir = False
+        _remove(
+            self.state, "inputs", self.proposal_id, str(self.run), self._created_inputs,
+            made_run=self._made_run_dir, made_proposal=self._made_inputs_dir,
+        )  # fmt: skip
         self._created_inputs.clear()
+        self._made_run_dir = self._made_inputs_dir = False
         self.prompt_path = None
 
 
+def _ensure_dir(parent_fd: int, name: str) -> tuple[int, bool]:
+    """The private directory ``name`` below ``parent_fd`` and whether this call created it."""
+    try:
+        return gateway.make_private_dir_at(parent_fd, name), True
+    except FileExistsError:
+        return gateway.open_private_dir_at(parent_fd, name), False
+
+
 def _remove(
-    state: StateDir, top: str, proposal_id: str, run: str | None, names: Sequence[str]
+    state: StateDir,
+    top: str,
+    proposal_id: str,
+    run: str | None,
+    names: Sequence[str],
+    *,
+    made_run: bool,
+    made_proposal: bool,
 ) -> None:
     try:
         root_fd = gateway.open_private_dir(str(state.root))
@@ -313,10 +348,12 @@ def _remove(
                             _quiet(gateway.unlink_at, run_fd, name)
                     finally:
                         gateway.close_fd(run_fd)
-                    _quiet(gateway.rmdir_at, mine, run)
+                    if made_run:
+                        _quiet(gateway.rmdir_at, mine, run)
         finally:
             gateway.close_fd(mine)
-        _quiet(gateway.rmdir_at, top_fd, proposal_id)
+        if made_proposal:
+            _quiet(gateway.rmdir_at, top_fd, proposal_id)
     finally:
         gateway.close_fd(top_fd)
 
@@ -425,8 +462,6 @@ def stage(
         "context": [{"name": name, "sha256": c.sha256} for c, name in chosen],
     }
     request_data = request_bytes(request)
-    if not isinstance(run, int) or isinstance(run, bool):
-        raise StagingError("the run number is not an integer")
 
     files: list[tuple[str, bytes]] = [(REQUEST_NAME, request_data), (target_name, opened.data)]
     files += [(name, c.opened.data) for c, name in chosen]
@@ -447,6 +482,7 @@ def stage(
         warnings=tuple(dict.fromkeys([*(w for w in carried_warnings if w in WARNINGS), *warnings])),
     )
     try:
+        _clear_stale(state, proposal_id, run)
         _write_inputs(staged, state, files)
     except BaseException:
         staged.cleanup()
@@ -461,9 +497,11 @@ def _write_inputs(staged: Staged, state: StateDir, files: Sequence[tuple[str, by
     finally:
         gateway.close_fd(root_fd)
     try:
-        mine = gateway.make_private_dir_at(top, staged.proposal_id, exist_ok=True)
+        mine, made = _ensure_dir(top, staged.proposal_id)
+        staged._made_inputs_dir = made
         try:
             run_fd = gateway.make_private_dir_at(mine, str(staged.run))
+            staged._made_run_dir = True
             try:
                 for name, data in files:
                     gateway.write_private_file_at(run_fd, name, data)
@@ -474,6 +512,74 @@ def _write_inputs(staged: Staged, state: StateDir, files: Sequence[tuple[str, by
             gateway.close_fd(mine)
     finally:
         gateway.close_fd(top)
+
+
+def _clear_stale(state: StateDir, proposal_id: str, run: int) -> None:
+    """Remove a leftover run directory and prompt file of this run (a crash before cleanup).
+
+    Descriptor-relative and never through a link; a directory is removed only when it holds
+    regular files alone. Anything else (a link, a subdirectory, a device) is a ``StagingError``
+    and nothing past it is touched."""
+    try:
+        root_fd = gateway.open_private_dir(str(state.root))
+    except OSError:
+        return  # the write that follows reports the damaged state directory
+    try:
+        _clear_stale_under(root_fd, "inputs", proposal_id, str(run), is_dir=True)
+        _clear_stale_under(root_fd, "prompts", proposal_id, f"run-{run}.md", is_dir=False)
+    finally:
+        gateway.close_fd(root_fd)
+
+
+def _clear_stale_under(
+    root_fd: int, top: str, proposal_id: str, name: str, *, is_dir: bool
+) -> None:
+    try:
+        top_fd = gateway.open_private_dir_at(root_fd, top)
+    except OSError:
+        return
+    try:
+        try:
+            mine = gateway.open_private_dir_at(top_fd, proposal_id)
+        except FileNotFoundError:
+            return
+        try:
+            try:
+                info = gateway.lstat_at(mine, name)
+            except FileNotFoundError:
+                return
+            if not is_dir:
+                if not stat.S_ISREG(info.st_mode):
+                    raise StagingError("a leftover prompt file is not a regular file")
+                gateway.unlink_at(mine, name)
+                return
+            _clear_stale_dir(mine, name)
+        finally:
+            gateway.close_fd(mine)
+    finally:
+        gateway.close_fd(top_fd)
+
+
+def _clear_stale_dir(parent_fd: int, name: str) -> None:
+    try:
+        run_fd = gateway.open_private_dir_at(parent_fd, name)
+    except OSError:
+        raise StagingError("a leftover run directory is not a private directory") from None
+    try:
+        names = gateway.list_dir_at(run_fd)
+        for entry in names:  # check everything before removing anything
+            if not stat.S_ISREG(gateway.lstat_at(run_fd, entry).st_mode):
+                raise StagingError("a leftover run directory holds more than regular files")
+        for entry in names:
+            gateway.unlink_at(run_fd, entry)
+    finally:
+        gateway.close_fd(run_fd)
+    try:
+        removed = gateway.rmdir_at(parent_fd, name)
+    except OSError:
+        removed = False
+    if not removed:
+        raise StagingError("a leftover run directory could not be removed")
 
 
 def stage_prepared(

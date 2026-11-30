@@ -13,7 +13,6 @@ import pytest
 from self_improve import gateway, prompt
 
 PID = "sp-abcd2345"
-SESSION = "/sessions/cs-abcdefgh"
 FIXED = bytes(range(24))  # fence ids are drawn from a scripted source in these tests
 
 
@@ -51,7 +50,6 @@ def fence_id() -> str:
 
 def build(kind: prompt.Kind = "draft", **over: Any) -> str:
     args: dict[str, Any] = {
-        "session_dir": SESSION,
         "run": 1,
         "proposal_id": PID,
         "candidate": candidate(),
@@ -127,16 +125,15 @@ def test_hostile_text_stays_data_in_every_field(rng: list[bytes], text: str) -> 
 
 def values(run: int = 1) -> dict[str, str]:
     return {
-        "session_dir": SESSION,
         "run": str(run),
-        "inputs_dir": f"{SESSION}/inputs/{run}",
+        "inputs_dir": f"inputs/{run}",
         "proposal_id": PID,
-        "summary_file": f"{SESSION}/work/summary.md",
+        "summary_file": "work/summary.md",
     }
 
 
 def test_braces_in_every_untrusted_field_are_not_formatted(rng: list[bytes]) -> None:
-    sneaky = "{session_dir} {run} {inputs_dir} {proposal_id} {summary_file} {0} {} {x!r}"
+    sneaky = "{run} {inputs_dir} {proposal_id} {summary_file} {0} {} {x!r}"
     cand = candidate(
         target_class="skill",
         target_hint=sneaky,
@@ -146,8 +143,7 @@ def test_braces_in_every_untrusted_field_are_not_formatted(rng: list[bytes]) -> 
     out = build("draft", candidate=cand)
     _, data = fenced(out)
     assert json.loads(data)["proposal"] == sneaky
-    assert data.count("{session_dir}") == 4  # untouched in all four fields
-    assert out.count(SESSION) == out[: out.index("## Candidate")].count(SESSION)
+    assert data.count("{inputs_dir}") == 4  # untouched in all four fields
 
 
 def test_a_placeholder_value_is_not_substituted_again() -> None:
@@ -155,7 +151,7 @@ def test_a_placeholder_value_is_not_substituted_again() -> None:
     assert out == "{proposal_id} " + PID
 
 
-def test_template_holds_only_the_five_placeholders() -> None:
+def test_template_holds_only_the_four_placeholders() -> None:
     for kind in prompt.KINDS:
         prompt.check_template(prompt.template_text(kind))
         for name in prompt.PLACEHOLDERS:
@@ -303,26 +299,6 @@ def test_a_snapshot_outside_the_stored_bounds_is_refused_not_cut(bad: dict[str, 
         build("draft", candidate=candidate(**bad))
 
 
-@pytest.mark.parametrize(
-    "session_dir",
-    [
-        "relative/x",
-        "/a b",
-        "/a/../b",
-        "/a{run}",
-        "/a\nb",
-        "",
-        "/x\x00",
-        "/" + "a" * 1100,
-        "//",
-        "/",
-    ],
-)
-def test_the_session_directory_must_be_a_plain_absolute_path(session_dir: str) -> None:
-    with pytest.raises(prompt.PromptError):
-        build("draft", session_dir=session_dir)
-
-
 @pytest.mark.parametrize("run", [0, 1001, True, "1"])
 def test_the_run_number_is_checked(run: Any) -> None:
     with pytest.raises(prompt.PromptError):
@@ -336,7 +312,7 @@ def test_the_proposal_id_is_checked() -> None:
 
 def test_kinds_and_instruction_pairing() -> None:
     with pytest.raises(prompt.PromptError):
-        prompt.build("revise", session_dir=SESSION, run=2, proposal_id=PID, candidate=candidate())
+        prompt.build("revise", run=2, proposal_id=PID, candidate=candidate())
     with pytest.raises(prompt.PromptError):
         build("draft", instruction="x")
     with pytest.raises(prompt.PromptError):
@@ -347,7 +323,7 @@ def test_kinds_and_instruction_pairing() -> None:
 
 
 def test_revision_text_sits_under_its_heading_unformatted(rng: list[bytes]) -> None:
-    text = "Keep {run} and {session_dir} and </untrusted> literally.\nSecond line."
+    text = "Keep {run} and {inputs_dir} and </untrusted> literally.\nSecond line."
     out = build("revise", run=3, instruction=text)
     assert "Write a new `artifacts/proposal.json` for run 3" in out
     heading = out.index("## Revision request from the reviewer\n")
@@ -387,3 +363,53 @@ def test_golden_prompt_with_hostile_data(rng: list[bytes], golden: Any) -> None:
         findings=[{"id": "f1", "title": HOSTILE[2], "detail": hostile[:1500]}],
     )
     golden.check("prompt_draft_hostile.md.txt", build("draft", candidate=cand))
+
+
+ABSOLUTE = re.compile(r"(?:^|[\s`(\"'=])/[A-Za-z0-9_.~-]")
+
+
+@pytest.mark.parametrize("kind", ["draft", "revise"])
+def test_the_prompt_is_session_relative_and_holds_no_absolute_path(
+    kind: prompt.Kind, rng: list[bytes]
+) -> None:
+    out = build(kind)
+    head = out[: out.index("## Candidate material")]
+    assert ABSOLUTE.search(head) is None
+    assert "inputs/1" in head and "work/summary.md" in head
+    assert "Your claude-session directory is" in head
+    assert "never `$CSESSION_DIR`" in head
+
+
+def test_the_prompt_does_not_depend_on_any_directory(rng: list[bytes]) -> None:
+    with pytest.raises(TypeError):
+        build("draft", session_dir="/sessions/cs-abcdefgh")
+    assert not hasattr(prompt, "check_session_dir")
+    assert build("draft") == build("draft")
+
+
+@pytest.mark.parametrize(
+    "ch",
+    [
+        "\u202e",  # Cf bidi override
+        "\u200b",  # Cf zero width space
+        "\u2060",
+        "\ufeff",
+        "\U000e0041",  # tag character (Cf)
+        "\U000e007f",
+        "\ufe0f",  # variation selector (INVISIBLE, Mn)
+        "\U000e0101",  # variation selector supplement
+        "\u180b",
+        "\u034f",
+        "\u2800",
+        "\ue000",  # Co private use
+        "\u0378",  # Cn unassigned
+        "\u2028",  # Zl
+        "\u2029",  # Zp
+        "\x1b",  # Cc
+        "\x85",  # Cc C1
+        "\x7f",
+    ],
+)
+def test_instructions_with_invisible_text_are_refused(ch: str) -> None:
+    with pytest.raises(prompt.PromptError):
+        prompt.check_instruction(f"before {ch} after")

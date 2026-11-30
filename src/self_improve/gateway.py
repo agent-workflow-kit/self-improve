@@ -921,6 +921,11 @@ def write_private_file_at(dir_fd: int, name: str, data: bytes) -> None:
     os.close(fd)
 
 
+def list_dir_at(dir_fd: int) -> list[str]:
+    """The entry names of the directory open as ``dir_fd``, sorted (``.`` and ``..`` excluded)."""
+    return sorted(os.listdir(dir_fd))
+
+
 def unlink_at(dir_fd: int, name: str) -> None:
     """Remove the file ``name`` below ``dir_fd``; absent is fine, a directory is refused."""
     with contextlib.suppress(FileNotFoundError):

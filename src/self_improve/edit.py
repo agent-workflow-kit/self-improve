@@ -217,10 +217,16 @@ def _check_new_line_ending(new: str, ending: str, index: int) -> None:
         raise InvalidEdit("line_ending", f"new does not use the target's {which} endings", index)
 
 
+def refused_char(ch: str) -> bool:
+    """A control, format, private-use, surrogate, unassigned, separator or listed invisible
+    character (LF, CR and tab included: the callers decide which of those they allow)."""
+    return unicodedata.category(ch) in REFUSED_CATEGORIES or ord(ch) in INVISIBLE
+
+
 def _refused(ch: str) -> bool:
     if ch in ("\t", "\n", "\r"):  # CR was already checked against the target's ending
         return False
-    return unicodedata.category(ch) in REFUSED_CATEGORIES or ord(ch) in INVISIBLE
+    return refused_char(ch)
 
 
 def _check_new_chars(new: str, index: int) -> None:
