@@ -68,6 +68,7 @@ STUCK_NOTE = (
     "warning: an interrupted apply is stuck: an applies row could not be settled and needs"
     " manual attention"
 )
+LOG_FAILED_NOTE = "warning: the log record of a recovered apply could not be written"
 ORPHAN_PREFIX = ".si-orphan-"
 PRE_IMAGE = "pre"
 TEMP_TRIES = 8
@@ -119,11 +120,12 @@ class Intent:
     target_dev: int | None = None
     target_ino: int | None = None
     temp_ino: int | None = None
+    post_size: int | None = None
 
 
 _COLUMNS = (
     "attempt_id, proposal_id, action, target_path, parent, pre_sha256, post_sha256, temp_name,"
-    " backup_path, audit_offset, created_at, target_dev, target_ino, temp_ino"
+    " backup_path, audit_offset, created_at, target_dev, target_ino, temp_ino, post_size"
 )
 
 
@@ -138,7 +140,7 @@ def new_temp_name() -> str:
 def _insert_intent(db: store.Store, row: Intent) -> None:
     with db.write() as tx:
         tx.execute(
-            f"INSERT INTO applies ({_COLUMNS}) VALUES ({', '.join('?' for _ in range(14))})",
+            f"INSERT INTO applies ({_COLUMNS}) VALUES ({', '.join('?' for _ in range(15))})",
             (
                 row.attempt_id,
                 row.proposal_id,
@@ -154,6 +156,7 @@ def _insert_intent(db: store.Store, row: Intent) -> None:
                 row.target_dev,
                 row.target_ino,
                 row.temp_ino,
+                row.post_size,
             ),
         )
 
@@ -205,7 +208,8 @@ def _count(value: object) -> bool:
 def _valid(row: Intent, audit_size: int) -> bool:
     if not _count(row.audit_offset) or row.audit_offset > audit_size:
         return False
-    if not all(v is None or _count(v) for v in (row.target_dev, row.target_ino, row.temp_ino)):
+    optional = (row.target_dev, row.target_ino, row.temp_ino, row.post_size)
+    if not all(v is None or _count(v) for v in optional):
         return False
     return not (
         ATTEMPT_RE.match(row.attempt_id) is None
@@ -873,6 +877,7 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
         backup_path=f"backups/{p.id}/{PRE_IMAGE}" if d.action == "accept" else None,
         audit_offset=pending.offset,
         created_at=store.format_ts(gateway.now()),
+        post_size=len(d.post),
     )
     del leaf
     _insert_intent(c.db, row)  # the intent row is written BEFORE the attempted record
@@ -930,6 +935,8 @@ class Recovery:
     temp_files: int = 0
     stuck: int = 0
     """Rows that could not be settled (a changed proposal state): left for a person."""
+    log_failures: int = 0
+    """Settled rows whose ``recovered`` log record could not be written."""
 
     @property
     def warnings(self) -> list[str]:
@@ -938,7 +945,10 @@ class Recovery:
     @property
     def notes(self) -> list[str]:
         """Text for standard error (the warning enum is closed, so this is a note)."""
-        return [STUCK_NOTE] if self.stuck else []
+        notes = [STUCK_NOTE] if self.stuck else []
+        if self.log_failures:
+            notes.append(LOG_FAILED_NOTE)
+        return notes
 
 
 def recover(db: store.Store, state: statedir.StateDir) -> Recovery:
@@ -961,8 +971,8 @@ def recover(db: store.Store, state: statedir.StateDir) -> Recovery:
                 _recover_one(db, state, row, lease, report)
             finally:
                 leases.release(db, lease)
-        except Exception:  # one bad row never stops the others; it stays and is counted
-            report.stuck += 1
+        except (ValueError, OSError):  # a per-row failure: the row stays and is counted
+            report.stuck += 1  # a CliError here is a store or state-dir error: it propagates
     return report
 
 
@@ -1022,14 +1032,19 @@ def _recover_one(
                 gateway.close_fd(parent_fd)
         seen = current_state(row.target_path)
         # An outcome record that is already written decides the state (never the disk again).
-        decided = _recorded_decision(row) or decide(
+        recorded = _recorded_decision(row)
+        decided = recorded or decide(
             None if seen is None else seen[0], row.pre_sha256, row.post_sha256
         )
         result = _AUDIT_RESULT[row.action][decided]
         audit.recover(row.attempt_id, row.audit_offset, result)
         matches = seen is not None and seen[0] == row.post_sha256
+        written: tuple[str, int] | None = seen if matches else None
+        if recorded == "written" and row.post_size is not None:
+            # As the live path: what the write recorded, whatever the disk holds now.
+            written = (row.post_sha256, row.post_size)
         try:
-            after = _commit_outcome(db, lease, row, decided, seen if matches else None)
+            after = _commit_outcome(db, lease, row, decided, written)
         except CliError:
             report.stuck += 1
             return
@@ -1037,13 +1052,7 @@ def _recover_one(
             remove_pre_image(state, row.proposal_id)
         if after is not None:
             retention.log_entered(after, None, [])
-        log.recovered(
-            attempt_id=row.attempt_id,
-            proposal_id=row.proposal_id,
-            apply_action=row.action,
-            result=result,
-        )
-        report.recovered.append(
+        report.recovered.append(  # settled: from here on the row is never counted stuck
             {
                 "attempt_id": row.attempt_id,
                 "proposal_id": row.proposal_id,
@@ -1051,5 +1060,14 @@ def _recover_one(
                 "result": result,
             }
         )
+        try:
+            log.recovered(
+                attempt_id=row.attempt_id,
+                proposal_id=row.proposal_id,
+                apply_action=row.action,
+                result=result,
+            )
+        except Exception:  # the settled row stays settled; the log gap is noted
+            report.log_failures += 1
     finally:
         lock.__exit__(None, None, None)

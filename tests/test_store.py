@@ -898,10 +898,10 @@ def test_v1_database_with_a_row_migrates_to_the_real_latest_version(state_root: 
             )
     for _ in range(2):  # the second open changes nothing
         with store.open_store() as s:
-            assert s.version == store.latest_version() == 2
+            assert s.version == store.latest_version() == 3
             assert s.conn.execute("SELECT again FROM proposals").fetchone()[0] == 0
             assert s.conn.execute("SELECT count(*) FROM proposals").fetchone()[0] == 1
-            assert s.conn.execute("SELECT value FROM meta").fetchone()[0] == "2"
+            assert s.conn.execute("SELECT value FROM meta").fetchone()[0] == "3"
 
 
 # --- concurrent first run ---------------------------------------------------------------------

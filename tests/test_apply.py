@@ -1608,3 +1608,55 @@ def test_a_competing_rename_writer_never_loses_a_save(
     _, status = os.waitpid(child, 0)
     assert os.WEXITSTATUS(status) == 0
     assert outcomes == ["stale"] * attempts
+
+
+def test_recovery_of_a_recorded_written_outcome_records_the_written_hash_after_a_user_edit(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    _crash_at(monkeypatch, 5, db, target, capsys)
+    target.write_text("the user kept editing\n")
+    apply.recover(db, state_dir(db))
+    after = row(db)
+    assert after["state"] == "applied"
+    assert after["target_sha256"] == sha(POST)
+    assert after["target_size"] == len(POST.encode())
+
+
+def test_a_store_error_while_recovering_is_raised_not_counted_stuck(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    _crash_at(monkeypatch, 4, db, target, capsys)
+
+    def broken(*_a: Any, **_k: Any) -> Any:
+        raise CliError("failed.store_unwritable")
+
+    with monkeypatch.context() as m:
+        m.setattr(leases, "acquire", broken)
+        with pytest.raises(CliError):
+            apply.recover(db, state_dir(db))
+    assert len(applies(db)) == 1
+
+
+def test_a_per_row_failure_is_counted_stuck_and_the_others_go_on(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    _crash_at(monkeypatch, 4, db, target, capsys)
+    with monkeypatch.context() as m:
+        m.setattr(apply, "_recover_one", lambda *_a: (_ for _ in ()).throw(OSError("io")))
+        report = apply.recover(db, state_dir(db))
+    assert report.stuck == 1 and report.recovered == []
+
+
+def test_a_failing_recovered_log_record_never_counts_a_settled_row_stuck(
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    _crash_at(monkeypatch, 4, db, target, capsys)
+
+    def boom(**_k: Any) -> bool:
+        raise OSError(errno.EIO, "injected")
+
+    with monkeypatch.context() as m:
+        m.setattr(apply.log, "recovered", boom)
+        report = apply.recover(db, state_dir(db))
+    assert applies(db) == [] and row(db)["state"] == "applied"
+    assert report.stuck == 0 and len(report.recovered) == 1
