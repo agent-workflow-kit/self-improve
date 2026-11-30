@@ -23,7 +23,6 @@ import stat
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
 
 from . import config, cronblock, draft, envfile, gateway, render, store
 from .errors import CliError
@@ -106,7 +105,9 @@ class Context:
         self._config: config.Config | CliError | None = None
         self._denied: frozenset[str] | None = None
         self.state_warnings: tuple[str, ...] = ()
-        self.block: tuple[str, Any] | None = None
+        self.block_read = False
+        self.block_info: BlockInfo | None = None
+        self.block_error: CliError | BlockUnreadable | None = None
 
     def load(self) -> config.Config | CliError:
         if self._config is None:
@@ -300,7 +301,7 @@ def _check_state_dir(ctx: Context) -> Result:
     return passed("state_dir")
 
 
-# --- the siblings ----------------------------------------------------------------------------------
+# --- the siblings ---------------------------------------------------------------------------
 
 
 def _dotted(version: tuple[int, int, int]) -> str:
@@ -355,7 +356,7 @@ def _check_skill_preflight(ctx: Context) -> Result:
     return passed("skill_preflight")
 
 
-# --- crontab, env_file -----------------------------------------------------------------------------
+# --- crontab, env_file ----------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -408,16 +409,16 @@ def parse_block(block: bytes) -> BlockInfo:
 
 def _installed_block(ctx: Context) -> BlockInfo | None:
     """The managed block of the crontab (``None`` when there is none), read once per run."""
-    if ctx.block is None:
+    if not ctx.block_read:
+        ctx.block_read = True
         try:
             split = cronblock.split_crontab(cronblock.read_crontab())
-            ctx.block = ("ok", None if split.block is None else parse_block(split.block))
+            ctx.block_info = None if split.block is None else parse_block(split.block)
         except (CliError, BlockUnreadable) as exc:
-            ctx.block = ("error", exc)
-    kind, value = ctx.block
-    if kind == "error":
-        raise value
-    return value
+            ctx.block_error = exc
+    if ctx.block_error is not None:
+        raise ctx.block_error
+    return ctx.block_info
 
 
 @check("crontab")
@@ -436,7 +437,9 @@ def _check_env_file(ctx: Context) -> Result:
     try:
         info = _installed_block(ctx)
     except BlockUnreadable:
-        return failed("env_file", "block_unreadable", "The installed block is not in the tool's format.")
+        return failed(
+            "env_file", "block_unreadable", "The installed block is not in the tool's format."
+        )
     if info is None or info.env_file is None:
         return passed("env_file")
     problem = envfile.problem(info.env_file)

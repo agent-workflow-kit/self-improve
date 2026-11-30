@@ -228,7 +228,10 @@ def test_unsafe_config_is_a_failed_check_not_a_warning(
     assert doc["error"]["code"] == "failed"
     assert "config_unsafe" not in doc["warnings"]
     shown = {**doc, "unicode_version": "<unicode>"}
-    shown["error"] = {**doc["error"], "message": doc["error"]["message"].replace(str(isolated_environment), "<home>")}
+    shown["error"] = {
+        **doc["error"],
+        "message": doc["error"]["message"].replace(str(isolated_environment), "<home>"),
+    }
     golden.check_json("validate_unsafe_config.json", shown)
 
 
@@ -382,9 +385,7 @@ def test_lowered_sandbox_warns_and_exits_0(
 # --- crontab and env_file -------------------------------------------------------------------------
 
 
-def install(
-    capsys: pytest.CaptureFixture[str], *extra: str
-) -> None:
+def install(capsys: pytest.CaptureFixture[str], *extra: str) -> None:
     assert cli.main(["cron", "install", *extra]) == 0
     capsys.readouterr()
 
@@ -481,7 +482,9 @@ def test_unreadable_crontab_fails_crontab(
 def test_hand_edited_block_is_reported_not_crashed(
     good: FakeScript, crontab: FakeCrontab, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    crontab.put("# self-improve managed\n* * * * * echo 'unterminated\n# self-improve managed end\n")
+    crontab.put(
+        "# self-improve managed\n* * * * * echo 'unterminated\n# self-improve managed end\n"
+    )
     code, doc = validate(capsys)
     assert code == 12 and by_name(doc)["crontab"]["reason"] == "block_unreadable"
 

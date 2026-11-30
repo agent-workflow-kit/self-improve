@@ -66,8 +66,10 @@ def run(inv: Invocation) -> int:
     for name in report.warnings:
         inv.say(f"warning: {name}")
     inv.say(f"unicode {doc['unicode_version']}")
-    inv.say(f"pinned claude-session {doc['pinned']['claude_session']}, "
-            f"session-audit {doc['pinned']['session_audit']}")
+    inv.say(
+        f"pinned claude-session {doc['pinned']['claude_session']}, "
+        f"session-audit {doc['pinned']['session_audit']}"
+    )
     if report.first_failure is not None:
         inv.note(f"validate: {doc['error']['code']}: {doc['error']['message']}")
     return code
