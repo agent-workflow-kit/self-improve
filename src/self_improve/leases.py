@@ -116,18 +116,25 @@ def acquire_in(tx: sqlite3.Connection, object_id: str) -> Lease:
     return Lease(object_id, token, pid, start, expires)
 
 
-def renew(store: Store, lease: Lease) -> Lease | None:
+def renew(store: Store, lease: Lease, *, allow_lapsed: bool = True) -> Lease | None:
     """Extend the lease to ``EXPIRY_SECONDS`` from now; ``None`` when it was taken over.
 
     The match is on the token only: a holder that was slow but not replaced still renews. On
     ``None`` the caller no longer owns the object and must stop without writing.
+
+    ``allow_lapsed=False`` also returns ``None`` for a lease whose stored expiry has already
+    passed: lease-free writers (reject, expire, prune) may have changed the object meanwhile, so
+    the holder must not revive the lease and go on (the apply sequence renews this way).
     """
-    expires = gateway.now() + timedelta(seconds=EXPIRY_SECONDS)
+    now = gateway.now()
+    expires = now + timedelta(seconds=EXPIRY_SECONDS)
+    sql = "UPDATE leases SET expires_at = ? WHERE object_id = ? AND token = ?"
+    args: tuple[str, ...] = (format_ts(expires), lease.object_id, lease.token)
+    if not allow_lapsed:
+        sql += " AND expires_at > ?"
+        args += (format_ts(now),)
     with store.write() as tx:
-        updated = tx.execute(
-            "UPDATE leases SET expires_at = ? WHERE object_id = ? AND token = ?",
-            (format_ts(expires), lease.object_id, lease.token),
-        ).rowcount
+        updated = tx.execute(sql, args).rowcount
     if updated != 1:
         return None
     return Lease(lease.object_id, lease.token, lease.holder_pid, lease.holder_start, expires)

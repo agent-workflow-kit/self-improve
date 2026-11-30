@@ -3,7 +3,8 @@
 Accept order step 13 on (docs/interface.md, Accept order and Apply recovery), for ``accept`` and
 ``undo`` alike (the undo command calls ``execute`` with its own plan):
 
-1. renew the lease, run the ``pre-accept`` hook (TODO(#40)), renew again;
+1. renew the lease, run the ``pre-accept`` hook (``accepthooks.py``; a veto or a hold ends
+   here with nothing written), renew again;
 2. ``audit.prepare``, insert the ``applies`` intent row (``audit_offset`` = the audit size), then
    ``attempted()``; a failed first append deletes the row and nothing is written;
 3. accept only: write the pre-image copy from the verified bytes, rename, re-read, hash;
@@ -13,7 +14,8 @@ Accept order step 13 on (docs/interface.md, Accept order and Apply recovery), fo
    weaker rename), check the swapped-out file is the verified original (exchange back and report
    ``stale`` when not), remove it, ``fsync`` the directory;
 5. one hash decision, ``decide``, shared with recovery; the outcome record, the state change (a
-   compare-and-set fenced on the lease) and the deletion of the intent row.
+   compare-and-set fenced on the lease) and the deletion of the intent row; then the
+   ``post-accept`` hook (live ends only: ``recover`` never fires a hook).
 
 Every syscall goes through ``gateway`` (a test injects a fault at any single step). Nothing here
 runs ``git``, ``patch`` or a shell. Recovery is wired into ``accept``, ``undo``, ``prune``,
@@ -55,6 +57,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from . import (
+    accepthooks,
     audit,
     gateway,
     leases,
@@ -62,6 +65,7 @@ from . import (
     proposals,
     retention,
     sessioncleanup,
+    sigexit,
     statedir,
     store,
     targets,
@@ -722,23 +726,55 @@ class _Keepalive:
         self.lease = lease
 
     def __call__(self) -> None:
-        renewed = leases.renew(self.db, self.lease)
+        # A lapsed lease is never revived: lease-free writers may have changed the proposal.
+        renewed = leases.renew(self.db, self.lease, allow_lapsed=False)
         if renewed is None:
-            raise LeaseLost("the lease was taken over")
+            raise LeaseLost("the lease was taken over or had lapsed")
         self.lease = renewed
 
 
-# --- hooks (TODO(#40)) ------------------------------------------------------------------------
+# --- hooks (``accepthooks.py``) ---------------------------------------------------------------
 
 
-def pre_accept_hook(_c: ConfirmedPlan, _inv: Invocation) -> None:
-    """TODO(#40): the ``pre-accept`` hook (Accept order step 13): exit 11 vetoes, 13 holds; the
-    audit record and the write have not happened yet. TODO(#36): hook concurrency proofs."""
+def pre_accept_hook(c: ConfirmedPlan, _inv: Invocation) -> tuple[str, ...]:
+    """The ``pre-accept`` hook (Accept order step 13): exit 11 vetoes, 13 holds (both raise a
+    ``CliError``); the intent row, the audit record and the write have not happened yet. Returns
+    the hooks' ``decision_id`` values. Never called from recovery."""
+    return accepthooks.run_pre_accept(c, _Keepalive(c.db, c.lease))
 
 
-def post_accept_hook(_c: ConfirmedPlan, _inv: Invocation, _result: str) -> None:
-    """TODO(#40): the ``post-accept`` hook (best effort, at most once; never from recovery).
-    Accept order step 15 (forget the draft session) follows this call in ``apply_confirmed``."""
+def post_accept_hook(
+    c: ConfirmedPlan, _inv: Invocation, result: str, post_sha256: str | None
+) -> None:
+    """The ``post-accept`` hook: after the outcome record, the state change and the release of
+    the lease and the target lock (``ConfirmedPlan.after_release``); best effort, at most once;
+    nothing it does changes the stored result. Never called from recovery."""
+    accepthooks.run_post_accept(c, result, post_sha256)
+
+
+def _after_release(
+    c: ConfirmedPlan,
+    inv: Invocation,
+    after: proposals.Proposal | None,
+    result: str,
+    post_sha256: str | None,
+    entered: bool,
+    signalled: bool,
+) -> None:
+    """Accept order step 15, after the lock and the lease are released: forget the draft session
+    (``accept`` only), then ``post-accept``. The result is stored: nothing here changes it, so an
+    error, or a signal while the session is forgotten or a hook runs, ends the phase and is
+    dropped. ``signalled``: a signal is already propagating, so its exit code wins, the forget
+    still runs and the post hook is skipped."""
+    try:
+        if c.derived.action == "accept" and after is not None and entered:
+            sessioncleanup.forget_after_state_entry(c.db, after)  # prune retries a failure
+        if not signalled:
+            post_accept_hook(c, inv, result, post_sha256)
+    except sigexit.SignalExit:
+        pass  # the remaining steps are skipped; the stored result is reported as usual
+    except Exception:  # noqa: BLE001  (a payload that cannot be built changes nothing stored)
+        pass
 
 
 # --- the outcome ------------------------------------------------------------------------------
@@ -807,6 +843,19 @@ class Outcome:
     proposal: proposals.Proposal | None
 
 
+def _recheck_after_hook(c: ConfirmedPlan) -> None:
+    """After a hook (which may take long) the proposal must still be the confirmed one: read its
+    state and revision again under the lease, nothing is written otherwise."""
+    p = c.derived.proposal
+    with c.db.read() as conn:
+        again = proposals.get(conn, p.id)
+    wanted = "ready" if c.derived.action == "accept" else "applied"
+    if again is None:
+        raise CliError("not_found")
+    if again.state != wanted or again.data["revision"] != p.data["revision"]:
+        raise CliError("refused.not_ready", state=again.state, expected=[wanted])
+
+
 def execute(c: ConfirmedPlan, inv: Invocation) -> int:
     """Accept order step 13 on, for an accept or an undo plan."""
     outcome = apply_confirmed(c, inv)
@@ -870,10 +919,21 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
         raise CliError("refused.backup_corrupt")
     try:
         keep()
-        pre_accept_hook(c, inv)  # step 13
-        keep()
+        found = pre_accept_hook(c, inv)  # step 13
+        if not isinstance(found, tuple) or not all(
+            isinstance(i, str) and audit.DECISION_ID_RE.fullmatch(i) for i in found
+        ):
+            raise CliError("internal")  # a malformed seam answer fails closed
+        keep()  # a lapsed lease is not renewed: LeaseLost
+        _recheck_after_hook(c)
     except LeaseLost:
         raise CliError("refused.already_running") from None
+    # The command's own ids first, then the hooks' (no repeats, at most ``MAX_DECISION_IDS``).
+    decision_ids = list(c.decision_ids)
+    decision_ids.extend(i for i in found if i not in decision_ids)
+    if len(decision_ids) > audit.MAX_DECISION_IDS:
+        inv.note("warning: decision_ids_truncated")
+    decision_ids = decision_ids[: audit.MAX_DECISION_IDS]
     obj = proposals.to_object(p)
     pending = audit.prepare(
         audit.AuditContext(
@@ -892,7 +952,7 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
                 pre_sha256=d.identity.sha256,
                 post_sha256=hashlib.sha256(d.post).hexdigest(),
             ),
-            decision_ids=c.decision_ids,
+            decision_ids=tuple(decision_ids),
         )
     )
     parent_names, leaf = _split(d.plan.path)
@@ -949,12 +1009,21 @@ def apply_confirmed(c: ConfirmedPlan, inv: Invocation) -> Outcome:
     if (
         after is not None
         and _entered_a_state(d.action, decided)
-        and not retention.log_entered(after, inv.actor, inv.decision_ids)
+        and not retention.log_entered(after, inv.actor, decision_ids)
     ):
         inv.note("warning: the log record could not be written")
-    post_accept_hook(c, inv, result)
-    if d.action == "accept" and after is not None and _entered_a_state(d.action, decided):
-        sessioncleanup.forget_after_state_entry(c.db, after)  # step 15; prune retries a failure
+    # Step 15 and the post hook run once the caller has released the lease and the target lock.
+    c.after_release.append(
+        lambda signalled: _after_release(
+            c,
+            inv,
+            after,
+            result,
+            row.post_sha256 if decided == "written" else None,
+            _entered_a_state(d.action, decided),
+            signalled,
+        )
+    )
     return Outcome(decided, result, sequence.weaker, tuple(sequence.notes), after)
 
 

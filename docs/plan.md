@@ -36,6 +36,7 @@ This plan implements [`interface.md`](interface.md) (the single normative source
 | `recovery.py`, `sessioncleanup.py` | 4 | Recovery of drafting and open edit runs by session id, forget retries, leftover per-run files. |
 | `apply.py` | 6 | The write sequence, pre-images, apply recovery, `undo`. |
 | `hooks.py` | 6, 7 | Hook runner and payload builders. |
+| `accepthooks.py` | 6 | The `pre-accept` and `post-accept` payloads and their call sites in `apply.py`. |
 | `scan.py` | 7 | Scan loop, budgets, lease, wedge report. |
 | `cron.py` | 7 | Managed crontab block. |
 | `plugin/` | 4 | The bundled skill, marker file and profile. |

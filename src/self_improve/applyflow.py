@@ -24,7 +24,7 @@ import os
 import sqlite3
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
@@ -45,6 +45,7 @@ from . import (
     secrets,
     sessioncleanup,
     showview,
+    sigexit,
     statedir,
     store,
     targets,
@@ -149,6 +150,10 @@ class ConfirmedPlan:
     actor_source: str
     decision_ids: tuple[str, ...]
     stdin_tty: bool
+    after_release: list[Callable[[bool], None]] = field(default_factory=list)
+    """Steps the executor defers until the lease and the target lock are released (Accept order
+    step 15: the draft session is forgotten, then ``post-accept`` fires). ``run`` calls them in
+    order once the ``ExitStack`` is closed, whatever the executor returned or raised."""
 
 
 Executor = Callable[[ConfirmedPlan, Invocation], int]
@@ -794,6 +799,34 @@ def _confirm_and_hand_off(
         )
         confirmed_by = "tty"
 
+    deferred: list[Callable[[bool], None]] = []
+    signalled = False
+    try:
+        return _locked(
+            inv, action, execute, db, state, p, cfg, budget, derived, confirmed_by, deferred
+        )
+    except sigexit.SignalExit:
+        signalled = True  # its exit code wins; the post hook is skipped
+        raise
+    finally:  # the lock and the lease are released here (Accept order step 15)
+        for step in deferred:
+            step(signalled)
+
+
+def _locked(
+    inv: Invocation,
+    action: str,
+    execute: Executor,
+    db: store.Store,
+    state: statedir.StateDir,
+    p: Proposal,
+    cfg: config.Config,
+    budget: parse.ParseBudget,
+    derived: Derived,
+    confirmed_by: str,
+    deferred: list[Callable[[bool], None]],
+) -> int:
+    allow_sensitive = bool(inv.args.allow_sensitive)
     with ExitStack() as stack:
         lease = leases.acquire(db, p.id)  # step 11: never held while waiting for a person
         try:
@@ -837,5 +870,6 @@ def _confirm_and_hand_off(
             actor_source=(inv.actor.source if inv.actor else ""),
             decision_ids=tuple(inv.decision_ids),
             stdin_tty=gateway.stdin_is_tty(),
+            after_release=deferred,
         )
         return execute(confirmed, inv)

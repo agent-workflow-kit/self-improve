@@ -1,0 +1,16 @@
+{
+  "action": "accept",
+  "event_id": "ev-aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "hook": "post-accept",
+  "labels": [],
+  "object_id": "sp-aaaaaaaa",
+  "object_type": "proposal",
+  "post_sha256": "57638e2c2b196cbdec7db9dc5ea381c48fb4946029162a3d9a1b35c0caa2b56e",
+  "pre_sha256": "ea153c824af7850830185d5ab5e6cb554ded4fd25fec42089b258281ccd4769a",
+  "proposal_id": "sp-aaaaaaaa",
+  "reads_third_party": false,
+  "result": "applied",
+  "tainted": false,
+  "tier": "ordinary",
+  "tool": "self-improve"
+}

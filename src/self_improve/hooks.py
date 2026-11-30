@@ -11,7 +11,8 @@ by the config loader); past it the whole process group is ended.
 This module holds the runner for the *pre* hooks and the ``pre-draft`` payload. The payloads and
 firing of the other hooks belong to later issues:
 
-* TODO(#36): ``pre-accept`` and ``post-accept`` (``apply.py`` has the call sites);
+* ``pre-accept`` and ``post-accept`` (issue #36) live in ``accepthooks.py`` (payloads and the
+  call sites in ``apply.py``); ``run_post`` below is their best-effort runner;
 * TODO(#40): every other payload builder, ``post-attention`` (``fire_post_attention`` is only the
   hook-point the draft flow calls), ``async`` post hooks and the ``notice-route`` contract tests.
 
@@ -170,6 +171,38 @@ def run_pre(
         if verdict != "continue":
             break
     return HookResult(verdict, cause, tuple(ids[:MAX_DECISION_IDS]), tuple(warnings))
+
+
+def run_post(
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    name: str,
+    object_id: str,
+    object_type: str,
+    payload: Mapping[str, Any],
+) -> None:
+    """Run the post hooks ``specs`` once each, in order, whatever any of them answers.
+
+    Best effort: an exit status, a timeout, a signal or a shell that cannot start changes nothing
+    and ends nothing (a post hook cannot undo what is stored), and so does an unexpected
+    ``Exception`` from the runner (the later hooks still run). No lease is held while a post hook
+    runs, so there is no tick. A ``BaseException`` (a signal exit) propagates: the caller drops
+    it and the remaining hooks do not run. TODO(#40): ``async`` post hooks (they run in order
+    and are waited for here).
+    """
+    stdin = json.dumps(payload, ensure_ascii=True, sort_keys=True)
+    for spec in specs:
+        try:
+            _run_one(
+                spec,
+                name=name,
+                object_id=object_id,
+                object_type=object_type,
+                stdin=stdin,
+                tick=None,
+            )
+        except Exception:  # noqa: BLE001  # best effort: nothing a hook does may fail the call
+            continue
 
 
 # --- pre-draft --------------------------------------------------------------------------------
