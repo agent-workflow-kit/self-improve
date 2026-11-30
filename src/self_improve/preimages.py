@@ -127,6 +127,25 @@ def remove(
                 continue
         if apply.remove_pre_image(state, pid):
             removed += 1
-        else:
+        elif _still_there(state, pid):
             failed += 1
     return removed, failed
+
+
+def _still_there(state: statedir.StateDir, pid: str) -> bool:
+    """True when ``backups/<id>`` still exists (links not followed). A folder a concurrent
+    undo or accept already removed is not a failed cleanup."""
+    root = backups = -1
+    try:
+        root = gateway.open_sync_dir_path(str(state.root))
+        backups = gateway.open_sync_dir_at(root, "backups")
+        gateway.lstat_at(backups, pid)
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    finally:
+        for fd in (backups, root):
+            if fd >= 0:
+                gateway.close_fd(fd)

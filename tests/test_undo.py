@@ -10,6 +10,7 @@ import dataclasses
 import errno
 import json
 import os
+import shutil
 import stat
 from collections.abc import Callable, Iterator
 from datetime import timedelta
@@ -917,6 +918,15 @@ def test_a_lease_taken_before_removal_keeps_the_folder(
     leases.acquire(db, "sp-zzzzzzzz")
     removed, failed = preimages.remove(db, state_dir(db), ids, backups_seconds=DAY, now=NOW)
     assert (removed, failed) == (0, 0) and pre_image(db, "sp-zzzzzzzz").exists()
+
+
+def test_a_folder_already_gone_is_not_counted_as_failed(db: store.Store, target: Path) -> None:
+    backup(db, PRE, "sp-zzzzzzzz")
+    ids = preimages.removable_ids(db, state_dir(db), backups_seconds=DAY, now=NOW)
+    assert ids == ["sp-zzzzzzzz"]
+    shutil.rmtree(db.path.parent / "backups" / "sp-zzzzzzzz")  # a concurrent undo took it
+    removed, failed = preimages.remove(db, state_dir(db), ids, backups_seconds=DAY, now=NOW)
+    assert (removed, failed) == (0, 0)
 
 
 def test_preimages_makes_no_direct_file_or_os_call() -> None:
