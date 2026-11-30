@@ -368,10 +368,83 @@ def test_skill_file_that_is_a_symlink_matches_then_is_refused(work: Path) -> Non
     assert caught.value.details["rule"] == "symlink"
 
 
-def test_skill_directory_name_and_directory_match_together_are_ambiguous(work: Path) -> None:
+def test_a_directory_skill_entry_is_never_matched_by_its_own_names(work: Path) -> None:
+    (work / "skills").mkdir()
+    ctx = ctx_for([entry(str(work / "skills"), "skill", name="mine", aliases=["other"])])
+    for hint in ("skills", "mine", "other"):
+        assert hinted(ctx, hint, "skill") == resolve.Unresolved("no_match"), hint
+
+
+def test_directory_entry_name_and_inner_skill_resolve_to_the_inner_file(work: Path) -> None:
     make(work / "skills" / "skills" / "SKILL.md")
     ctx = ctx_for([entry(str(work / "skills"), "skill", name="skills")])
-    assert hinted(ctx, "skills", "skill") == resolve.Unresolved("ambiguous")
+    got = hinted(ctx, "skills", "skill")
+    assert isinstance(got, resolve.Resolved)
+    assert got.path == str(work / "skills" / "skills" / "SKILL.md")
+
+
+def test_file_skill_entry_and_directory_inner_skill_are_ambiguous(work: Path) -> None:
+    file_entry = make(work / "single" / "SKILL.md")
+    make(work / "dirs" / "dup" / "SKILL.md")
+    ctx = ctx_for([entry(file_entry, "skill", name="dup"), entry(str(work / "dirs"), "skill")])
+    assert hinted(ctx, "dup", "skill") == resolve.Unresolved("ambiguous")
+
+
+def test_a_missing_skill_entry_still_matches_by_name(work: Path) -> None:
+    ctx = ctx_for([entry(str(work / "gone" / "SKILL.md"), "skill", name="gone")])
+    with pytest.raises(CliError):
+        hinted(ctx, "gone", "skill")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory modes")
+def test_an_unreadable_skill_directory_does_not_match_every_hint(work: Path) -> None:
+    skills = work / "skills"
+    make(skills / "locked" / "SKILL.md")
+    ctx = skill_ctx(skills)
+    (skills / "locked").chmod(0)
+    try:
+        assert hinted(ctx, "locked", "skill") == resolve.Unresolved("no_match")
+        assert hinted(ctx, "other", "skill") == resolve.Unresolved("no_match")
+    finally:
+        (skills / "locked").chmod(0o755)
+
+
+def test_the_hint_length_cap_follows_the_schema(work: Path) -> None:
+    ctx = ctx_for([entry(make(work / "CLAUDE.md"), name="a" * 200)])
+    assert isinstance(hinted(ctx, "a" * 200), resolve.Resolved)
+    assert hinted(ctx, "a" * 201) == resolve.Unresolved("no_hint")
+
+
+def test_no_code_path_passes_the_hint_to_the_file_system(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skills = work / "skills"
+    make(skills / "my-skill" / "SKILL.md")
+    ctx = skill_ctx(skills)
+    stats: list[str] = []
+    opens: list[str] = []
+    real_stat, real_open = gateway.stat_follow, targets.safe_open
+
+    def spy_stat(path: str, *args: Any, **kwargs: Any) -> Any:
+        stats.append(path)
+        return real_stat(path, *args, **kwargs)
+
+    def spy_open(path: str, *args: Any, **kwargs: Any) -> Any:
+        opens.append(path)
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(gateway, "stat_follow", spy_stat)
+    monkeypatch.setattr(targets, "safe_open", spy_open)
+    for hint in ("My-Skill", "my_skill", "a/b", "..", "../x", "/etc/passwd", "~/x", "a" * 65):
+        assert hinted(ctx, hint, "skill") == resolve.Unresolved("no_match")
+    assert not any(hint in p for p in stats + opens for hint in ("My-Skill", "my_skill", "passwd"))
+    assert not any(".." in p.split("/") or "a/b" in p for p in stats + opens)
+    stats.clear()
+    got = hinted(ctx, "my-skill", "skill")
+    assert isinstance(got, resolve.Resolved)
+    probes = [p for p in stats if "my-skill" in p]
+    assert probes == [str(skills / "my-skill" / "SKILL.md")]
+    assert opens == [str(skills / "my-skill" / "SKILL.md")]
 
 
 # --- accept-time recheck ---------------------------------------------------------------------
@@ -390,6 +463,23 @@ def test_recheck_requires_the_target_to_still_be_configured(work: Path) -> None:
             resolve.recheck, changed, path, ident, source="config", target_class=cls
         )
         assert rule == "target_unconfigured"
+
+
+def test_undo_style_recheck_needs_no_entry_but_still_checks_the_file(work: Path) -> None:
+    path = make(work / "CLAUDE.md")
+    ctx = ctx_for([entry(path, name="main")])
+    first = hinted(ctx, "main")
+    assert isinstance(first, resolve.Resolved)
+    ident = first.opened.identity
+    kw: dict[str, Any] = {"source": "config", "target_class": "instructions_file"}
+    gone = ctx_for(sensitive_paths=["/**/CLAUDE.md"])
+    again = resolve.recheck(gone, path, ident, require_entry=False, **kw)
+    assert (again.tier, again.entry_index) == ("sensitive", None)
+    assert refusal_rule(resolve.recheck, gone, path, ident, **kw) == "target_unconfigured"
+    Path(path).write_text("changed\n")
+    with pytest.raises(CliError) as caught:
+        resolve.recheck(gone, path, ident, require_entry=False, **kw)
+    assert caught.value.details["reason"] == "stale"
 
 
 def test_recheck_recomputes_the_tier_from_the_current_config(work: Path) -> None:

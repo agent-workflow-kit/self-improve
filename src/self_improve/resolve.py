@@ -13,7 +13,8 @@ API, in the order a command uses it:
 * ``resolve_hint(ctx, target_class, hint)``: a candidate's ``target_class`` and ``target_hint``
   through the ``targets`` config. Returns ``Unresolved`` (exit 0, store ``unresolved``, no model
   run) when no or several entries match.
-* ``recheck(ctx, path, expected, source=..., target_class=...)``: accept, apply and undo.
+* ``recheck(ctx, path, expected, source=..., target_class=..., require_entry=...)``: accept,
+  apply (``require_entry=True``) and undo, recovery (``False``).
 
 Both ``resolve_*`` functions return a ``Resolved``: the path, the file read once through the safe
 open and the final tier (the stricter of the string tier, recomputed with the real execute bit,
@@ -37,12 +38,13 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+import stat
 from dataclasses import dataclass
 
 from self_improve import config, draft, gateway, targets
 from self_improve.errors import CliError
 
-MAX_HINT_CHARS = 1024
+MAX_HINT_CHARS = 200  # schemas/defs.json target_hint maxLength
 NO_HINT = "no_hint"
 NO_MATCH = "no_match"
 AMBIGUOUS = "ambiguous"
@@ -236,23 +238,35 @@ def resolve_flag(ctx: TargetContext, raw: str, *, field: str = "--target") -> Re
 
 def _exists(path: str) -> bool:
     """Whether ``path`` names something (links followed). Only used to pick a skill directory
-    match; the open that follows never follows a link. An unreadable path counts as present so
-    that the open reports it (fail closed, never a silent skip)."""
+    match; the open that follows never follows a link. Only a successful stat counts as present:
+    any error (EACCES, ELOOP, ...) is not a match, so an unreadable directory cannot match every
+    hint. A real match still goes through ``targets.safe_open``."""
     try:
         return gateway.stat_follow(path) is not None
     except OSError:
-        return True
+        return False
+
+
+def _is_directory(path: str) -> bool:
+    try:
+        found = gateway.stat_follow(path)
+    except OSError:
+        return False
+    return found is not None and stat.S_ISDIR(found.st_mode)
 
 
 def _entry_paths(entry: Entry, key: str, hint: str, target_class: str) -> set[str]:
     found: set[str] = set()
+    if target_class == "skill" and _is_directory(entry.path):
+        # a directory entry is never itself the target: only <dir>/<hint>/SKILL.md can match
+        if _SKILL_NAME.fullmatch(hint):
+            candidate = f"{entry.path}/{hint}/SKILL.md"
+            if targets.path_error(candidate) is None and _exists(candidate):
+                found.add(candidate)
+        return found
     names = [entry.name, *entry.aliases, posixpath.basename(entry.path)]
     if any(name is not None and targets.fold_name(name) == key for name in names):
         found.add(entry.path)
-    if target_class == "skill" and _SKILL_NAME.fullmatch(hint):
-        candidate = f"{entry.path}/{hint}/SKILL.md"
-        if targets.path_error(candidate) is None and _exists(candidate):
-            found.add(candidate)
     return found
 
 
@@ -262,8 +276,9 @@ def match_hint(
     """The one ``(entry, path)`` a hint names, or ``Unresolved``. Nothing is opened here.
 
     An entry matches when its class equals ``target_class`` and the folded hint equals its folded
-    name, one alias or the base name of its path; for ``skill`` a hint that fully matches
-    ``[a-z0-9][a-z0-9-]{0,63}`` also matches ``<path>/<hint>/SKILL.md`` when that exists. Exactly
+    name, one alias or the base name of its path, except a ``skill`` entry whose path is a
+    directory: that matches only ``<path>/<hint>/SKILL.md`` (when the hint fully matches
+    ``[a-z0-9][a-z0-9-]{0,63}`` and the file exists). Exactly
     one entry with exactly one path resolves. Several entries (also two entries naming the same
     path) or one entry reaching two paths are ``ambiguous``.
     """
@@ -328,14 +343,18 @@ def recheck(
     *,
     source: str,
     target_class: str | None = None,
+    require_entry: bool = True,
 ) -> Resolved:
     """Open a stored target again for accept, apply or undo.
 
     The tier is recomputed from the current config and the file (a stored tier is never trusted);
     a changed file is ``stale`` (``targets.reopen``). A proposal whose ``source`` is ``config``
-    needs its ``target_class`` and an entry of that class that still names ``path`` (exactly one),
-    else ``refused_target`` with rule ``target_unconfigured``: removing a target from the config
-    withdraws the proposals drafted through it. ``source`` ``flag`` needs no entry. A bad
+    needs its ``target_class`` and, when ``require_entry`` (accept and apply: pass ``True``),
+    exactly one entry of that class still covering ``path``, else ``refused_target`` with rule
+    ``target_unconfigured``: removing a target from the config withdraws the proposals drafted
+    through it. Undo and recovery pass ``require_entry=False``: they are structural only, so
+    the tier is still recomputed and a changed file is still ``stale``, but no entry is needed
+    (the result then has no ``entry_index``). ``source`` ``flag`` needs no entry. A bad
     ``source`` or a missing class is a programming error (``ValueError``).
     """
     if source not in SOURCES:
@@ -345,7 +364,7 @@ def recheck(
         if target_class is None:
             raise ValueError("a config source needs its target class")
         entry = _configured_entry(ctx, path, target_class)
-        if entry is None:
+        if entry is None and require_entry:
             raise CliError("refused.refused_target", rule=UNCONFIGURED_RULE)
     plugin = targets.plugin_cache_refusal(path)
     if plugin is not None:
