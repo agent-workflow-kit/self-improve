@@ -506,6 +506,6 @@ def zone_is_valid(lines: list[str], *, max_bytes: int = DEFAULT_MAX_BYTES) -> bo
 
 # propose creates one ParseBudget per command and carries it in ``prepare.Prepared.budget``
 # (artifact.py passes it to edit.apply_pairs).
-# TODO(#31): wiring: edit creates one ParseBudget per command, as propose does.
+# edit (cmd_edit.py) creates one ParseBudget per command, as propose does.
 # The markdown line-form rule (mdrule.py) consumes frontmatter_zone, FENCE, FM_LINE and
 # zone_is_valid.

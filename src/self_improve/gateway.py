@@ -578,6 +578,17 @@ def read_nofollow(path: str, max_bytes: int) -> FileRead:
     return _read_open(fd, max_bytes)
 
 
+def read_stdin(max_bytes: int) -> tuple[bytes, bool]:
+    """Read at most ``max_bytes`` bytes of standard input: ``(data, truncated)``.
+
+    Never reads more than ``max_bytes + 1`` bytes, so an endless stream cannot exhaust memory.
+    """
+    if max_bytes < 0:
+        raise ValueError("max_bytes must not be negative")
+    data = sys.stdin.buffer.read(max_bytes + 1)
+    return data[:max_bytes], len(data) > max_bytes
+
+
 def _read_open(fd: int, max_bytes: int) -> FileRead:
     """Read an open descriptor as ``read_nofollow`` does, and close it."""
     try:

@@ -33,7 +33,7 @@ Recovery of a leftover session by the stored id and run is ``recovery.py``; the 
 The ``pre-draft`` hook, ``--again`` promotion (inside ``proposals.transition``) and the
 ``post-attention`` hook-point are the hand-off's (``commands.cmd_propose``), around ``draft_step``.
 TODO(#37): the scan deadline (pass a ``Launch`` with the shorter timeout).
-TODO(#31): ``edit`` calls ``run_session`` with ``kind="edit"`` and stores the result.
+``edit`` (``revise.revise_step``) calls ``run_session`` with ``kind="edit"`` and stores the result.
 """
 
 from __future__ import annotations

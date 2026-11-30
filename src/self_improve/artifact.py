@@ -351,8 +351,18 @@ def validate(prepared: Prepared, staged: staging.Staged, collected: Collected) -
     return validate_basis(Basis.of(prepared), Identity.of(staged), collected)
 
 
-def validate_basis(basis: Basis, identity: Identity, collected: Collected) -> Validated:
-    """Steps 1 to 8 for a ``Basis`` and an ``Identity`` (the live call's, or recovery's)."""
+def validate_basis(
+    basis: Basis,
+    identity: Identity,
+    collected: Collected,
+    *,
+    revision: int = REVISION,
+    prefix: str = "draft",
+) -> Validated:
+    """Steps 1 to 8 for a ``Basis`` and an ``Identity`` (the live call's, or recovery's).
+
+    ``revision`` is the run number that produced the edit (1 for a first draft) and ``prefix``
+    the event family (``draft`` or ``revise``, the latter for an ``edit`` run)."""
     frozen = collected.artifact
     if collected.implicit or frozen is None:
         raise Failure("no_artifact")
@@ -360,7 +370,7 @@ def validate_basis(basis: Basis, identity: Identity, collected: Collected) -> Va
     check_identity(doc, identity)
     check_marker(doc, expected_markers(basis.cfg, basis.skills))
     fields: dict[str, Any] = {
-        "revision": REVISION,
+        "revision": revision,
         "outcome": doc.outcome,
         "rationale": doc.rationale,
         "pre_sha256": identity.target_sha256,
@@ -378,7 +388,7 @@ def validate_basis(basis: Basis, identity: Identity, collected: Collected) -> Va
         fields["plan_sha256"] = plan.Plan(
             action="accept",
             proposal_id=basis.proposal_id,
-            revision=REVISION,
+            revision=revision,
             path=basis.path,
             tier=basis.tier,
             pre_sha256=identity.target_sha256,
@@ -386,10 +396,12 @@ def validate_basis(basis: Basis, identity: Identity, collected: Collected) -> Va
             edit_sha256=plan.edit_sha256(doc.pairs),
             post_sha256=result.post_sha256,
         ).sha256()
-        event = "draft_ready"
+        event = f"{prefix}_ready"
     else:
         fields["replacements"] = []
-        event = "draft_no_change"
+        if prefix == "revise":  # the earlier edit's result hash does not belong to no_change
+            fields["post_sha256"] = None
+        event = f"{prefix}_no_change"
     if not target_unchanged(basis, identity):
         raise Failure("stale")
     return Validated(event, fields)
@@ -403,11 +415,18 @@ def _error(failure: Failure) -> CliError:
     return CliError(f"failed.{failure.reason}")
 
 
-def judge(basis: Basis, identity: Identity, collected: Collected) -> Validated | Failure:
+def judge(
+    basis: Basis,
+    identity: Identity,
+    collected: Collected,
+    *,
+    revision: int = REVISION,
+    prefix: str = "draft",
+) -> Validated | Failure:
     """``validate_basis`` that never raises: a failed step is its ``Failure``, and any other
     exception (an unreadable artifact) is ``artifact_invalid``, never exit 1."""
     try:
-        return validate_basis(basis, identity, collected)
+        return validate_basis(basis, identity, collected, revision=revision, prefix=prefix)
     except Failure as failure:
         return failure
     except Exception:  # noqa: BLE001
