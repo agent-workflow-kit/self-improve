@@ -1,0 +1,20 @@
+proposal: sp-aaaaaaaa
+retro: ra-aaaaaaaa
+candidate: c1
+target: /w/a.md
+tier: ordinary
+risk: medium (tool-written)
+revision: 1
+state: undone
+pre-image: \<none>
+plan: \<none>
+== model text: rationale ==
+| \<none>
+== model text from retro: candidate ==
+| Run tests first.
+| Then commit.
+== model text from retro: cited findings ==
+| f1: Skipped tests
+| f2: 
+== warnings ==
+| none

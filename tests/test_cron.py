@@ -899,3 +899,35 @@ def test_the_fake_does_nothing_without_a_test_state_directory(
 ) -> None:
     r = subprocess.run(["crontab", "-l"], capture_output=True, check=False)
     assert r.returncode == 99
+
+
+HOSTILE_ENV_NAMES = [
+    "/h/with space.env",
+    "/h/semi;colon.env",
+    "/h/it's.env",
+    '/h/dq"uote.env',
+    "/h/$(touch x).env",
+    "/h/`id`.env",
+    "/h/#hash.env",
+    "/h/100%.env",
+    "/h/a=b.env",
+    "/h/back\\slash.env",
+    "/h/\\%.env",
+    "/h/\u00fcn\u00efc\u00f6de\u2603.env",
+]
+
+
+@pytest.mark.parametrize("name", HOSTILE_ENV_NAMES)
+def test_parse_block_reads_back_what_build_block_wrote(name: str) -> None:
+    block = cronblock.build_block(
+        user="tester", home="/h", path_env="/usr/bin", scan_every="1h", env_file=name
+    )
+    info = cronblock.parse_block(block.encode())
+    assert info.env_file == name and info.has_scan is True
+
+
+def test_parse_block_without_env_file_or_scan() -> None:
+    block = cronblock.build_block(
+        user="tester", home="/h", path_env="/usr/bin", scan_every=None, env_file=None
+    )
+    assert cronblock.parse_block(block.encode()) == cronblock.BlockInfo(False, None)

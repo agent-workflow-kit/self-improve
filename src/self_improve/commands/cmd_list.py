@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 
-from .. import idgrammar
-from .base import CONFIG, Command, not_implemented
+from .. import config, gateway, idgrammar, listing, render, store
+from .base import CONFIG, Command, Invocation
 
 
 def configure(parser: argparse.ArgumentParser, _common: argparse.ArgumentParser) -> None:
@@ -23,11 +23,54 @@ def configure(parser: argparse.ArgumentParser, _common: argparse.ArgumentParser)
     )
 
 
+def run(inv: Invocation) -> int:
+    args = inv.args
+    cfg = config.load(strict=False, config_path=getattr(args, "config", None))
+    warnings = list(cfg.warnings)
+    now = gateway.now()
+    rows: list[dict[str, object]] = []
+    truncated = False
+    db = store.open_store(read_only=True)
+    if db is not None:
+        try:
+            rows, truncated = listing.select(  # type: ignore[assignment]
+                db.conn,
+                states=args.state,
+                retro=args.retro,
+                target=args.target,
+                labels=args.label,
+                attention=args.attention,
+                limit=args.limit,
+                now=now,
+            )
+        finally:
+            db.close()
+    if inv.json:
+        inv.emit({"proposals": rows, "truncated": truncated, "warnings": warnings})
+        return 0
+    for row in rows:
+        inv.say(
+            " ".join(
+                [
+                    str(row["id"]),
+                    str(row["state"]),
+                    render.escape_line(str(row["target_path"])) if row["target_path"] else "-",
+                    str(row["updated_at"]),
+                ]
+            )
+        )
+    if truncated:
+        inv.note("more proposals match than --limit shows")
+    for w in warnings:
+        inv.note(f"warning: {w}")
+    return 0
+
+
 COMMAND = Command(
     name="list",
     help="list proposals",
     order=40,
     configure=configure,
-    run=not_implemented(21),  # TODO(#21): list
+    run=run,
     flags=frozenset({CONFIG}),
 )

@@ -1127,7 +1127,7 @@ def _json_column(value: object, kind: type) -> Any:
 def to_object(p: Proposal) -> dict[str, Any]:
     """The ``proposal`` output object (``schemas/defs.json#/$defs/proposal``).
 
-    ``changed_lines``, ``changed_ratio`` and ``warnings`` come from the review view.
+    ``changed_lines``, ``changed_ratio`` and ``warnings`` are filled by ``showview.build``.
     """
     d = p.data
     candidate = _json_column(d["candidate"], dict)
@@ -1168,15 +1168,15 @@ def to_object(p: Proposal) -> dict[str, Any]:
         "outcome": d["outcome"],
         "rationale": d["rationale"],
         "replacements": [] if d["replacements"] is None else _json_column(d["replacements"], list),
-        "changed_lines": None,  # TODO(#21): computed by the review view
-        "changed_ratio": None,  # TODO(#21)
+        "changed_lines": None,  # filled by showview.build
+        "changed_ratio": None,  # filled by showview.build
         "plan_sha256": d["plan_sha256"],
         "post_sha256": d["post_sha256"],
         "labels": _json_column(d["labels"], list),
         "csession_id": d["csession_id"],
         "cost_usd": d["cost_usd"],
         "num_turns": d["num_turns"],
-        "warnings": [],  # TODO(#21): the closed warning names
+        "warnings": [],  # filled by showview.build
         "created_at": d["created_at"],
         "updated_at": d["updated_at"],
         "drafted_at": d["drafted_at"],
