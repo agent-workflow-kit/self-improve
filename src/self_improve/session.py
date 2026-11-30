@@ -569,6 +569,8 @@ def _abort(job: Job, heartbeat: _Heartbeat, progress: _Progress, exc: BaseExcept
     if job.kind == "edit" and not isinstance(exc, Exception) and progress.run is not None:
         run = progress.run
         step(lambda: fail_revision(job.db, job.lease, interrupted(), run=run))
+    if progress.run is not None and not progress.closed and csession_id is not None:
+        step(lambda: _close(job, progress, None, "unknown"))  # a signal inside the first close
     if pending is not None:
         raise pending
 
@@ -668,11 +670,15 @@ def _end_unconfirmed(
     if run is None:
         return
     result = _call([PROGRAM, "status", csession_id, "--json"], STATUS_TIMEOUT, heartbeat)
-    if not result.ok:
-        return
-    try:
-        seen = csdocs.parse_status(result.stdout)
-    except csdocs.DocError:
+    seen = None
+    if result.ok:
+        try:
+            seen = csdocs.parse_status(result.stdout)
+        except csdocs.DocError:
+            seen = None
+    if seen is None:  # unreadable status: the session is ours, a live run left running is worse
+        if stop:
+            _stop_quietly(csession_id, heartbeat)
         return
     if seen.csession_id != csession_id:
         return

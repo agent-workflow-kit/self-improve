@@ -410,3 +410,55 @@ def test_a_second_signal_during_the_abort_still_closes_the_run_and_notes_it(
 def test_the_outcome_file_is_gone_after_a_revision(edit: Edit) -> None:
     session.run_session(edit.job())
     assert not Path(session.outcome_path(edit.prepared.gate.state, edit.pid)).exists()
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        {"raw": "", "exit": 1},  # status fails
+        {"raw": "not json"},  # unparseable
+        {"delay": 5},  # times out
+    ],
+)
+def test_an_unreadable_status_still_stops_the_exact_session(
+    edit: Edit, fake: FakeScript, monkeypatch: pytest.MonkeyPatch, script: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(session, "deadline_seconds", lambda _launch: 0.6)
+    monkeypatch.setattr(session, "KILL_WAIT", 1.0)
+    monkeypatch.setattr(session, "STATUS_TIMEOUT", 0.5)
+    fake.script("claude-session", "resume", {"delay": 8})
+    fake.script("claude-session", "status", script)
+    with pytest.raises(session.SessionFailure):
+        session.run_session(edit.job())
+    assert argv_of(fake, "stop") == ["stop", ID, "--grace", "5s", "--json"]
+
+
+def test_a_second_signal_inside_the_close_retries_it_once_then_raises(
+    edit: Edit, fake: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(leases, "RENEW_SECONDS", 0.2)
+    count: list[int] = []
+
+    def renew(_db: Any, lease: Any) -> Any:
+        count.append(1)
+        if len(count) == 3:
+            raise sigexit.SignalExit(130)
+        return lease
+
+    monkeypatch.setattr(leases, "renew", renew)
+    real = session.proposals.close_run
+    calls: list[int] = []
+
+    def close_run(*args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise sigexit.SignalExit(143)  # the second signal, inside the close's write
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(session.proposals, "close_run", close_run)
+    fake.script("claude-session", "resume", {"delay": 8})
+    fake.script("claude-session", "status", {"doc": live_run(2)})
+    with pytest.raises(sigexit.SignalExit) as exc:
+        session.run_session(edit.job())
+    assert exc.value.code == 143
+    assert run_rows()[-1][3] != "open"

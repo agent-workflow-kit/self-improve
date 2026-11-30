@@ -146,10 +146,20 @@ def run(
         return _not_started(argv, f"{type(exc).__name__}: {reason}")
     out: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
     deadline = time.monotonic() + timeout
+    last_tick = time.monotonic()
+
+    def pump_tick() -> None:
+        nonlocal last_tick
+        assert tick is not None
+        tick()
+        last_tick = time.monotonic()
+
+    pump_tick_or_none = None if tick is None else pump_tick
+
     try:
-        state = _pump(proc, stdin_bytes, out, max_output, deadline, tick, tick_seconds)
+        state = _pump(proc, stdin_bytes, out, max_output, deadline, pump_tick_or_none, tick_seconds)
         if state == "done":
-            state = _wait_ticking(proc, deadline, tick, tick_seconds)
+            state = _wait_ticking(proc, deadline, pump_tick_or_none, tick_seconds, last_tick)
         if state == "timeout" and _leader_state(proc.pid, proc) != "running":
             state = "done"  # the child exited as the deadline passed: not a timeout
             _pump(proc, None, out, max_output, time.monotonic() + DRAIN_SECONDS)
@@ -182,10 +192,11 @@ def _wait_ticking(
     deadline: float,
     tick: Callable[[], None] | None,
     tick_seconds: float,
+    last_tick: float,
 ) -> str:
     """Wait for the child after both pipes hit EOF: ``done`` or ``timeout``. ``tick`` still runs
     every ``tick_seconds`` (a child may close its pipes and keep running)."""
-    next_tick = time.monotonic() + tick_seconds
+    next_tick = last_tick + tick_seconds  # the pump's last tick, not a fresh interval
     while True:
         now = time.monotonic()
         remaining = max(0.0, deadline - now)

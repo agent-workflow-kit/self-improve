@@ -630,3 +630,14 @@ def test_a_second_signal_during_the_grace_wait_still_kills_the_group(
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_the_first_tick_after_the_pipes_close_is_not_delayed_a_whole_interval() -> None:
+    stamps: list[float] = []
+    code = "import os, time; time.sleep(0.9); os.close(1); os.close(2); time.sleep(1.0)"
+    r = gateway.run(
+        py(code), timeout=30, tick=lambda: stamps.append(time.monotonic()), tick_seconds=0.5
+    )
+    assert r.ok
+    gaps = [b - a for a, b in zip(stamps, stamps[1:], strict=False)]
+    assert gaps and max(gaps) < 0.8  # an interval is 0.5; ~2x would be ~1.0
