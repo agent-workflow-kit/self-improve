@@ -42,6 +42,7 @@ from __future__ import annotations
 import contextlib
 import os
 import posixpath
+import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -846,13 +847,23 @@ def fail_draft(db: Store, lease: leases.Lease, proposal_id: str, exc: SessionFai
         )
 
 
-def fail_revision(db: Store, lease: leases.Lease, failure: Failure, *, run: int) -> None:
+def fail_revision(
+    db: Store,
+    lease: leases.Lease,
+    failure: Failure,
+    *,
+    run: int,
+    also: Callable[[sqlite3.Connection], None] | None = None,
+) -> None:
     """A revision that did not finish: the proposal stays as it is; ``last_revision_error``
-    ``{reason, run, at}`` is stored unless the failure is a veto, an escalation or a refusal."""
+    ``{reason, run, at}`` is stored unless the failure is a veto, an escalation or a refusal.
+    ``also`` runs inside the same transaction first (recovery closes the run record there)."""
     if failure.reason is None or not failure.note:
         return
     error = {"reason": failure.reason, "run": run, "at": format_ts(gateway.now())}
     with db.write() as tx:
+        if also is not None:
+            also(tx)
         proposals.note_revision_error(tx, lease.object_id, error, lease=lease)
 
 

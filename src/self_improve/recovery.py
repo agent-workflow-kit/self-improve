@@ -23,11 +23,16 @@ nothing. A run that is live is stopped first (``stop <id> --grace 5s``, the exac
   be replayed; a run recorded before migration 5 has no staged hash and is ``runner_lost``); any
   other end is ``failed`` with ``runner_lost``. A session of ours that is live on another run than
   the recorded one is left alone (the row stays for the next command);
-* an open edit run is closed (the frozen artifact hash of a finished ``done`` run is kept on its
-  row) and a ``ready`` or ``no_change`` proposal stays as it was with ``last_revision_error``
-  ``runner_lost`` (a run claude-session never allocated is taken back).
-  TODO(#32): validate a finished ``done`` edit run and store the revision (see
-  ``revise.store_revision``) instead of discarding it.
+* an open edit run of a ``ready`` or ``no_change`` proposal whose session finished ``done`` is
+  validated like a draft (``artifact.judge`` with ``prefix="revise"`` and the run's own token and
+  staged target hash) and stored with ``revise.store_revision`` in one transaction with the close
+  of the run record: the new edit, ``stale``, or (any other validation failure) the proposal
+  unchanged with ``last_revision_error`` holding the failure's reason. Any other end leaves the
+  proposal as it was with ``last_revision_error`` ``runner_lost`` (a run claude-session never
+  allocated is taken back). The live path closes a ``done`` run before it validates, so a
+  ``done`` edit run that is closed with a frozen artifact but whose revision was never stored
+  (``revision`` below the run, no error for that run) is recovered the same way. A run of a
+  proposal in any other state is only closed.
 
 A first draft that has no stored session id (the process died before ``start`` returned or
 before the id was stored) is ``failed`` ``runner_lost``: the orphan session, if any, is a
@@ -42,6 +47,7 @@ counts what recovery forgot).
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -58,6 +64,7 @@ from . import (
     proposals,
     resolve,
     retention,
+    revise,
     session,
     sessioncleanup,
     targets,
@@ -75,6 +82,7 @@ class RunRow:
     number: int
     run_token: str | None
     target_sha256: str | None
+    closed: bool = False
 
 
 def _candidates(db: Store) -> list[tuple[str, str]]:
@@ -84,8 +92,14 @@ def _candidates(db: Store) -> list[tuple[str, str]]:
             " UNION ALL SELECT DISTINCT p.id, 'edit' FROM proposals p"
             " JOIN runs r ON r.proposal_id = p.id"
             " WHERE p.state <> 'drafting' AND r.kind = 'edit' AND r.state = ?"
+            " UNION SELECT p.id, 'edit' FROM proposals p"
+            " JOIN runs r ON r.proposal_id = p.id AND r.run_number = p.runs"
+            " WHERE p.state IN ('ready', 'no_change') AND r.kind = 'edit' AND r.state <> ?"
+            " AND r.outcome = 'done' AND r.artifact_sha256 IS NOT NULL"
+            " AND p.revision < r.run_number"
+            " AND COALESCE(json_extract(p.last_revision_error, '$.run'), 0) <> r.run_number"
             " ORDER BY 1",
-            (proposals.RUN_OPEN,),
+            (proposals.RUN_OPEN, proposals.RUN_OPEN),
         ).fetchall()
     return [(r[0], r[1]) for r in found]
 
@@ -93,13 +107,24 @@ def _candidates(db: Store) -> list[tuple[str, str]]:
 def _run_row(
     conn: sqlite3.Connection, proposal_id: str, kind: str, *, open_only: bool
 ) -> RunRow | None:
-    sql = "SELECT run_number, run_token, target_sha256 FROM runs WHERE proposal_id = ? AND kind = ?"
+    sql = (
+        "SELECT run_number, run_token, target_sha256, state FROM runs"
+        " WHERE proposal_id = ? AND kind = ?"
+    )
     if open_only:
-        sql += " AND state = ?"
+        # an open run, or the proposal's latest run closed ``done`` with a frozen artifact
+        sql += (
+            " AND (state = ? OR (outcome = 'done' AND artifact_sha256 IS NOT NULL"
+            " AND run_number = (SELECT runs FROM proposals WHERE id = ?)))"
+        )
     sql += " ORDER BY run_number DESC LIMIT 1"
-    params: tuple[Any, ...] = (proposal_id, kind) + ((proposals.RUN_OPEN,) if open_only else ())
+    params: tuple[Any, ...] = (proposal_id, kind)
+    if open_only:
+        params += (proposals.RUN_OPEN, proposal_id)
     found = conn.execute(sql, params).fetchone()
-    return None if found is None else RunRow(found[0], found[1], found[2])
+    if found is None:
+        return None
+    return RunRow(found[0], found[1], found[2], found[3] != proposals.RUN_OPEN)
 
 
 def recover_all(
@@ -196,7 +221,7 @@ def _recover_one(
         return _recover_draft(db, cfg, p, run, lease, report, beat)
     if p.state == "drafting" or run is None:
         return None
-    return _recover_edit(db, p, run, lease, report, beat)
+    return _recover_edit(db, cfg, p, run, lease, report, beat)
 
 
 # --- reading the session ----------------------------------------------------------------------
@@ -300,13 +325,16 @@ def _finish_draft(
     result: str,
     report: apply.Recovery,
     beat: _Beat,
+    kind: str = "draft",
 ) -> dict[str, object]:
-    """After the final state is stored: the log record, and the forget of a session that is ours
-    and no longer kept (counted in ``report`` for ``prune``). Neither blocks the result."""
+    """After the final state is stored: the log record (for an edit only when the state or the
+    revision changed), and the forget of a session that is ours and no longer kept (counted in
+    ``report`` for ``prune``). Neither blocks the result."""
     with db.read() as conn:
         after = proposals.get(conn, p.id)
     if after is not None:
-        if not retention.log_entered(after, None, []):
+        moved = after.state != p.state or after.data["revision"] != p.data["revision"]
+        if (kind == "draft" or moved) and not retention.log_entered(after, None, []):
             report.log_failures += 1
         if owned and csession_id is not None and after.state not in KEEP_SESSION:
             try:
@@ -318,7 +346,7 @@ def _finish_draft(
                 report.session_artifacts += got.artifacts
             if got is not None and got.note is not None:
                 report.forget_notes.append(got.note)
-    return _entry(p.id, "draft", result)
+    return _entry(p.id, kind, result)
 
 
 def _runner_lost(
@@ -392,17 +420,18 @@ def _recover_draft(
     return _validate(db, cfg, p, run, lease, st, done, report, beat)
 
 
-def _validate(
-    db: Store,
+def _judge(
     cfg: config.Config,
     p: Proposal,
     run: RunRow,
-    lease: leases.Lease,
     st: csdocs.Status,
     done: csdocs.Report,
-    report: apply.Recovery,
-    beat: _Beat,
-) -> dict[str, object]:
+    *,
+    revision: int = artifact.REVISION,
+    prefix: str = "draft",
+) -> tuple[artifact.Validated | artifact.Failure, session.Collected]:
+    """The validation a live call made, rebuilt from the stored row and the run's own token and
+    staged target hash. ``revision`` and ``prefix`` select the first draft or an edit run."""
     assert run.run_token is not None and run.target_sha256 is not None and p.target_path
     frozen = None if done.implicit else done.artifact
     collected = session.Collected(
@@ -426,8 +455,28 @@ def _validate(
             parse.ParseBudget(),
         )
         found = artifact.judge(
-            basis, artifact.Identity(p.id, run.run_token, run.target_sha256), collected
+            basis,
+            artifact.Identity(p.id, run.run_token, run.target_sha256),
+            collected,
+            revision=revision,
+            prefix=prefix,
         )
+    return found, collected
+
+
+def _validate(
+    db: Store,
+    cfg: config.Config,
+    p: Proposal,
+    run: RunRow,
+    lease: leases.Lease,
+    st: csdocs.Status,
+    done: csdocs.Report,
+    report: apply.Recovery,
+    beat: _Beat,
+) -> dict[str, object]:
+    found, collected = _judge(cfg, p, run, st, done)
+    frozen = collected.artifact
     with db.write() as tx:
         _close_run(tx, p.id, run, lease, st, None if frozen is None else frozen.sha256)
     artifact.store_result(db, lease, p.id, found, collected)
@@ -442,9 +491,17 @@ def _validate(
 
 
 def _recover_edit(
-    db: Store, p: Proposal, run: RunRow, lease: leases.Lease, report: apply.Recovery, beat: _Beat
+    db: Store,
+    cfg: config.Config,
+    p: Proposal,
+    run: RunRow,
+    lease: leases.Lease,
+    report: apply.Recovery,
+    beat: _Beat,
 ) -> dict[str, object] | None:
     keep = p.state in KEEP_SESSION  # else the row moved on: only the run is closed
+    if run.closed and not _unstored(p, run):
+        return None  # a closed run is recovered only when its revision was never stored
     csession_id = p.data["csession_id"]
     if csession_id is None or csdocs.SESSION_ID_RE.fullmatch(str(csession_id)) is None:
         return _edit_lost(db, p, run, lease, None, keep=keep)
@@ -466,11 +523,70 @@ def _recover_edit(
         with db.write() as tx:
             proposals.unrecord_run(tx, p.id, run.number, lease=lease)
         return _entry(p.id, "edit", "runner_lost")
+    if keep and st is not None and run.run_token and run.target_sha256 and p.target_path:
+        done = session.status_report(
+            st,
+            csession_id=str(csession_id),
+            run=run.number,
+            sandbox_required=cfg.get("draft.sandbox") == "required",
+        )
+        if done is not None:
+            return _validate_edit(db, cfg, p, run, lease, st, done, report, beat)
     return _edit_lost(db, p, run, lease, st, keep=keep)
 
 
+def _unstored(p: Proposal, run: RunRow) -> bool:
+    """A closed ``done`` edit run whose revision was never stored: the revision is below the run
+    and the row carries no failure for that run."""
+    error = p.data["last_revision_error"]
+    failed_run = None
+    if error is not None:
+        try:
+            failed_run = json.loads(error).get("run")
+        except (TypeError, ValueError, AttributeError):
+            failed_run = None
+    return p.state in KEEP_SESSION and p.data["revision"] < run.number and failed_run != run.number
+
+
+def _validate_edit(
+    db: Store,
+    cfg: config.Config,
+    p: Proposal,
+    run: RunRow,
+    lease: leases.Lease,
+    st: csdocs.Status,
+    done: csdocs.Report,
+    report: apply.Recovery,
+    beat: _Beat,
+) -> dict[str, object]:
+    """A finished ``done`` edit run: validated as the live path does (``prefix="revise"``) and
+    stored by ``revise.store_revision`` together with the close of the run record, in one
+    transaction fenced on the lease. The tier and the context warnings are the stored ones (the
+    staged files are gone)."""
+    found, collected = _judge(cfg, p, run, st, done, revision=run.number, prefix="revise")
+    frozen = collected.artifact
+    revise.store_revision(
+        db,
+        lease,
+        p.id,
+        found,
+        collected,
+        run.number,
+        tier=str(p.data["tier"]),
+        warnings=proposals.stored_context_warnings(p),
+        also=lambda tx: _close_run(
+            tx, p.id, run, lease, st, None if frozen is None else frozen.sha256
+        ),
+    )
+    if isinstance(found, artifact.Validated):
+        result = "ready" if found.event == "revise_ready" else "no_change"
+    else:
+        result = "stale" if found.reason == "stale" else "failed"
+    return _finish_draft(db, p, st.csession_id, True, result, report, beat, "edit")
+
+
 def _frozen_sha256(st: csdocs.Status | None, run: RunRow) -> str | None:
-    """The hash of the artifact a finished ``done`` run froze (for #32 to find), if ``status``
+    """The hash of the artifact a finished ``done`` run froze (kept on its row), if ``status``
     shows one for this run."""
     if st is None or st.current_run != run.number or st.run != run.number or st.outcome != "done":
         return None
