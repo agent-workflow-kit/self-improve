@@ -209,7 +209,7 @@ NEGATIVE_CASES: dict[str, Callable[[], str]] = {
     "too_many_pairs": lambda: rule_of(_MANY, [(f"line{i:03d}", f"L{i:03d}") for i in range(21)]),
     "refused_char": lambda: rule_of("a\n", [("a", "x\u200b")]),
     "frontmatter_key": lambda: rule_of("a\n", [("a", "b\n---")], name="s.md"),
-    "exec_or_import_line": lambda: rule_of("a\n", [("a", "b\n!ls")], name="s.md"),
+    "exec_or_import_line": lambda: rule_of("# T\na\n", [("a", "b\n!ls")], name="s.md"),
     "line_ending": lambda: rule_of("a\n", [("a", "b\rc")]),
     "final_newline": _final_newline_rule,  # unreachable through apply_pairs, see below
     "too_large": lambda: rule_of("a\n", [("a", "x" * 11)], limits=_TINY),
