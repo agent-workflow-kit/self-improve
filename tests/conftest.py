@@ -2,18 +2,23 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
 from self_improve import gateway
 
-from . import execguard
+from . import execguard, homeguard
 from .fakes import CONFIG_ENV, FakeScript
 from .golden import Golden
 
-REAL_HOME_DIR = gateway.home_dir
-"""The unpatched gateway function, for the one test that checks it."""
+REAL_HOME = gateway._password_home()
+"""The real home, captured before any test runs."""
+gateway.forbid_home(REAL_HOME)  # from here on gateway.home_dir() raises for it, fixture or not
+REAL_HOME_DIR = gateway._password_home
+"""The unpatched password-database lookup, for the tests that check it."""
+_BASELINE = homeguard.snapshot(REAL_HOME)
 REAL_HOME_ENV = os.environ.get("HOME")
 
 _SCRUBBED_PREFIXES = ("CLAUDE", "CSESSION", "SELF_IMPROVE", "SESSION_AUDIT", "XDG_", "GIT_")
@@ -45,6 +50,29 @@ def isolated_environment(
     monkeypatch.setattr(gateway, "user_name", lambda: "tester")
     monkeypatch.setattr(gateway, "stdin_is_tty", lambda: False)
     return home
+
+
+@pytest.fixture(autouse=True)
+def real_home_untouched(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Fail the test that changed anything under the real state or config directory."""
+    yield
+    global _BASELINE
+    changed = homeguard.diff(_BASELINE, homeguard.snapshot(REAL_HOME))
+    if changed:
+        _BASELINE = homeguard.snapshot(REAL_HOME)  # blame this test only, not every later one
+        _VIOLATIONS.extend(changed)
+        pytest.fail(
+            f"{request.node.nodeid} changed the real home (or something else did): {changed}",
+            pytrace=False,
+        )
+
+
+_VIOLATIONS: list[str] = []
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    if _VIOLATIONS:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
 @pytest.fixture(autouse=True)

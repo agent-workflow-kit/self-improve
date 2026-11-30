@@ -1419,3 +1419,73 @@ def test_two_candidates_past_the_lookup_spend_one_slot(
     codes = run_threads([["propose", RETRO, "--candidate", c, "--json"] for c in ("c1", "c2")])
     assert sorted(codes) == [0, 20]
     assert len(rows()) == 1 and slots() == 1
+
+
+# --- staging through the hand-off (issue #25) -----------------------------------------------------
+
+
+def staging_step(box: dict[str, Any]) -> Any:
+    """A model step that stages the run from ``prepared`` like #26 will, then finishes the row."""
+    from self_improve import staging
+
+    inner = Step()
+
+    def run(prepared: Any) -> None:
+        staged = staging.stage_prepared(prepared)
+        try:
+            box["staged"] = staged
+            box["files"] = sorted(p.name for p in Path(staged.inputs_dir).iterdir())
+            box["request"] = json.loads((Path(staged.inputs_dir) / "request.json").read_text())
+            box["target"] = (Path(staged.inputs_dir) / staged.target.name).read_bytes()
+            box["row"] = prepared.row
+            inner(prepared)
+        finally:
+            staged.cleanup()
+
+    return run
+
+
+def test_the_hand_off_stages_the_exact_bytes_and_cleans_up(
+    fake: FakeScript,
+    work: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    box: dict[str, Any] = {}
+    monkeypatch.setattr(cmd_propose, "model_step", staging_step(box))
+    path = skill(work, text="# Demo\nBody.\n")
+    code, doc, _ = cli(capsys, RETRO, "--candidate", "c1", "--target", str(path))
+    assert code == 0
+    assert box["files"] == ["request.json", "target.md"]
+    assert box["target"] == b"# Demo\nBody.\n"
+    request = box["request"]
+    assert request["proposal_id"] == doc["proposals"][0]["id"]
+    assert request["target_sha256"] == hashlib.sha256(b"# Demo\nBody.\n").hexdigest()
+    assert schemacheck.errors(request, "slot/request.json") == []
+    staged = box["staged"]
+    assert not Path(staged.inputs_dir).exists() and staged.prompt_path is None
+
+
+def test_context_warnings_are_stored_on_the_row_and_shown(
+    fake: FakeScript,
+    work: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    box: dict[str, Any] = {}
+    monkeypatch.setattr(cmd_propose, "model_step", staging_step(box))
+    path = skill(work, text="# Demo\nBody.\n")
+    refs = path.parent / "references"
+    refs.mkdir()
+    for name in ("a.md", "b.md", "c.md", "d.md", "e.md"):
+        (refs / name).write_text(f"ref {name}\n")
+    (refs / "z.md").write_text(SECRET)
+    code, doc, _ = cli(capsys, RETRO, "--candidate", "c1", "--target", str(path))
+    assert code == 0
+    assert box["files"] == [
+        "context-1.md", "context-2.md", "context-3.md", "context-4.md", "request.json", "target.md",
+    ]  # fmt: skip
+    assert rows("context_warnings") == [('["context_truncated"]',)]
+    shown = main(["show", doc["proposals"][0]["id"], "--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert shown == 0 and out["warnings"] == ["context_truncated"]

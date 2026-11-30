@@ -215,6 +215,12 @@ def _migrate_2(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_3(conn: sqlite3.Connection) -> None:
+    # #25: the closed ``context_truncated`` / ``context_skipped`` names of the last staged run, a
+    # JSON array; ``show`` reads them (the warnings of a review view).
+    conn.execute("ALTER TABLE proposals ADD COLUMN context_warnings TEXT")
+
+
+def _migrate_4(conn: sqlite3.Connection) -> None:
     # #34: the size of the planned post-image, so recovery of a written outcome records the
     # written size even when the user edited the target afterwards.
     conn.execute("ALTER TABLE applies ADD COLUMN post_size INTEGER")
@@ -223,7 +229,8 @@ def _migrate_3(conn: sqlite3.Connection) -> None:
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, "initial schema", _migrate_1),
     Migration(2, "proposal again flag", _migrate_2),
-    Migration(3, "apply post-image size", _migrate_3),
+    Migration(3, "staged context warnings", _migrate_3),
+    Migration(4, "apply post-image size", _migrate_4),
 )
 """Append only. TODO(#18, #26, #28, #32, #35, #37, #38): each owns at most one
 numbered migration here for the columns or tables it needs. #7 (audit pairs and the hash-only
