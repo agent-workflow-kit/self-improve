@@ -146,7 +146,9 @@ _LABEL_MAX = 64
 
 def corrupt() -> CliError:
     """A stored row outside the closed sets: permanent exit 12, fixed text, nothing echoed."""
-    return CliError("failed.store_unwritable", "The state store holds an unrecognized row.")
+    return CliError(
+        "failed.store_unwritable", "The state store holds an unrecognized row.", retryable=False
+    )
 
 
 def dedupe_key(retro_id: str, candidate_id: str, target_path: str | None) -> str:
