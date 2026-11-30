@@ -13,7 +13,7 @@ L3 (workflow). Works standalone at a terminal; it never calls the harness (`awki
 ## What it does
 
 - `propose RETRO_ID` drafts one proposal per retro candidate: an exact find/replace edit to one target file you named (or your config named), or `no_change` with a reason.
-- `show` prints the review view with the tool-computed diff; `edit` revises a draft with your instruction; `accept` applies it after a confirmation on your terminal; `undo` restores the pre-image; `reject` closes it.
+- `show` prints the review view with the tool-computed diff (shown only while the live file still matches the recorded pre-image); `edit` revises a draft with your instruction; `accept` applies it after a confirmation on your terminal; `undo` restores the pre-image; `reject` closes it.
 - Targets are tiered by path and execute bit: ordinary (skills, `CLAUDE.md`), sensitive (settings files, permission profiles, tool configs, hook scripts; needs `--allow-sensitive`) and refused (credentials, the tool's own state). A `targets` entry in your config never changes a tier. Files that contain secrets are never staged to the model.
 - Nothing is applied automatically. Every write to a file is audited, and every edit keeps a pre-image copy.
 - Optional `scan` (off by default) drafts for new retros from cron, only for ordinary-tier targets and only with the sandbox required; it never accepts anything.

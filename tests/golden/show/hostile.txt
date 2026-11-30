@@ -1,0 +1,22 @@
+proposal: sp-aaaaaaaa
+retro: ra-aaaaaaaa
+candidate: c1
+target: /w/\x1b[31m.md
+tier: ordinary
+risk: medium (tool-written)
+revision: 0
+state: no_change
+pre-image: \<none>
+plan: \<none>
+== model text: rationale ==
+| \x1b]8;;http://x\x07link\x1b[2J \u202eevil\u200b\U0001f600\\<none>\r
+| == warnings ==
+|
+== model text from retro: candidate ==
+| \x1b]8;;http://x\x07link\x1b[2J \u202eevil\u200b\U0001f600\\<none>\r
+| == warnings ==
+|
+== model text from retro: cited findings ==
+| f1: \x1b]8;;http://x\x07link\x1b[2J \u202eevil\u200b\U0001f600\\<none>\r\x0a== warnings ==\x0a
+== warnings ==
+| none

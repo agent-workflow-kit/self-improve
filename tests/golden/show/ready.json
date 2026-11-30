@@ -1,0 +1,64 @@
+{
+  "applied_at": null,
+  "candidate": {
+    "findings": [
+      {
+        "detail": null,
+        "id": "f1",
+        "title": "Skipped tests"
+      },
+      {
+        "detail": null,
+        "id": "f2",
+        "title": null
+      }
+    ],
+    "proposal": "Run tests first.\nThen commit.",
+    "risk": "medium",
+    "sessions": [
+      "s1"
+    ],
+    "target_class": "skill",
+    "target_hint": "demo"
+  },
+  "candidate_id": "c1",
+  "changed_lines": null,
+  "changed_ratio": null,
+  "context_paths": [],
+  "cost_usd": null,
+  "created_at": "2026-06-01T12:00:00.000000Z",
+  "csession_id": null,
+  "drafted_at": null,
+  "finished_at": null,
+  "id": "sp-aaaaaaaa",
+  "labels": [],
+  "last_revision_error": null,
+  "num_turns": null,
+  "outcome": "edit",
+  "plan_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "post_sha256": "57638e2c2b196cbdec7db9dc5ea381c48fb4946029162a3d9a1b35c0caa2b56e",
+  "rationale": "Because.",
+  "reason": null,
+  "refusal": null,
+  "replacements": [
+    {
+      "new": "Run tests first.",
+      "old": "Always run tests."
+    }
+  ],
+  "retro_id": "ra-aaaaaaaa",
+  "retro_key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "revision": 1,
+  "runs": 0,
+  "source": null,
+  "state": "ready",
+  "target": {
+    "path": "/w/a.md",
+    "sha256": "ea153c824af7850830185d5ab5e6cb554ded4fd25fec42089b258281ccd4769a",
+    "size": 53,
+    "tier": "ordinary"
+  },
+  "undone_at": null,
+  "updated_at": "2026-06-01T12:00:00.000000Z",
+  "warnings": []
+}
