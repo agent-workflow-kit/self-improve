@@ -727,6 +727,28 @@ def test_prune_stops_when_its_lease_is_taken_over_between_phases(
     assert state_of(db, "sp-bbbbbbbb") == ("ready" if phase == "acquire" else "rejected")
 
 
+def test_prune_text_shows_counts_when_the_lease_is_lost_after_the_delete(
+    db: store.Store, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from self_improve import retention
+
+    raw(db, "sp-aaaaaaaa", "rejected", finished=old(200))
+    real = retention._delete_removable
+
+    def delete_then_steal(*a: Any, **kw: Any) -> Any:
+        result = real(*a, **kw)
+        with db.write() as tx:
+            tx.execute("UPDATE leases SET token = 'thief' WHERE object_id = 'prune'")
+        return result
+
+    monkeypatch.setattr(retention, "_delete_removable", delete_then_steal)
+    capsys.readouterr()
+    assert main(["prune"]) == 0
+    out = capsys.readouterr().out
+    assert "removed: 1 proposals" in out
+    assert not exists(db, "sp-aaaaaaaa")
+
+
 def test_prune_renews_its_lease_between_phases(
     db: store.Store, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:

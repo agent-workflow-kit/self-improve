@@ -42,12 +42,15 @@ def run(inv: Invocation) -> int:
     }
     if inv.json:
         inv.emit(document)
-    elif "already_running" in report.warnings and not inv.dry_run:
-        inv.say("prune is already running")
     else:
-        verb = "would remove" if inv.dry_run else "removed"
-        parts = ", ".join(f"{n} {k}" for k, n in report.removed.as_dict().items())
-        inv.say(f"{verb}: {parts}")
+        lost = "already_running" in report.warnings and not inv.dry_run
+        wrote = bool(report.expired) or any(report.removed.as_dict().values())
+        if lost:
+            inv.say("prune is already running")
+        if wrote or not lost:
+            verb = "would remove" if inv.dry_run else "removed"
+            parts = ", ".join(f"{n} {k}" for k, n in report.removed.as_dict().items())
+            inv.say(f"{verb}: {parts}")
     return 0
 
 
