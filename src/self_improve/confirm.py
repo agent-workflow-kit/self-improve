@@ -49,8 +49,11 @@ def ask(review: str, summary_line: str, *, plan_sha256: str, sensitive: bool) ->
         try:
             tty.write(text)
             tty.flush()
+            tty.discard_input()
             answer = tty.readline(MAX_ANSWER)
-        except (OSError, ValueError, UnicodeError):
+        except UnicodeError:
+            raise CliError("refused.declined", plan_sha256=plan_sha256) from None
+        except (OSError, ValueError):
             raise _needs_human(plan_sha256) from None
     if answer != ANSWER:
         raise CliError("refused.declined", plan_sha256=plan_sha256)

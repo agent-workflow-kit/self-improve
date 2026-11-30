@@ -121,6 +121,56 @@ def test_the_answer_read_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen == [confirm.MAX_ANSWER]
 
 
+def test_input_is_discarded_after_the_review_is_shown_and_right_before_the_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tty = faketty.install(monkeypatch, "y\n")
+    ask()
+    assert tty.events == ["write", "flush", "discard", "read"]
+
+
+def test_a_failed_discard_is_needs_human_and_never_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    tty = faketty.install(monkeypatch, "y\n")
+
+    def broken() -> None:
+        raise OSError(5, "I/O error")
+
+    monkeypatch.setattr(tty, "discard_input", broken)
+    with pytest.raises(CliError) as err:
+        ask()
+    assert err.value.exit_code == 13
+    assert tty.reads == 0
+
+
+def test_undecodable_answer_bytes_decline_with_the_plan_hash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tty = faketty.install(monkeypatch, "y\n")
+
+    def bad(_limit: int = -1) -> str:
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(tty, "readline", bad)
+    with pytest.raises(CliError) as err:
+        ask()
+    assert err.value.exit_code == 20
+    assert err.value.details["reason"] == "declined"
+    assert err.value.details["plan_sha256"] == H
+
+
+def test_the_module_only_uses_the_foreground_tty_and_the_gateway_error() -> None:
+    with open(confirm.__file__, encoding="utf-8") as handle:
+        tree = ast.parse(handle.read())
+    used = {
+        n.attr
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Attribute)
+        and isinstance(n.value, ast.Name)
+        and n.value.id == "gateway"
+    }
+    assert used == {"open_foreground_tty", "GatewayError"}
+
+
 def test_the_module_never_names_standard_input() -> None:
     with open(confirm.__file__, encoding="utf-8") as handle:
         tree = ast.parse(handle.read())

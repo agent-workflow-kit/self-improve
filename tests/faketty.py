@@ -19,16 +19,22 @@ class FakeTty:
         self.written: list[str] = []
         self.reads = 0
         self.closed = False
+        self.events: list[str] = []
 
     def write(self, text: str) -> int:
         self.written.append(text)
+        self.events.append("write")
         return len(text)
 
     def flush(self) -> None:
-        pass
+        self.events.append("flush")
+
+    def discard_input(self) -> None:
+        self.events.append("discard")
 
     def readline(self, limit: int = -1) -> str:
         self.reads += 1
+        self.events.append("read")
         line = self.answers.pop(0) if self.answers else ""
         return line if limit < 0 else line[:limit]
 

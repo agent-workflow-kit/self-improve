@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import pty
 import pwd
 import signal
 import subprocess
@@ -408,6 +409,75 @@ def test_foreground_tty_reports_a_missing_terminal(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(os, "open", fail)
     with pytest.raises(gateway.NoTerminalError):
         gateway.open_foreground_tty()
+
+
+def _pty_slave(monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
+    master, slave = pty.openpty()
+    monkeypatch.setattr(gateway, "TTY_PATH", os.ttyname(slave))
+    return master, slave
+
+
+def test_open_tty_works_on_a_real_unseekable_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    master, slave = _pty_slave(monkeypatch)
+    try:
+        with gateway.open_tty() as tty:
+            tty.write("hello\n")
+            tty.flush()
+            assert os.read(master, 64).replace(b"\r\n", b"\n") == b"hello\n"
+            os.write(master, b"y\n")
+            assert tty.readline(16) == "y\n"
+            fd = tty.fileno()
+        with pytest.raises(OSError):
+            os.fstat(fd)  # the descriptor was closed with the stream
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_open_tty_closes_the_descriptor_when_the_stream_cannot_be_built(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_tty(tmp_path, monkeypatch)
+    opened: list[int] = []
+    real_open = os.open
+
+    def spy(*a: object, **k: object) -> int:
+        fd = real_open(*a, **k)  # type: ignore[arg-type]
+        opened.append(fd)
+        return fd
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise OSError(errno.EINVAL, "bad stream")
+
+    monkeypatch.setattr(os, "open", spy)
+    monkeypatch.setattr(gateway.Terminal, "__init__", boom)
+    with pytest.raises(gateway.NoTerminalError):
+        gateway.open_tty()
+    with pytest.raises(OSError):
+        os.fstat(opened[0])
+
+
+def test_the_terminal_can_discard_input_and_reports_a_refusal_as_oserror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    master, slave = _pty_slave(monkeypatch)
+    try:
+        with gateway.open_tty() as tty:
+            os.write(master, b"stale\n")
+            time.sleep(0.05)
+            tty.discard_input()
+            os.write(master, b"y\n")
+            assert tty.readline(16) == "y\n"
+
+            def boom(*_a: object) -> None:
+                raise termios.error(5, "I/O error")
+
+            monkeypatch.setattr(termios, "tcflush", boom)
+            with pytest.raises(OSError):
+                tty.discard_input()
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 # --- process_start_token ----------------------------------------------------------------------

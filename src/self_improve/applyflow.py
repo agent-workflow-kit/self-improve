@@ -216,8 +216,8 @@ def _open_failure(action: str, exc: CliError) -> StepFailure | CliError:
         if rule in _GONE_RULES:  # accept: stale; undo: target_changed
             return _stale(action)
         return _refused(action, rule)
-    # plugin_cache (a lexical rule that cannot change for a stored path), store errors and the
-    # like are the caller's exit; the proposal is left alone.
+    # plugin_cache (a stored path can never newly become one: propose refused it first), store
+    # errors and the like are the caller's exit; the proposal is left alone.
     return exc
 
 
@@ -252,7 +252,9 @@ def _open_target(
             )
             if decision.tier == "refused":  # a refused path is never opened
                 raise CliError("refused.refused_target", rule=decision.rule)
-            expected = targets.safe_open(path, max_bytes=ctx.max_bytes, roots=ctx.roots).identity
+            expected = targets.safe_open(
+                path, max_bytes=ctx.max_bytes, roots=ctx.roots, structural=action == "undo"
+            ).identity
         return resolve.recheck(
             ctx,
             path,
@@ -260,6 +262,7 @@ def _open_target(
             source=entry_source,
             target_class=target_class if entry_source == "config" else None,
             require_entry=action == "accept",
+            structural=action == "undo",
         )
     except CliError as exc:
         mapped = _open_failure(action, exc)
@@ -273,6 +276,8 @@ def _screen_target(action: str, opened: targets.OpenedTarget, cfg: config.Config
     were screened when they were the pre-image)."""
     if action != "accept":
         return
+    if opened.target is None:
+        raise ValueError("accept opens the target with its content checks")
     try:
         hit = secrets.screen(
             opened.target.text,
@@ -284,6 +289,14 @@ def _screen_target(action: str, opened: targets.OpenedTarget, cfg: config.Config
         raise _refused(action, "target_too_large") from None
     if hit is not None:
         raise _refused(action, secrets.RULE)
+
+
+def _make_plan(**fields: Any) -> plan.Plan:
+    """``plan.Plan`` over stored values: a value out of range is a corrupt store (exit 12)."""
+    try:
+        return plan.Plan(**fields)
+    except ValueError:
+        raise proposals.corrupt() from None
 
 
 def _limits(cfg: config.Config) -> edit.EditLimits:
@@ -362,10 +375,12 @@ def _apply_accept(
 
 
 def _read_backup(state: statedir.StateDir, proposal_id: str, pre_sha256: str) -> bytes:
-    """Undo step 6: the pre-image copy, read once without following a link."""
-    path = str(state.root / "backups" / proposal_id / "pre")
+    """Undo step 6: the pre-image copy, read once without following a link at any component
+    (a symlinked ``backups/<id>`` is ``backup_corrupt``)."""
     try:
-        read = gateway.read_nofollow(path, BACKUP_READ_CAP)
+        read = gateway.read_nofollow_below(
+            str(state.root), ("backups", proposal_id, "pre"), BACKUP_READ_CAP
+        )
     except FileNotFoundError:
         raise StepFailure(CliError("refused.backup_expired")) from None
     except OSError as exc:
@@ -504,7 +519,7 @@ def derive(
             obj,
         )
         new_text_bytes = sum(len(new.encode("utf-8")) for _old, new in pairs)
-        the_plan = plan.Plan(
+        the_plan = _make_plan(
             action="accept",
             proposal_id=p.id,
             revision=obj["revision"],
@@ -525,10 +540,14 @@ def derive(
             pre_text = backup.decode("utf-8")
         except UnicodeDecodeError:
             raise StepFailure(CliError("refused.backup_corrupt")) from None
-        diff = _undo_diff(pre_text, opened.target.text, pairs, max_lines)
+        try:  # the bytes equal the stored post image: decode only now (undo opens structurally)
+            current_text = edit.decode_target(opened.data, max_bytes=ctx.max_bytes).text
+        except edit.TargetRefused as exc:
+            raise _refused(action, exc.rule) from None
+        diff = _undo_diff(pre_text, current_text, pairs, max_lines)
         warnings = _warning_names((), obj)
         new_text_bytes = sum(len(old.encode("utf-8")) for old, _new in pairs)
-        the_plan = plan.Plan(
+        the_plan = _make_plan(
             action="undo",
             proposal_id=p.id,
             revision=obj["revision"],
@@ -694,7 +713,7 @@ def run(inv: Invocation, action: str, execute: Executor) -> int:
             _check_free(conn, p)
             _check_state(action, p)
         derived = _attempt(db, p, inv, None, lambda: derive(action, p, cfg, ctx, state, budget))
-        return _confirm_and_hand_off(inv, action, execute, db, state, p, cfg, ctx, budget, derived)
+        return _confirm_and_hand_off(inv, action, execute, db, state, p, cfg, budget, derived)
 
 
 def _confirm_and_hand_off(
@@ -705,7 +724,6 @@ def _confirm_and_hand_off(
     state: statedir.StateDir,
     p: Proposal,
     cfg: config.Config,
-    ctx: resolve.TargetContext,
     budget: parse.ParseBudget,
     derived: Derived,
 ) -> int:
@@ -717,9 +735,7 @@ def _confirm_and_hand_off(
     expect: str | None = args.expect_plan
     if expect is not None and expect != derived.plan_sha256:  # step 10
         raise CliError("refused.plan_mismatch", plan_sha256=derived.plan_sha256)
-    if yes:
-        if derived.sensitive:  # never a --yes for the sensitive tier (step 1 refused the flag)
-            raise CliError("refused.sensitive_not_allowed", plan_sha256=derived.plan_sha256)
+    if yes:  # a sensitive plan with --yes was refused at step 9 (no --allow-sensitive allowed)
         confirmed_by = "yes"
     else:
         confirm.ask(
@@ -730,9 +746,13 @@ def _confirm_and_hand_off(
         )
         confirmed_by = "tty"
 
-    lease = leases.acquire(db, p.id)  # step 11: never held while waiting for a person
     with ExitStack() as stack:
-        stack.callback(leases.release, db, lease)
+        lease = leases.acquire(db, p.id)  # step 11: never held while waiting for a person
+        try:
+            stack.callback(leases.release, db, lease)
+        except BaseException:  # an interrupt between the acquire and the registration
+            leases.release(db, lease)
+            raise
         stack.enter_context(statedir.target_lock(state, derived.plan.path))
         # step 12: the row, then steps 4 to 6 again with the confirmed identity
         with db.read() as conn:
@@ -740,11 +760,11 @@ def _confirm_and_hand_off(
             busy = conn.execute(
                 "SELECT EXISTS (SELECT 1 FROM applies WHERE proposal_id = ?)", (p.id,)
             ).fetchone()[0]
-        if busy:
-            raise CliError("refused.already_running")
         wanted = "ready" if derived.action == "accept" else "applied"
-        if again.state != wanted or again.data["revision"] != p.data["revision"]:
+        if busy or again.state != wanted or again.data["revision"] != p.data["revision"]:
             raise CliError("refused.not_ready", state=again.state, expected=[wanted])
+        cfg = config.load(strict=True)  # the config may have changed during the prompt
+        ctx = resolve.build_context(cfg)  # (the same check at step 12 as at step 4)
         second = _attempt(
             db,
             again,

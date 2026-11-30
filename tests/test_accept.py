@@ -958,6 +958,14 @@ def test_a_changed_edit_during_the_prompt_is_plan_mismatch(
     assert executor.plans == []
 
 
+def _write_config(isolated_environment: Path, text: str) -> None:
+    cfg = isolated_environment / ".config" / "self-improve"
+    cfg.mkdir(exist_ok=True)
+    cfg.chmod(0o700)
+    (cfg / "config.yaml").write_text(text)
+    (cfg / "config.yaml").chmod(0o600)
+
+
 def test_a_changed_display_limit_during_the_prompt_never_confirms(
     capsys: pytest.CaptureFixture[str],
     db: store.Store,
@@ -967,18 +975,77 @@ def test_a_changed_display_limit_during_the_prompt_never_confirms(
     isolated_environment: Path,
 ) -> None:
     ready(db, target)
+    # step 12 loads the config again: the limit in force at the write is the limit applied
+    meddle(monkeypatch, lambda: _write_config(isolated_environment, "display: {max_lines: 3}\n"))
+    code, out, _ = run(capsys, "--json", "accept", PID)
+    assert (code, error(out)["reason"]) in {(20, "too_large"), (20, "plan_mismatch")}
+    assert executor.plans == []
 
-    def shrink() -> None:
-        cfg = isolated_environment / ".config" / "self-improve"
-        cfg.mkdir()
-        cfg.chmod(0o700)
-        (cfg / "config.yaml").write_text("display: {max_lines: 3}\n")
-        (cfg / "config.yaml").chmod(0o600)
 
-    meddle(monkeypatch, shrink)
-    # the config is read once per command: the limit the reviewer saw is the limit applied
-    assert run(capsys, "accept", PID)[0] == 0
-    assert len(executor.plans) == 1
+def test_a_target_removed_from_the_config_during_the_prompt_is_refused(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    executor: Executor,
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_environment: Path,
+) -> None:
+    _write_config(
+        isolated_environment, f"targets:\n  - path: {target}\n    class: skill\n    name: demo\n"
+    )
+    ready(db, target, source="config")
+    meddle(monkeypatch, lambda: _write_config(isolated_environment, "display: {max_lines: 80}\n"))
+    code, out, _ = run(capsys, "--json", "accept", PID)
+    d = error(out)
+    assert (code, d["reason"], d["rule"]) == (20, "refused_target", "target_unconfigured")
+    assert executor.plans == [] and row(db)["state"] == "refused"
+    assert db.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
+
+
+def test_an_applies_row_created_during_the_prompt_is_not_ready(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    executor: Executor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+
+    def intent() -> None:
+        with db.write() as tx:
+            tx.execute(
+                "INSERT INTO applies (attempt_id, proposal_id, action, target_path, parent,"
+                " pre_sha256, post_sha256, audit_offset, created_at) VALUES"
+                " ('at-x', ?, 'accept', '/x', '/', ?, ?, 0, ?)",
+                (PID, sha(PRE), sha(POST), store.format_ts(NOW)),
+            )
+
+    meddle(monkeypatch, intent)
+    code, out, _ = run(capsys, "--json", "accept", PID)
+    d = error(out)
+    assert (code, d["reason"], d["state"], d["expected"]) == (20, "not_ready", "ready", ["ready"])
+    assert executor.plans == []
+
+
+def test_an_interrupt_right_after_the_lease_is_taken_releases_it(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    executor: Executor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+
+    ready(db, target)
+    faketty.install(monkeypatch, "y\n")
+
+    def interrupted(*_a: object, **_k: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(contextlib.ExitStack, "callback", interrupted)
+    assert cli.main(["accept", PID]) != 0  # the interrupt ends the command
+    assert db.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
+    assert executor.plans == []
 
 
 def test_the_held_lock_and_lease_exclude_a_second_accept(
@@ -1177,6 +1244,199 @@ def test_undo_yes_rules(
     assert executor.plans[0].confirmed_by == "yes"
 
 
+def test_undo_ignores_the_content_checks_of_the_current_file(
+    capsys: pytest.CaptureFixture[str], db: store.Store, applied_target: Path, executor: Executor
+) -> None:
+    # step 4 is structural only: a current file that fails a content check is simply not the
+    # stored post-image, so the hash compare says target_changed
+    for content in (b"a\r\nb\nc\n", b"\xff\xfe bad utf-8\n", b"x" * 300_000):
+        applied_target.write_bytes(content)
+        code, out, _ = run(capsys, "--json", "undo", PID)
+        assert (code, error(out)["reason"]) == (20, "target_changed"), content[:8]
+    assert row(db)["state"] == "applied" and executor.plans == []
+
+
+def test_undo_never_decodes_before_the_hash_matches(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    executor: Executor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    post = b"\xff\xfe not utf-8\n"  # the stored post-image itself is not decodable
+    target.write_bytes(post)
+    applied(db, target, post_sha256=sha(post))
+    backup(db)
+    faketty.install(monkeypatch, "y\n")
+    code, out, _ = run(capsys, "--json", "undo", PID)
+    assert (code, error(out)["rule"]) == (20, "not_utf8")
+    assert row(db)["state"] == "applied" and executor.plans == []
+
+
+def test_undo_with_a_live_lease_or_an_applies_row_is_already_running(
+    capsys: pytest.CaptureFixture[str], db: store.Store, applied_target: Path, executor: Executor
+) -> None:
+    from self_improve import leases
+
+    lease = leases.acquire(db, PID)
+    code, out, _ = run(capsys, "--json", "undo", "--dry-run", PID)
+    assert (code, error(out)["reason"]) == (20, "already_running")
+    leases.release(db, lease)
+    with db.write() as tx:
+        tx.execute(
+            "INSERT INTO applies (attempt_id, proposal_id, action, target_path, parent,"
+            " pre_sha256, post_sha256, audit_offset, created_at) VALUES"
+            " ('at-x', ?, 'undo', '/x', '/', ?, ?, 0, ?)",
+            (PID, sha(POST), sha(PRE), store.format_ts(NOW)),
+        )
+    code, out, _ = run(capsys, "--json", "undo", PID)
+    assert (code, error(out)["reason"]) == (20, "already_running")
+    assert executor.plans == [] and row(db)["state"] == "applied"
+
+
+def test_undo_of_a_refused_tier_path_is_refused_and_never_opened(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    isolated_environment: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from self_improve import targets
+
+    secret = isolated_environment / ".ssh" / "SKILL.md"
+    secret.parent.mkdir()
+    secret.write_text(POST)
+    secret.chmod(0o644)
+    applied(db, secret)
+    backup(db)
+    opened: list[str] = []
+    real = targets.safe_open
+    monkeypatch.setattr(
+        targets, "safe_open", lambda path, **kw: (opened.append(path), real(path, **kw))[1]
+    )
+    code, out, _ = run(capsys, "--json", "undo", PID)
+    assert (code, error(out)["rule"]) == (20, "ssh_dir")
+    assert opened == [] and row(db)["state"] == "applied"
+
+
+def test_undo_with_a_diff_over_the_display_limit_is_too_large(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    applied_target: Path,
+    executor: Executor,
+    isolated_environment: Path,
+) -> None:
+    _write_config(isolated_environment, "display: {max_lines: 3}\n")
+    code, out, _ = run(capsys, "--json", "undo", PID)
+    assert (code, error(out)["reason"]) == (20, "too_large")
+    assert row(db)["state"] == "applied" and executor.plans == []
+
+
+@pytest.fixture
+def sensitive_applied(db: store.Store, isolated_environment: Path) -> Path:
+    path = isolated_environment / ".config" / "other" / "SKILL.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(POST)
+    path.chmod(0o644)
+    applied(db, path)
+    backup(db)
+    return path
+
+
+def test_undo_of_a_sensitive_target_needs_allow_sensitive_and_a_terminal(
+    capsys: pytest.CaptureFixture[str],
+    sensitive_applied: Path,
+    executor: Executor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code, out, _ = run(capsys, "--json", "undo", PID)
+    d = error(out)
+    assert (code, d["reason"], len(d["plan_sha256"])) == (20, "sensitive_not_allowed", 64)
+    tty = faketty.install(monkeypatch, "y\n")
+    assert run(capsys, "undo", "--allow-sensitive", PID)[0] == 0
+    assert "SENSITIVE" in tty.text
+    assert executor.plans[0].allow_sensitive and executor.plans[0].confirmed_by == "tty"
+
+
+def test_undo_yes_is_never_allowed_for_a_sensitive_target(
+    capsys: pytest.CaptureFixture[str], sensitive_applied: Path, executor: Executor
+) -> None:
+    code, out, _ = run(capsys, "--json", "undo", "--yes", "--expect-plan", "a" * 64, *HUMAN, PID)
+    assert (code, error(out)["reason"]) == (20, "sensitive_not_allowed")
+    assert executor.plans == []
+
+
+def test_undo_a_proposal_that_changed_state_during_the_prompt_is_not_ready(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    applied_target: Path,
+    executor: Executor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def finish() -> None:
+        with db.write() as tx:
+            tx.execute("UPDATE proposals SET state = 'undone' WHERE id = ?", (PID,))
+
+    meddle(monkeypatch, finish)
+    code, out, _ = run(capsys, "--json", "undo", PID)
+    d = error(out)
+    assert (code, d["reason"], d["state"]) == (20, "not_ready", "undone")
+    assert d["expected"] == ["applied"]
+    assert executor.plans == []
+
+
+def test_undo_with_a_symlinked_backup_directory_is_backup_corrupt(
+    capsys: pytest.CaptureFixture[str], db: store.Store, applied_target: Path, tmp_path: Path
+) -> None:
+    real = db.path.parent / "backups" / PID
+    elsewhere = tmp_path / "elsewhere"
+    real.rename(elsewhere)
+    real.symlink_to(elsewhere, target_is_directory=True)
+    code, out, _ = run(capsys, "--json", "undo", PID)
+    assert (code, error(out)["reason"]) == (20, "backup_corrupt")
+    assert row(db)["state"] == "applied"
+
+
+@pytest.mark.parametrize(
+    ("pairs", "current"),
+    [
+        ([{"old": "Always run tests.", "new": "Other."}], POST),  # pairs do not give the text
+        ([{"old": "e", "new": "E"}], PRE.replace("e", "E", 1)),  # old is not unique in the copy
+        (
+            [{"old": "Always run tests.", "new": "A"}, {"old": "run tests", "new": "B"}],
+            POST,
+        ),  # overlapping spans
+    ],
+)
+def test_undo_pairs_that_do_not_reproduce_the_text_are_a_corrupt_store(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    executor: Executor,
+    monkeypatch: pytest.MonkeyPatch,
+    pairs: list[dict[str, str]],
+    current: str,
+) -> None:
+    target.write_text(current)
+    applied(db, target, replacements=json.dumps(pairs), post_sha256=sha(current))
+    backup(db)
+    faketty.install(monkeypatch, "y\n")
+    code, _, _ = run(capsys, "undo", PID)
+    assert code == 12
+    assert row(db)["state"] == "applied" and executor.plans == []
+
+
+@pytest.mark.parametrize("revision", [0, 1001])
+def test_a_tampered_revision_is_a_corrupt_store(
+    capsys: pytest.CaptureFixture[str], db: store.Store, target: Path, revision: int
+) -> None:
+    ready(db, target, revision=revision)
+    assert run(capsys, "accept", "--dry-run", PID)[0] == 12
+    target.write_text(POST)
+    applied(db, target, "sp-bbbbbbbb", revision=revision)
+    backup(db, pid="sp-bbbbbbbb")
+    assert run(capsys, "undo", "--dry-run", "sp-bbbbbbbb")[0] == 12
+
+
 # --- store safety -----------------------------------------------------------------------------
 
 
@@ -1222,6 +1482,52 @@ def test_the_undo_diff_is_the_true_reverse_diff(pairs: list[tuple[str, str]]) ->
         delta += len(sp.new) - len(old)
     direct = hunks.diff_spans(post, reverse)
     assert applyflow._invert(forward, post) == direct  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    ("pre", "pairs"),
+    [
+        ("a\nb\nc", [("c", "C")]),  # final line without a newline
+        ("a\nb\nc", [("b\nc", "B")]),  # ... deleted into a final line without one
+        ("a\r\nb\r\nc\r\n", [("b\r\n", "B1\r\nB2\r\n")]),  # CRLF
+        ("alpha\nbeta\ngamma\n", [("ph", "PH"), ("mm", "MM")]),  # partial lines
+        ("a\nb\nc\n", [("b\n", "b\nx\n")]),  # an insertion
+        (
+            "".join(f"{c}\n" for c in "abcdefghijklmnopqrstuvwxyz"),
+            [("b\n", "B\n"), ("d\n", "D\n"), ("x\n", "X\n")],
+        ),  # close changes merge into one hunk, a far one stays apart
+    ],
+)
+def test_the_inverted_diff_equals_the_direct_diff_of_the_reverse_edit(
+    pre: str, pairs: list[tuple[str, str]]
+) -> None:
+    from self_improve import edit, hunks
+
+    spans = []
+    for old, new in sorted(pairs, key=lambda x: pre.index(x[0])):
+        start = pre.index(old)
+        spans.append(edit.Span(start, start + len(old), new))
+    post = pre
+    for sp in reversed(spans):
+        post = post[: sp.start] + sp.new + post[sp.end :]
+    reverse, delta = [], 0
+    for sp in spans:
+        old = pre[sp.start : sp.end]
+        reverse.append(edit.Span(sp.start + delta, sp.start + delta + len(sp.new), old))
+        delta += len(sp.new) - len(old)
+    forward = hunks.diff_spans(pre, spans)
+    direct = hunks.diff_spans(post, reverse)
+    assert applyflow._invert(forward, post) == direct  # pyright: ignore[reportPrivateUsage]
+    assert applyflow._undo_diff(pre, post, pairs, 1000) == direct  # pyright: ignore[reportPrivateUsage]
+
+
+def test_the_inverted_diff_of_a_deletion_is_an_insertion() -> None:
+    diff = applyflow._undo_diff(  # pyright: ignore[reportPrivateUsage]
+        "a\nb\nc\n", "a\nc\n", [("b\n", "")], 1000
+    )
+    assert (diff.added, diff.removed) == (1, 0)
+    kinds = [line.kind for h in diff.hunks for line in h.lines]
+    assert kinds == [" ", "+", " "]
 
 
 def test_hostile_model_text_cannot_reach_the_terminal_raw(
