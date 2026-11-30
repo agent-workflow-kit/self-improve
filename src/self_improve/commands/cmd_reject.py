@@ -32,14 +32,18 @@ def _load(conn: sqlite3.Connection, ref: str) -> Proposal:
     return found
 
 
-def _check_free(conn: sqlite3.Connection, p: Proposal, now: datetime) -> None:
-    """The dry-run twin of the compare-and-set's lease and ``applies`` conditions."""
-    # TODO(#26): recovery_pending warning on the already_running error of a dry run (the error
-    # envelope carries no warnings today; docs/interface.md Apply recovery requires it for an
-    # ``applies`` row).
+def _check_free(inv: Invocation, conn: sqlite3.Connection, p: Proposal, now: datetime) -> None:
+    """The dry-run twin of the compare-and-set's lease and ``applies`` conditions.
+
+    A pending ``applies`` row is a crashed apply: the dry run exits 20 ``already_running`` and
+    says ``recovery_pending`` (docs/interface.md, Apply recovery) on standard error, because the
+    error envelope has no warnings slot; the exit and the envelope are the same as for a lease.
+    """
     busy = conn.execute(
         "SELECT EXISTS (SELECT 1 FROM applies WHERE proposal_id = ?)", (p.id,)
     ).fetchone()[0]
+    if busy:
+        inv.note("warning: recovery_pending")
     if busy or leases.is_live_in(conn, p.id, now):
         raise CliError("refused.already_running")
 
@@ -48,7 +52,7 @@ def run(inv: Invocation) -> int:
     retention.check_decision_ids(inv.decision_ids)  # exit 2 wins over an unsafe config (exit 20)
     config.load(strict=True)
     ref: str = inv.args.proposal_id
-    # TODO(#34, #26, #32): apply and lease recovery runs here first (never under --dry-run).
+    # TODO(#34, #28, #32): apply and lease recovery runs here first (never under --dry-run).
     if inv.dry_run:
         db = store.open_store(read_only=True)
         if db is None:
@@ -56,7 +60,7 @@ def run(inv: Invocation) -> int:
         with db, db.read() as conn:
             p = _load(conn, ref)
             _check_state(p)
-            _check_free(conn, p, gateway.now())
+            _check_free(inv, conn, p, gateway.now())
         document = {"dry_run": True, "proposal_id": p.id, "state": p.state, "to": "rejected"}
         if inv.json:
             inv.emit(document)

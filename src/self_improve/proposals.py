@@ -712,6 +712,102 @@ def note_revision_error(
     )
 
 
+# --- Runs (issue #26) -------------------------------------------------------------------------
+
+RUN_OPEN = "open"
+"""The ``runs.state`` of a run that was recorded and not yet closed. A closed run holds
+claude-session's final state (``exited``, ``killed``, ...); recovery (issues #28 and #32) looks for
+open rows."""
+RUN_KINDS = ("draft", "edit")
+_SESSION_ID = re.compile(r"cs-[a-z2-7]{8}")
+_RUN_TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}")
+
+
+def record_run(
+    tx: sqlite3.Connection,
+    proposal_id: str,
+    *,
+    kind: str,
+    run: int,
+    run_token: str,
+    csession_id: str,
+    lease: Lease,
+) -> None:
+    """Store the session id and the run on the proposal and insert the open ``runs`` row, in one
+    transaction, fenced on the holder's lease.
+
+    A first draft (``kind="draft"``) needs the row in ``drafting`` and sets ``csession_id``; an
+    edit needs ``ready`` or ``no_change`` and the same stored session. ``runs`` becomes ``run``
+    (the number claude-session allocated or will allocate). The state does not change.
+    """
+    if kind not in RUN_KINDS:
+        raise ValueError("bad run kind")
+    if lease.object_id != proposal_id:
+        raise ValueError("the lease is for another object")
+    if _SESSION_ID.fullmatch(csession_id) is None or _RUN_TOKEN.fullmatch(run_token) is None:
+        raise ValueError("bad session id or run token")
+    if not isinstance(run, int) or isinstance(run, bool) or not 1 <= run <= 1000:
+        raise ValueError("bad run number")
+    expected = ("drafting",) if kind == "draft" else ("ready", "no_change")
+    values: dict[str, Any] = {"runs": run}
+    if kind == "draft":
+        values["csession_id"] = csession_id
+    else:
+        row = tx.execute(
+            "SELECT csession_id FROM proposals WHERE id = ?", (proposal_id,)
+        ).fetchone()
+        if row is not None and row[0] != csession_id:
+            raise ValueError("an edit run belongs to the stored session")
+    cas_proposal(tx, proposal_id, expected=expected, values=values, lease=lease)
+    try:
+        tx.execute(
+            "INSERT INTO runs (proposal_id, run_number, kind, run_token, csession_id, state)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (proposal_id, run, kind, run_token, csession_id, RUN_OPEN),
+        )
+    except sqlite3.IntegrityError:
+        raise ValueError("this run is already recorded") from None
+
+
+def close_run(
+    tx: sqlite3.Connection,
+    proposal_id: str,
+    run: int,
+    *,
+    state: str,
+    outcome: str | None,
+    end_reason: str | None,
+    artifact_sha256: str | None = None,
+) -> None:
+    """Close the open ``runs`` row with claude-session's final state, outcome and end reason
+    (closed names only; nothing a session wrote)."""
+    if artifact_sha256 is not None:
+        _sha(artifact_sha256, "artifact_sha256")
+    tx.execute(
+        "UPDATE runs SET state = ?, outcome = ?, end_reason = ?, artifact_sha256 = ?"
+        " WHERE proposal_id = ? AND run_number = ? AND state = ?",
+        (state, outcome, end_reason, artifact_sha256, proposal_id, run, RUN_OPEN),
+    )
+
+
+def unrecord_run(tx: sqlite3.Connection, proposal_id: str, run: int, *, lease: Lease) -> None:
+    """Undo ``record_run`` of an edit run that claude-session never allocated (a refusal before
+    allocation): the row goes and ``runs`` is ``run - 1`` again. The state does not change."""
+    if lease.object_id != proposal_id or run < 2:
+        raise ValueError("only an edit run can be unrecorded")
+    cas_proposal(
+        tx,
+        proposal_id,
+        expected=("ready", "no_change"),
+        values={"runs": run - 1},
+        lease=lease,
+    )
+    tx.execute(
+        "DELETE FROM runs WHERE proposal_id = ? AND run_number = ? AND kind = 'edit'",
+        (proposal_id, run),
+    )
+
+
 # --- Slots (the daily limit hook) -------------------------------------------------------------
 
 

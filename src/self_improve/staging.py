@@ -33,12 +33,11 @@ A leftover run directory or prompt file of the same run (a crash before ``cleanu
 first, descriptor-relative and without following links, when it holds regular files only; anything
 else is a ``StagingError``. ``cleanup`` removes only what this ``Staged`` created.
 
-TODO(#26): start, adopt and collect (call ``stage_prepared``, ``write_prompt`` and
-``launch_flags``, then ``Staged.cleanup()`` in a ``finally``). Also settle the run number: ``run``
-here and in ``request.json`` / ``inputs/<run>/`` must equal claude-session's run number, which
-claude-session allocates even when ``start --resume`` fails launch validation, so either count
-``runs`` for every started run (launch failure included) or take ``run`` from the start / resume
-output.
+Start, adopt and collect (``session.py``, issue #26) calls ``stage_prepared``, ``write_prompt``
+and ``launch_flags`` and then ``Staged.cleanup()`` in a ``finally``. ``run`` here and in
+``request.json`` / ``inputs/<run>/`` must equal claude-session's run number: a first draft is
+run 1 (``session`` refuses a ``start`` that says otherwise) and an edit is ``runs + 1`` (a run
+claude-session allocated and refused to launch still counts; see ``session.py``).
 TODO(#27): artifact validation reads ``Staged.run_token`` and ``Staged.target.sha256``.
 """
 

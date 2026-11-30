@@ -30,7 +30,7 @@ def test_the_default_start_document_is_read() -> None:
     doc = fake.start_doc(1)
     assert schemacheck.errors(doc, PIN + "start.json") == []
     got = csdocs.parse_start(dump(doc))
-    assert (got.csession_id, got.run, got.csession_dir) == (ID, 1, "/fake/csession")
+    assert (got.csession_id, got.run, got.csession_dir) == (ID, 1, f"/fake/state/sessions/{ID}")
     assert got.argv[1:] == ("exec", "--session-id", ID, "--run", "1")
 
 

@@ -250,7 +250,7 @@ def dry_run(run: int = 1, new: bool = False) -> dict:
 def start_doc(run: int = 1) -> dict:
     return {
         "csession_id": SESSION,
-        "csession_dir": "/fake/csession",
+        "csession_dir": f"/fake/state/sessions/{SESSION}",
         "argv": [os.path.realpath(__file__), "exec", "--session-id", SESSION, "--run", str(run)],
         "run": run,
         "forked_from": None,

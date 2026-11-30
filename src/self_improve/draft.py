@@ -1102,4 +1102,4 @@ class LaunchGate:
 # --- extension point --------------------------------------------------------------------------
 # Staging of request.json, the target, the context files and the prompt file: ``staging.py`` and
 # ``prompt.py`` (issue #25); they build their flags through ``launch_flags`` above.
-# TODO(#26): start, adopt and collect (reuses launch_flags and LaunchGate.start_plan).
+# Start, adopt and collect (issue #26): ``session.py`` (reuses launch_flags and the gate).

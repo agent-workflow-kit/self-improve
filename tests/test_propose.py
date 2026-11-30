@@ -268,16 +268,16 @@ def test_a_resolved_candidate_is_handed_to_the_model_step(
     valid(doc)
 
 
-def test_without_the_drafting_stage_the_row_fails_closed(
+def test_without_artifact_validation_a_done_run_fails_the_row_closed(
     fake: FakeScript, work: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = skill(work)
     code, doc, _ = cli(capsys, RETRO, "--candidate", "c1", "--target", str(path))
-    assert code == 12 and doc["error"]["details"]["reason"] == "session_not_started"
+    assert code == 12 and doc["error"]["details"]["reason"] == "artifact_invalid"
     assert doc["proposals"][0]["state"] == "failed"
     with store.open_store() as db:
         assert db.conn.execute("SELECT count(*) FROM leases").fetchone()[0] == 0
-    assert not [c for c in fake.calls("claude-session") if c["step"] == "start"]
+    assert [c["step"] for c in fake.calls("claude-session")].count("start") == 1
 
 
 def test_sensitive_target_is_drafted_with_its_tier(
@@ -673,7 +673,7 @@ def test_the_first_non_zero_candidate_code_wins_in_candidate_order(
 ) -> None:
     mixed(fake, work)  # no step installed: c1 fails (12) before c3 is refused (20)
     code, doc, _ = cli(capsys, RETRO, "--all")
-    assert code == 12 and doc["error"]["details"]["reason"] == "session_not_started"
+    assert code == 12 and doc["error"]["details"]["reason"] == "artifact_invalid"
     assert [p["state"] for p in doc["proposals"]] == ["failed", "unresolved", "refused", "failed"]
 
 

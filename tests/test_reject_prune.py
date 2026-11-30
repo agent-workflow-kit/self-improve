@@ -189,8 +189,9 @@ def test_reject_dry_run_sees_lease_and_applies(
     leases.acquire(db, "sp-aaaaaaaa")
     add_applies(db, "sp-bbbbbbbb")
     for pid in ("sp-aaaaaaaa", "sp-bbbbbbbb"):
-        code, doc, _ = cli(capsys, "reject", pid, "--dry-run")
+        code, doc, err = cli(capsys, "reject", pid, "--dry-run")
         assert code == 20 and doc["error"]["details"]["reason"] == "already_running"
+        assert ("recovery_pending" in err) == (pid == "sp-bbbbbbbb")  # only a crashed apply
 
 
 def test_reject_dry_run_creates_nothing(
