@@ -305,9 +305,12 @@ def test_unsafe_and_invalid_reports_exit_2_with_both_checks_failed(
     bad = drop / "10.yaml"
     bad.write_text("draft:\n  max_turns: nope\n")
     bad.chmod(0o600)
-    code, doc = validate(capsys)
+    code = cli.main(["validate", "--json"])
+    out = capsys.readouterr().out
+    assert code == 2, f"exit {code} (a signal exit shows 129/130/143); stdout={out!r}"
+    doc = json.loads(out)
+    assert_valid(doc, "cli/validate.json")
     checks = by_name(doc)
-    assert code == 2
     assert checks["config"]["ok"] is False and checks["config_safety"]["ok"] is False
 
 
@@ -565,9 +568,10 @@ def test_config_with_probe_is_still_usage_error(capsys: pytest.CaptureFixture[st
 
 
 def test_probe_only_checks_without_a_registration_fail(
-    good: FakeScript, capsys: pytest.CaptureFixture[str]
+    good: FakeScript, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # TODO(#41): registering the real checks replaces the placeholder failure.
+    for name in ("launch_plan", "retro_list"):
+        monkeypatch.delitem(validatechecks._CHECKS, name)
     code, doc = validate(capsys, "--probe")
     checks = by_name(doc)
     assert code == 12

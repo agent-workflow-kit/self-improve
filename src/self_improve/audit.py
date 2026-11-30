@@ -261,6 +261,33 @@ def _context_from_attempted(record: Mapping[str, Any]) -> AuditContext | None:
     return ctx
 
 
+_RECORD_KEYS = frozenset(
+    {"ts", "actor", "actor_source", "stdin_tty", "decision_id", "attempt_id", "action"}
+    | {"target", "inputs", "result", "recovered"}
+)
+_REQUIRED_KEYS = _RECORD_KEYS - {"decision_id", "recovered"}
+
+
+def record_valid(record: Mapping[str, Any]) -> bool:
+    """Whether ``record`` is a well-formed audit record (any phase): exactly the documented keys,
+    every value matching the pattern of ``schemas/defs.json``. ``export`` prints only these."""
+    keys = set(record)
+    if not _REQUIRED_KEYS <= keys <= _RECORD_KEYS:
+        return False
+    if not isinstance(record["ts"], str) or TIMESTAMP_RE.match(record["ts"]) is None:
+        return False
+    if "recovered" in record and not isinstance(record["recovered"], bool):
+        return False
+    attempt_id = record["attempt_id"]
+    if not isinstance(attempt_id, str) or ATTEMPT_ID_RE.match(attempt_id) is None:
+        return False
+    ctx = _context_from_attempted(record)
+    if ctx is None:
+        return False
+    result = record["result"]
+    return result == "attempted" or (isinstance(result, str) and result in OUTCOMES[ctx.action])
+
+
 def recover(attempt_id: str, offset: int, result: str) -> bool:
     """Write the recovered outcome for a crashed attempt; ``True`` if a record was appended.
 

@@ -1,7 +1,8 @@
 """``validate``: offline checks; ``--probe`` adds live ones.
 
-The checks live in ``validatechecks`` (one registry entry each). The one check that reads the
-retro reader's constants, ``session_audit``, is registered here.
+The checks live in ``validatechecks`` (one registry entry each); the ``--probe`` ones in
+``probe``. The checks that call the retro reader, ``session_audit`` and the probe's
+``retro_list``, are registered here (the reader has one importer set, see its tests).
 """
 
 from __future__ import annotations
@@ -10,7 +11,8 @@ import argparse
 import unicodedata
 from typing import Any
 
-from .. import draft, retro, validatechecks
+from .. import draft, probe, retro, validatechecks  # noqa: F401  (probe registers its checks)
+from ..errors import CliError
 from .base import CONFIG, Command, Invocation
 
 
@@ -24,12 +26,22 @@ def _check_session_audit(_ctx: validatechecks.Context) -> validatechecks.Result:
     return validatechecks.passed("session_audit")
 
 
+@validatechecks.check("retro_list")
+def _check_retro_list(_ctx: validatechecks.Context) -> validatechecks.Result:
+    outcome = retro.probe_list()
+    if outcome == "retro_list_mismatch":
+        return validatechecks.failed(
+            "retro_list",
+            "retro_list_mismatch",
+            "session-audit retro list does not match the pinned schema.",
+        )
+    if outcome in ("session_audit_error", "session_audit_missing"):
+        raise CliError(f"failed.{outcome}")
+    return validatechecks.passed("retro_list", None if outcome == "rows" else "no_rows")
+
+
 def _dotted(version: tuple[int, int, int]) -> str:
     return ".".join(str(part) for part in version)
-
-
-# TODO(#41): `--probe` registers the launch_plan (LaunchGate.start_plan, once) and retro_list
-# checks with @validatechecks.check.
 
 
 def document(report: validatechecks.Report) -> dict[str, Any]:
