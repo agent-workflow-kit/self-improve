@@ -180,18 +180,17 @@ def run_post(
     object_id: str,
     object_type: str,
     payload: Mapping[str, Any],
-    tick: Callable[[], None] | None = None,
 ) -> None:
     """Run the post hooks ``specs`` once each, in order, whatever any of them answers.
 
     Best effort: an exit status, a timeout, a signal or a shell that cannot start changes nothing
-    and ends nothing (a post hook cannot undo what is stored). ``tick`` renewing a lost lease
-    (any ``Exception`` from it) ends that hook's process group and is ignored; the remaining
-    hooks still run, without a tick. TODO(#40): ``async`` post hooks (they run in order and are
-    waited for here).
+    and ends nothing (a post hook cannot undo what is stored), and so does an unexpected
+    ``Exception`` from the runner (the later hooks still run). No lease is held while a post hook
+    runs, so there is no tick. A ``BaseException`` (a signal exit) propagates: the caller drops
+    it and the remaining hooks do not run. TODO(#40): ``async`` post hooks (they run in order
+    and are waited for here).
     """
     stdin = json.dumps(payload, ensure_ascii=True, sort_keys=True)
-    beat: Callable[[], None] | None = tick
     for spec in specs:
         try:
             _run_one(
@@ -200,10 +199,10 @@ def run_post(
                 object_id=object_id,
                 object_type=object_type,
                 stdin=stdin,
-                tick=beat,
+                tick=None,
             )
         except Exception:  # noqa: BLE001  # best effort: nothing a hook does may fail the call
-            beat = None
+            continue
 
 
 # --- pre-draft --------------------------------------------------------------------------------

@@ -7,15 +7,29 @@ are real and private. A hook that writes into a file proves how often it ran and
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from collections.abc import Callable
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from self_improve import accepthooks, apply, audit, gateway, hooks, store
+from self_improve import (
+    accepthooks,
+    apply,
+    audit,
+    cli,
+    gateway,
+    hooks,
+    leases,
+    sessioncleanup,
+    sigexit,
+    statedir,
+    store,
+)
 from self_improve.errors import CliError
 
 from . import schemacheck
@@ -292,6 +306,179 @@ def test_a_lease_lost_while_the_pre_accept_hook_runs_writes_nothing(
     assert target.read_text() == PRE and audit_records(db) == [] and applies(db) == []
 
 
+def test_a_lease_that_lapsed_during_the_pre_hook_is_not_renewed_and_nothing_is_written(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lease lapses inside the hook and a lease-free reject changes the proposal: the accept
+    must not revive the lease and write for a proposal it no longer holds."""
+    ready(db, target)
+    config(pre_accept=["exit 0"])
+    real = hooks.run_pre
+    inner: list[int] = []
+
+    def lapse(*a: Any, **k: Any) -> Any:
+        found = real(*a, **k)
+        db.conn.execute("UPDATE leases SET expires_at = '2000-01-01T00:00:00.000000Z'")
+        db.conn.commit()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            inner.append(cli.main(["--json", "reject", PID]))
+        return found
+
+    monkeypatch.setattr(hooks, "run_pre", lapse)
+    code, out, _ = run_accept(capsys, target)
+    assert inner == [0]
+    assert (code, out["error"]["details"]["reason"]) == (20, "already_running")
+    nothing_written(db, target, state="rejected")
+
+
+@pytest.mark.parametrize("change", ["revision = 2", "state = 'rejected'"])
+def test_the_state_and_revision_are_checked_again_after_the_pre_hook(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
+) -> None:
+    ready(db, target)
+    config(pre_accept=["exit 0"])
+    real = hooks.run_pre
+
+    def alter(*a: Any, **k: Any) -> Any:
+        db.conn.execute(f"UPDATE proposals SET {change} WHERE id = ?", (PID,))  # noqa: S608
+        db.conn.commit()
+        return real(*a, **k)
+
+    monkeypatch.setattr(hooks, "run_pre", alter)
+    code, out, _ = run_accept(capsys, target)
+    assert (code, out["error"]["details"]["reason"]) == (20, "not_ready")
+    assert target.read_text() == PRE and audit_records(db) == [] and applies(db) == []
+    assert db.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("bad", [None, False, "", "dec-1", {"a": 1}, ["dec-1"], ("bad id",), (1,)])
+def test_a_pre_accept_seam_that_returns_no_tuple_of_ids_fails_closed(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad: Any,
+) -> None:
+    ready(db, target)
+    monkeypatch.setattr(apply, "pre_accept_hook", lambda _c, _i: bad)
+    code, out, _ = run_accept(capsys, target)
+    assert (code, out["error"]["code"]) == (1, "internal")
+    nothing_written(db, target)
+
+
+def test_a_pre_accept_seam_that_returns_a_generator_fails_closed(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    monkeypatch.setattr(apply, "pre_accept_hook", lambda _c, _i: (i for i in ()))
+    code, out, _ = run_accept(capsys, target)
+    assert (code, out["error"]["code"]) == (1, "internal")
+    nothing_written(db, target)
+
+
+def test_a_long_pre_hook_renews_the_lease_through_the_real_tick(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    config(pre_accept=["sleep 1"])
+    monkeypatch.setattr(leases, "RENEW_SECONDS", 0.2)
+    real_renew = leases.renew
+    real_run = hooks.run_pre
+    state = {"inside": False, "renewed": 0}
+
+    def renew(*a: Any, **k: Any) -> Any:
+        state["renewed"] += state["inside"]
+        return real_renew(*a, **k)
+
+    def run_pre(*a: Any, **k: Any) -> Any:
+        state["inside"] = True
+        try:
+            return real_run(*a, **k)
+        finally:
+            state["inside"] = False
+
+    monkeypatch.setattr(leases, "renew", renew)
+    monkeypatch.setattr(hooks, "run_pre", run_pre)
+    assert accept(capsys, target)[0] == 0
+    assert state["renewed"] >= 2
+
+
+def test_a_lease_deleted_from_outside_ends_a_real_pre_hook_and_writes_nothing(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    config(pre_accept=[("sleep 30", 60)])
+    monkeypatch.setattr(leases, "RENEW_SECONDS", 0.2)
+    real_run = hooks.run_pre
+
+    def run_pre(*a: Any, **k: Any) -> Any:
+        tick = k["tick"]
+
+        def stealing() -> None:
+            db.conn.execute("DELETE FROM leases")
+            db.conn.commit()
+            tick()
+
+        return real_run(*a, **(k | {"tick": stealing}))
+
+    monkeypatch.setattr(hooks, "run_pre", run_pre)
+    started = gateway.monotonic()
+    code, out, _ = run_accept(capsys, target)
+    assert gateway.monotonic() - started < 20  # the hook group ended; it did not sleep 30 s
+    assert (code, out["error"]["details"]["reason"]) == (20, "already_running")
+    assert target.read_text() == PRE and audit_records(db) == [] and applies(db) == []
+
+
+@pytest.mark.parametrize(
+    ("command_count", "hook_ids", "expected_tail", "truncated"),
+    [
+        (16, ["dec-x", "dec-y"], [], True),
+        (14, ["dec-a", "cmd-1", "dec-b", "dec-c", "dec-a"], ["dec-a", "dec-b"], True),
+        (14, ["dec-a", "cmd-1"], ["dec-a"], False),
+    ],
+)
+def test_the_decision_id_cap_keeps_the_command_ids_first_and_drops_hook_ids_beyond_it(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    command_count: int,
+    hook_ids: list[str],
+    expected_tail: list[str],
+    truncated: bool,
+) -> None:
+    ready(db, target)
+    config(pre_accept=["out '" + json.dumps({"decision_id": hook_ids}) + "'"])
+    command = [f"cmd-{n}" for n in range(1, command_count + 1)]
+    flags = [x for i in command for x in ("--decision-id", i)]
+    h = expected_plan(target).sha256()
+    argv = ["--json", "accept", "--yes", "--expect-plan", h, *HUMAN, *flags, PID]
+    code, _, err = _run(capsys, *argv)
+    assert code == 0, err
+    wanted = command + expected_tail
+    assert audit_records(db)[0]["decision_id"] == wanted
+    assert ("decision_ids_truncated" in err) is truncated
+    log_file = Path(os.environ["HOME"]) / ".local/state/self-improve/log.jsonl"
+    entered = [json.loads(x) for x in log_file.read_text().splitlines()]
+    assert [r["decision_ids"] for r in entered if r.get("action") == "proposal_state"][-1] == wanted
+
+
 def test_undo_runs_pre_accept_too_and_a_veto_leaves_the_applied_file(
     capsys: pytest.CaptureFixture[str], db: store.Store, target: Path, tmp_path: Path
 ) -> None:
@@ -434,7 +621,7 @@ def test_every_post_accept_hook_runs_once_even_after_one_fails(
     assert len(lines(tmp_path / "n")) == 2
 
 
-def test_post_accept_renewing_a_lost_lease_is_ignored(
+def test_post_accept_runs_after_the_lock_and_the_lease_are_released(
     capsys: pytest.CaptureFixture[str],
     db: store.Store,
     target: Path,
@@ -443,14 +630,135 @@ def test_post_accept_renewing_a_lost_lease_is_ignored(
     ready(db, target)
     config(post_accept=["exit 0"])
     real = hooks.run_post
+    seen: dict[str, Any] = {}
 
-    def steal(*a: Any, **k: Any) -> Any:
-        db.conn.execute("DELETE FROM leases")
-        db.conn.commit()
+    def spy(*a: Any, **k: Any) -> Any:
+        seen["leases"] = db.conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0]
+        try:  # a second descriptor: a held flock would refuse it
+            with gateway.file_lock(
+                db.path.parent / "locks" / statedir.target_lock_name(str(target)), timeout=0.2
+            ):
+                seen["lock_free"] = True
+        except CliError:
+            seen["lock_free"] = False
+        seen["tick"] = "tick" in k
         return real(*a, **k)
 
-    monkeypatch.setattr(hooks, "run_post", steal)
-    assert accept(capsys, target)[0] == 0 and row(db)["state"] == "applied"
+    monkeypatch.setattr(hooks, "run_post", spy)
+    assert accept(capsys, target)[0] == 0
+    assert seen == {"leases": 0, "lock_free": True, "tick": False}
+
+
+def test_a_post_accept_hook_can_run_another_command_on_the_same_proposal(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    config(post_accept=["exit 0"])
+    real = hooks.run_post
+    inner: list[int] = []
+
+    def spy(*a: Any, **k: Any) -> Any:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            inner.append(cli.main(["--json", "undo", "--dry-run", PID]))
+        return real(*a, **k)
+
+    monkeypatch.setattr(hooks, "run_post", spy)
+    assert accept(capsys, target)[0] == 0
+    assert inner == [0]  # not already_running: the lease is gone
+
+
+def test_the_draft_session_is_forgotten_before_the_post_hook_fires(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    config(post_accept=["exit 0"])
+    order: list[str] = []
+    real_forget = sessioncleanup.forget_after_state_entry
+    real_post = hooks.run_post
+    monkeypatch.setattr(
+        sessioncleanup,
+        "forget_after_state_entry",
+        lambda *a, **k: (order.append("forget"), real_forget(*a, **k))[1],
+    )
+    monkeypatch.setattr(
+        hooks, "run_post", lambda *a, **k: (order.append("post"), real_post(*a, **k))[1]
+    )
+    assert accept(capsys, target)[0] == 0
+    assert order == ["forget", "post"]
+
+
+def test_an_error_building_the_post_payload_does_not_change_the_reported_result(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    config(post_accept=["exit 0"])
+
+    def broken(**_k: Any) -> Any:
+        raise RuntimeError("payload")
+
+    monkeypatch.setattr(accepthooks, "post_accept_payload", broken)
+    code, doc, err = accept(capsys, target)
+    assert code == 0, err
+    assert (doc["result"], row(db)["state"], target.read_text()) == ("applied", "applied", POST)
+
+
+def test_a_signal_during_a_post_hook_keeps_the_stored_result_and_skips_the_rest(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    config(post_accept=["exit 0", f"count {tmp_path}/late"])
+    real = hooks._run_one
+    calls: list[str] = []
+
+    def runner(*a: Any, **k: Any) -> Any:
+        calls.append("one")
+        if k["name"] == "post-accept":
+            raise sigexit.SignalExit(130)
+        return real(*a, **k)
+
+    monkeypatch.setattr(hooks, "_run_one", runner)
+    code, doc, err = accept(capsys, target)
+    assert code == 0, err
+    assert (doc["result"], row(db)["state"]) == ("applied", "applied")
+    assert calls == ["one"] and lines(tmp_path / "late") == []
+
+
+def test_an_unexpected_error_of_one_post_hook_does_not_stop_the_later_ones(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    config(post_accept=["exit 0", f"count {tmp_path}/second"])
+    real = hooks._run_one
+    seen: list[int] = []
+
+    def runner(*a: Any, **k: Any) -> Any:
+        seen.append(1)
+        if len(seen) == 1:
+            raise RuntimeError("boom")
+        return real(*a, **k)
+
+    monkeypatch.setattr(hooks, "_run_one", runner)
+    code, doc, _ = accept(capsys, target)
+    assert (code, doc["result"]) == (0, "applied")
+    assert len(lines(tmp_path / "second")) == 1
 
 
 def test_a_veto_fires_no_post_accept_and_a_failed_audit_append_fires_none_either(

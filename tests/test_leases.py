@@ -101,6 +101,22 @@ def test_renewed_lease_does_not_expire(db: store.Store, clock: Clock) -> None:
     assert lease.expires_at == clock.now + timedelta(seconds=120)
 
 
+def test_a_lapsed_lease_renews_by_default_but_not_when_lapsed_is_refused(
+    db: store.Store, clock: Clock
+) -> None:
+    lease = leases.acquire(db, "p1")
+    clock.advance(leases.EXPIRY_SECONDS + 1)  # nobody took it over: the row is still ours
+    assert leases.renew(db, lease, allow_lapsed=False) is None
+    assert leases.renew(db, lease) is not None  # the default keeps the documented behavior
+
+
+def test_an_unlapsed_lease_renews_when_lapsed_is_refused(db: store.Store, clock: Clock) -> None:
+    lease = leases.acquire(db, "p1")
+    clock.advance(leases.EXPIRY_SECONDS - 1)
+    renewed = leases.renew(db, lease, allow_lapsed=False)
+    assert renewed is not None and renewed.expires_at == clock.now + timedelta(seconds=120)
+
+
 def test_taken_over_holder_cannot_renew_or_release(
     db: store.Store, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

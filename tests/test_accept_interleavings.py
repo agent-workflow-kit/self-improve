@@ -57,7 +57,7 @@ def reason(doc: dict[str, Any]) -> str | None:
 class Pause:
     """Run ``other`` once, at ``point`` of the first (outer) accept."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, point: str) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, point: str, pid: str = PID) -> None:
         self.point = point
         self.result: tuple[int, dict[str, Any]] | None = None
         self.fired = False
@@ -76,7 +76,7 @@ class Pause:
                 self.result = self.other()
 
         def acquire(db: store.Store, object_id: str) -> Any:
-            if object_id == PID:
+            if object_id == pid:
                 at("confirmed")
             return real_acquire(db, object_id)
 
@@ -180,14 +180,13 @@ def test_accept_against_edit(
     assert (a_code, target.read_text(), state_of(db)) == (0, POST, "applied")
 
 
-@pytest.mark.parametrize("point", POINTS)
 def test_an_edit_that_won_first_makes_the_accept_stand_down(
-    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch, point: str
+    db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The committed effect of an edit (a new revision) between the confirmation and the lease:
-    the accept's step 12 sees another revision and writes nothing."""
-    if point != "confirmed":
-        pytest.skip("after the lease the revision cannot change (that is the next test)")
+    the accept's step 12 sees another revision and writes nothing. (The real edit is raced in
+    ``test_accept_edit_race.py``; this bump is the extra, cheaper simulation.)"""
+    point = "confirmed"  # after the lease the revision cannot change (the next test)
     ready(db, target)
 
     def bump() -> tuple[int, dict[str, Any]]:
@@ -201,7 +200,7 @@ def test_an_edit_that_won_first_makes_the_accept_stand_down(
     assert target.read_text() == PRE and records == [] and state_of(db) == "ready"
 
 
-@pytest.mark.parametrize("point", POINTS)
+@pytest.mark.parametrize("point", POINTS[1:])  # no lease yet at "confirmed"
 def test_a_revision_change_under_the_lease_cannot_happen_so_the_write_wins(
     db: store.Store, target: Path, monkeypatch: pytest.MonkeyPatch, point: str
 ) -> None:
@@ -219,8 +218,6 @@ def test_a_revision_change_under_the_lease_cannot_happen_so_the_write_wins(
             ).rowcount
         return changed, {}
 
-    if point == "confirmed":
-        pytest.skip("no lease yet at this point")
     (a_code, _), (changed, _) = race(monkeypatch, point, target, foreign)
     invariants(db, target)
     assert (a_code, changed, state_of(db)) == (0, 0, "applied")

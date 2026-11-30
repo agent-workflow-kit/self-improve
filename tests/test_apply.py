@@ -230,9 +230,9 @@ def test_the_lease_is_renewed_at_phase_boundaries_and_released(
     calls: list[int] = []
     real = leases.renew
 
-    def counting(s: store.Store, lease: leases.Lease) -> leases.Lease | None:
+    def counting(s: store.Store, lease: leases.Lease, **kw: bool) -> leases.Lease | None:
         calls.append(1)
-        return real(s, lease)
+        return real(s, lease, **kw)
 
     monkeypatch.setattr(leases, "renew", counting)
     assert accept(capsys, target)[0] == 0
@@ -249,7 +249,7 @@ def test_a_lease_taken_over_stops_before_any_write(
     ready(db, target)
     count = {"n": 0}
 
-    def lost(_s: store.Store, _lease: leases.Lease) -> None:
+    def lost(_s: store.Store, _lease: leases.Lease, **_kw: bool) -> None:
         count["n"] += 1
         return None if count["n"] >= 3 else _lease  # type: ignore[return-value]
 
@@ -947,7 +947,7 @@ def test_recovery_of_each_kill_point_follows_the_outcome_table(
 ) -> None:
     _crash_at(monkeypatch, point, db, target, capsys)
     fired: list[str] = []
-    monkeypatch.setattr(apply, "pre_accept_hook", lambda *_a: fired.append("pre"))
+    monkeypatch.setattr(apply, "pre_accept_hook", lambda *_a: (fired.append("pre"), ())[1])
     monkeypatch.setattr(apply, "post_accept_hook", lambda *_a: fired.append("post"))
     report = apply.recover(db, state_dir(db))
     assert fired == []  # recovery fires no hooks

@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,8 @@ pytestmark = pytest.mark.process
 ROUNDS = 5
 DELAYS = [0.0, 0.0, 0.004, 0.012, 0.03]
 LOSER_CODES = (10, 20)
+# ``audit.read(0)`` returns the whole file: every round slices from the length before it ran
+# (``records[n0:]``). That is correct only because the rounds run one after the other.
 
 
 def run_pair(
@@ -62,7 +65,11 @@ def run_pair(
                 fd = os.open(out / f"out{index}", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
                 os.dup2(fd, 1)
                 os.dup2(fd, 2)
+                sys.stdout = os.fdopen(1, "w", closefd=False)  # pytest's capture is not fd 1
+                sys.stderr = os.fdopen(2, "w", closefd=False)
                 code = cli.main(argv)
+                sys.stdout.flush()  # os._exit does not flush: the parent reads these files
+                sys.stderr.flush()
             except BaseException:  # noqa: BLE001
                 code = 98
             finally:
@@ -98,6 +105,16 @@ def last_json(text: str) -> dict[str, Any]:
     return json.loads(lines[-1]) if lines else {}
 
 
+def check_loser(code: int, text: str, reasons: tuple[str, ...], states: tuple[str, ...]) -> None:
+    """The loser's envelope: exit 20 carries ``details.reason`` (one of ``reasons``), exit 10 the
+    proposal state it is already in (one of ``states``); nothing else is a valid loss."""
+    details = last_json(text).get("error", {}).get("details", {})
+    if code == 20:
+        assert details.get("reason") in reasons, (code, text)
+    else:
+        assert code == 10 and details.get("state") in states, (code, text)
+
+
 def results(records: list[dict[str, Any]]) -> list[str]:
     return [r["result"] for r in records]
 
@@ -131,17 +148,19 @@ def test_two_accepts_of_one_proposal(db: store.Store, rounds: Any) -> None:
             ready(setup, path, pid)
         argv = accept_argv(path, pid)
         n0 = len(audit.read(0))
-        (c0, _), (c1, _) = run_pair(argv, argv, DELAYS[i], out)
+        (c0, t0), (c1, t1) = run_pair(argv, argv, DELAYS[i], out)
         with reopen() as check:
             records = invariants(check, path)[n0:]
             assert sorted([c0, c1])[0] == 0 and sorted([c0, c1])[1] in LOSER_CODES, (c0, c1)
+            check_loser(
+                max(c0, c1), t0 if c0 else t1, ("already_running", "not_ready"), ("applied",)
+            )
             assert path.read_text() == POST and state_of(check, pid) == "applied"
             assert results(records) == ["attempted", "applied"]
 
 
 def test_accept_against_reject(db: store.Store, rounds: Any) -> None:
     db.close()
-    seen = set()
     for i in range(ROUNDS):
         path, out = rounds(i)
         pid = f"sp-aaaaaab{'abcde'[i]}"
@@ -149,15 +168,19 @@ def test_accept_against_reject(db: store.Store, rounds: Any) -> None:
             ready(setup, path, pid)
         acc = accept_argv(path, pid)
         n0 = len(audit.read(0))
-        (ca, _), (cr, _) = run_pair(acc, ["--json", "reject", pid], DELAYS[i], out)
+        (ca, ta), (cr, tr) = run_pair(acc, ["--json", "reject", pid], DELAYS[i], out)
         with reopen() as check:
             records = invariants(check, path)[n0:]
             state = state_of(check, pid)
-            assert (ca, cr, state) in {(0, 20, "applied"), (0, 10, "applied"), (20, 0, "rejected")}
+            # a reject of an applied proposal is not_ready (20), never "already in that state"
+            assert (ca, cr, state) in {(0, 20, "applied"), (20, 0, "rejected")}
+            if state == "applied":
+                check_loser(cr, tr, ("already_running", "not_ready"), ())
+            else:
+                check_loser(ca, ta, ("already_running", "not_ready"), ())
             assert path.read_text() == (POST if state == "applied" else PRE)
+            # which one wins is the race; both are correct
             assert results(records) == (["attempted", "applied"] if state == "applied" else [])
-            seen.add(state)
-    assert seen  # (which one wins is the race; both are correct)
 
 
 def test_accept_against_undo(db: store.Store, rounds: Any) -> None:
@@ -238,11 +261,13 @@ def test_two_accepts_of_different_proposals_on_one_file(db: store.Store, rounds:
         a1 = accept_argv(path, p1)
         a2 = accept_argv(path, p2, edit=True)
         n0 = len(audit.read(0))
-        (c1, _), (c2, _) = run_pair(a1, a2, DELAYS[i], out)
+        (c1, t1), (c2, t2) = run_pair(a1, a2, DELAYS[i], out)
         with reopen() as check:
             records = invariants(check, path)[n0:]
             content = path.read_text()
-            assert sorted([c1, c2])[0] == 0 and sorted([c1, c2])[1] in LOSER_CODES, (c1, c2)
+            # different proposals: the loser is refused (20), never "already in that state" (10)
+            assert sorted([c1, c2]) == [0, 20], (c1, c2)
+            check_loser(max(c1, c2), t1 if c1 else t2, ("already_running", "stale"), ())
             winner, loser = (p1, p2) if c1 == 0 else (p2, p1)
             assert content == (POST if winner == p1 else POST2)  # one complete edit, no mix
             assert state_of(check, winner) == "applied"

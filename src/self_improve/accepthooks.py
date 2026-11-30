@@ -8,7 +8,8 @@ text (``schemas/hooks/pre-accept.json``, ``post-accept.json``). The runner is ``
 ``pre-accept`` runs after the confirmation, with the proposal's lease and the target lock held,
 before the intent row, the audit record and the write: a veto or an escalation raises the
 ``CliError`` of the verdict and nothing was written. ``post-accept`` runs after the outcome
-record and the state change, once, and nothing it does is looked at.
+record, the state change and the release of the lock and the lease, once, and nothing it does
+is looked at.
 """
 
 from __future__ import annotations
@@ -112,10 +113,9 @@ def run_pre_accept(c: ConfirmedPlan, tick: Callable[[], None]) -> tuple[str, ...
     return found.decision_ids
 
 
-def run_post_accept(
-    c: ConfirmedPlan, result: str, post_sha256: str | None, tick: Callable[[], None]
-) -> None:
-    """Run ``hooks.post-accept`` for a write that ended live (never for a recovered one)."""
+def run_post_accept(c: ConfirmedPlan, result: str, post_sha256: str | None) -> None:
+    """Run ``hooks.post-accept`` for a write that ended live (never for a recovered one). The
+    caller has released the lease and the target lock, so there is nothing to renew."""
     specs = hooks.configured(c.cfg, "post-accept")
     if not specs:
         return
@@ -135,5 +135,4 @@ def run_post_accept(
         object_id=d.proposal.id,
         object_type="proposal",
         payload=payload,
-        tick=tick,
     )

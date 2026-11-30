@@ -487,7 +487,7 @@ def test_the_held_bytes_check_runs_before_the_pre_accept_hook(
     bad = confirmed.derived.__class__(**{**confirmed.derived.__dict__, "post": b"other bytes\n"})
     forged = confirmed.__class__(**{**confirmed.__dict__, "derived": bad})
     calls: list[str] = []
-    monkeypatch.setattr(apply, "pre_accept_hook", lambda *_a: calls.append("hook"))
+    monkeypatch.setattr(apply, "pre_accept_hook", lambda *_a: (calls.append("hook"), ())[1])
     with pytest.raises(CliError):
         apply.apply_confirmed(forged, Inv())  # type: ignore[arg-type]
     assert calls == []
@@ -598,7 +598,7 @@ def test_recovery_of_each_kill_point_follows_the_undo_column(
 ) -> None:
     _crash_undo_at(monkeypatch, point, db)
     fired: list[str] = []
-    monkeypatch.setattr(apply, "pre_accept_hook", lambda *_a: fired.append("pre"))
+    monkeypatch.setattr(apply, "pre_accept_hook", lambda *_a: (fired.append("pre"), ())[1])
     monkeypatch.setattr(apply, "post_accept_hook", lambda *_a: fired.append("post"))
     report = apply.recover(db, state_dir(db))
     assert fired == [] and applies(db) == []
