@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from . import gateway, idgrammar, parse
 from .errors import CliError
@@ -314,6 +314,46 @@ def _row_of(document: dict[str, Any], retro_id: str) -> dict[str, Any] | None:
         _need(isinstance(_field(row, "superseded"), bool))
         found = row
     return found
+
+
+ProbeOutcome = Literal[
+    "rows",
+    "no_rows",
+    "retro_list_mismatch",
+    "session_audit_error",
+    "session_audit_missing",
+]
+"""What ``probe_list`` found; ``rows`` is a pass and the others are the check's reasons."""
+
+
+def probe_list() -> ProbeOutcome:
+    """``session-audit retro list --json --limit 1`` and the fields this tool reads of a row.
+
+    Used by ``validate --probe``. A row needs a 64-hex ``key`` and a boolean ``superseded``;
+    nothing the sibling prints is returned.
+    """
+    argv = ["retro", "list", "--json", "--limit", "1"]
+    try:
+        result = _call(argv, timeout=CALL_TIMEOUT, max_bytes=LIST_MAX_BYTES)
+    except CliError as exc:
+        if exc.details.get("reason") == "session_audit_missing":
+            return "session_audit_missing"
+        return "session_audit_error"
+    if result.timed_out or result.truncated or result.returncode != 0:
+        return "session_audit_error"
+    try:
+        document = _document(result, max_bytes=LIST_MAX_BYTES)
+        rows = _array(_field(document, "retros"), 0, 1)
+        _need(isinstance(_field(document, "truncated"), bool))
+        for row in rows:
+            _need(isinstance(row, dict))
+            _matching(_field(row, "key"), _SHA256)
+            _need(isinstance(_field(row, "superseded"), bool))
+    except _Mismatch:
+        return "retro_list_mismatch"
+    except CliError:
+        return "session_audit_error"  # not a JSON object: as every other reader call
+    return "rows" if rows else "no_rows"
 
 
 # --- the snapshot -----------------------------------------------------------------------------

@@ -21,6 +21,8 @@ def run(inv: Invocation) -> int:
         out.write(b"".join(line + b"\n" for line in exported.lines))
         out.flush()
     except BrokenPipeError:
+        # The reader went away: drop what is unwritten, so the final flush cannot fail again.
+        gateway.point_at_devnull(out.fileno())
         return 0
     for warning in cfg.warnings:
         inv.note(f"warning: {warning}")

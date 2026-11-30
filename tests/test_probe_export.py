@@ -5,8 +5,11 @@ The siblings and ``crontab`` are the fakes in ``tests/fakebin``; the real ones a
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import stat
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,7 +24,6 @@ from .fakes import FakeScript
 from .golden import Golden
 from .schemacheck import assert_valid
 from .test_audit import context as audit_context
-from .test_audit import inputs as audit_inputs
 from .test_draft import good_doc, make_launch
 from .test_list_show import T0, put
 
@@ -80,7 +82,7 @@ def test_probe_runs_the_dry_run_once_and_lists_one_row(good: FakeScript) -> None
     assert not [c for c in calls if c["step"] in ("start", "exec", "resume", "retro_show")]
 
 
-def test_probe_starts_no_session_and_writes_nothing(
+def test_probe_starts_no_session_and_leaves_self_improve_state_untouched(
     good: FakeScript, isolated_environment: Path
 ) -> None:
     def tree() -> list[Path]:
@@ -212,8 +214,117 @@ def test_probe_text_output(good: FakeScript, capsys: pytest.CaptureFixture[str])
     assert "ok   launch_plan\n" in out and "ok   retro_list\n" in out
 
 
-def test_retro_reader_row_fields_match_the_probe() -> None:
-    assert retro.LIST_LIMIT == 1000  # the probe reads one row with the same row rules
+def probe_list_with(good: FakeScript, raw: str) -> str:
+    good.script("session-audit", "retro_list", {"raw": raw})
+    return retro.probe_list()
+
+
+def one_row(**over: Any) -> str:
+    row = {"key": "a" * 64, "superseded": False, **over}
+    return json.dumps({"retros": [row], "truncated": False})
+
+
+def test_probe_list_accepts_a_row_with_a_hex_key_and_a_boolean(good: FakeScript) -> None:
+    assert probe_list_with(good, one_row()) == "rows"
+    assert probe_list_with(good, one_row(superseded=True, extra="ignored")) == "rows"
+
+
+def test_probe_list_zero_rows_is_no_rows(good: FakeScript) -> None:
+    assert probe_list_with(good, json.dumps({"retros": [], "truncated": False})) == "no_rows"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        one_row(key="A" * 64),
+        one_row(key="a" * 63),
+        one_row(key=5),
+        one_row(superseded=1),
+        one_row(superseded="no"),
+        json.dumps({"retros": [{"superseded": False}], "truncated": False}),
+        json.dumps({"retros": [{"key": "a" * 64}], "truncated": False}),
+        json.dumps({"retros": ["x"], "truncated": False}),
+        json.dumps({"retros": [{"key": "a" * 64, "superseded": False}] * 2, "truncated": False}),
+        json.dumps({"retros": [], "truncated": 0}),
+        json.dumps({"retros": []}),
+        json.dumps({"truncated": False}),
+    ],
+)
+def test_probe_list_rejects_a_row_that_does_not_match(good: FakeScript, raw: str) -> None:
+    assert probe_list_with(good, raw) == "retro_list_mismatch"
+
+
+@pytest.mark.parametrize("raw", ["not json", "[]", ""])
+def test_probe_list_other_than_a_json_object_is_a_session_audit_error(
+    good: FakeScript, raw: str
+) -> None:
+    assert probe_list_with(good, raw) == "session_audit_error"
+
+
+def test_probe_list_failing_call_is_a_session_audit_error(good: FakeScript) -> None:
+    good.fail("session-audit", "retro_list", code=12)
+    assert retro.probe_list() == "session_audit_error"
+
+
+def test_probe_list_missing_program_is_session_audit_missing(
+    good: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def missing(*_a: Any, **_k: Any) -> gateway.CallResult:
+        return gateway.CallResult((), None, "", "", error="FileNotFoundError")
+
+    monkeypatch.setattr(gateway, "run", missing)
+    assert retro.probe_list() == "session_audit_missing"
+
+
+def test_probe_calls_the_sibling_dry_run_with_regular_placeholder_files(
+    good: FakeScript, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_run = gateway.run
+    seen: list[tuple[str, bool]] = []
+
+    def spy(argv: list[str], **kwargs: Any) -> gateway.CallResult:
+        if "--dry-run" in argv:
+            for flag, path in zip(argv, argv[1:], strict=False):
+                if flag in ("--prompt-file", "--input-file"):
+                    seen.append((flag, stat.S_ISREG(os.lstat(path).st_mode)))
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(gateway, "run", spy)
+    assert cli.main(["validate", "--probe", "--json"]) == 0
+    assert seen and all(regular for _flag, regular in seen)
+    assert {flag for flag, _ in seen} == {"--prompt-file", "--input-file"}
+
+
+def test_probe_launch_plan_fails_when_the_dry_run_gets_a_missing_input_file(
+    good: FakeScript, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from self_improve import draft
+
+    real_flags = draft.launch_flags
+
+    def pointing_nowhere(launch: Any, **kwargs: Any) -> list[str]:
+        return real_flags(launch, **{**kwargs, "prompt_file": "/nonexistent/prompt.md"})
+
+    monkeypatch.setattr(draft, "launch_flags", pointing_nowhere)
+    code, doc = probe(capsys)
+    assert code == 12
+    assert checks(doc)["launch_plan"]["reason"] == "claude_session_error"
+
+
+def test_probe_scratch_mkdir_failure_leaves_no_temp_directory(
+    good: FakeScript, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    real_mkdir = os.mkdir
+
+    def failing(path: Any, *args: Any, **kwargs: Any) -> None:
+        if str(path).endswith("/tmp") and "self-improve-probe-" in str(path):
+            raise OSError("no space")
+        real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "mkdir", failing)
+    assert cli.main(["validate", "--probe", "--json"]) == 12
+    assert not list(tmp_path.glob("self-improve-probe-*"))
 
 
 # --- export ----------------------------------------------------------------------------------
@@ -413,6 +524,51 @@ def test_export_never_prints_a_line_that_is_not_a_valid_record(
     assert "SECRET" not in err
 
 
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        ("result", '"result": "attempted", '),
+        ("ts", '"ts":"2000-01-01T00:00:00Z",'),
+        ("actor", '"actor":"human:other",'),
+        ("inputs", None),
+    ],
+)
+def test_export_skips_a_record_with_a_duplicate_key(
+    audit_path: Path,
+    capsysbinary: pytest.CaptureFixture[bytes],
+    duplicate: tuple[str, str | None],
+) -> None:
+    record_pair(NOW)
+    good = audit_path.read_bytes()
+    line = good.splitlines()[0].decode()
+    _name, extra = duplicate
+    if extra is None:  # a repeated key inside inputs
+        key = next(iter(json.loads(line)["inputs"]))
+        value = json.dumps(json.loads(line)["inputs"][key])
+        bad = line.replace('"inputs":{', f'"inputs":{{"{key}":{value},', 1)
+    else:
+        bad = line.replace("{", "{" + extra, 1)
+    assert bad != line and len(json.loads(bad)) == len(json.loads(line))
+    with audit_path.open("ab") as fh:
+        fh.write(bad.encode() + b"\n")
+    code, out, err = run_export(capsysbinary)
+    assert code == 0 and out == good
+    assert "warning: 1 lines" in err
+
+
+def test_export_closed_stdout_pipe_is_exit_0_without_a_traceback(
+    audit_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    record_pair(NOW)
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    stdout = io.TextIOWrapper(os.fdopen(write_end, "wb"), write_through=False)
+    monkeypatch.setattr("sys.stdout", stdout)
+    assert cli.main(["export"]) == 0
+    assert "Traceback" not in capfd.readouterr().err
+    stdout.close()
+
+
 def test_export_hostile_target_is_escaped_in_the_file_and_printed_as_is(
     audit_path: Path, capsysbinary: pytest.CaptureFixture[bytes]
 ) -> None:
@@ -511,4 +667,3 @@ def test_list_attention_and_unresolved_documents_are_golden(
         doc = json.loads(capsys.readouterr().out)
         assert_valid(doc, "cli/list.json")
         golden.check_json(name, doc)
-    assert audit_inputs  # the helper module stays imported for the fixtures above

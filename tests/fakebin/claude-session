@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -382,6 +383,16 @@ def check_id(value: str) -> None:
         raise core.Usage("session id is too short")
 
 
+def check_regular_file(flag: str, path: str) -> None:
+    """Like the real tool: the file must exist and be a regular file, not a symlink."""
+    try:
+        mode = os.lstat(path).st_mode
+    except OSError:
+        raise core.Usage(f"{flag}: not a readable file") from None
+    if not stat.S_ISREG(mode):
+        raise core.Usage(f"{flag}: not a regular file")
+
+
 def parse(argv: list[str]) -> tuple[str, dict[str, list[str]]]:
     """Validate ``argv`` against the real grammar; return ``(command, flags)``."""
     pos = [a for a in argv if not a.startswith("-")]
@@ -400,6 +411,9 @@ def parse(argv: list[str]) -> tuple[str, dict[str, list[str]]]:
         given, positional = core.parse_args(argv, values, flags)
     else:
         raise core.Usage("unknown command")
+    for flag in ("--prompt-file", "--input-file"):
+        for path in given.get(flag, []):
+            check_regular_file(flag, path)
     if positional[:1] != [cmd]:
         raise core.Usage("the command must come first")
     ids = positional[1:]

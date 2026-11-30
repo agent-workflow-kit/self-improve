@@ -1,11 +1,13 @@
-"""The two live checks of ``validate --probe``: ``launch_plan`` and ``retro_list``.
+"""The live check of ``validate --probe`` that runs a plan: ``launch_plan``.
 
-Each calls a sibling once, read-only, and starts no session: ``claude-session start --dry-run``
-prints the plan and ``session-audit retro list --json --limit 1`` prints one row. They find a
+It calls ``claude-session start --dry-run`` once, read-only, and starts no session. It finds a
 sibling change that breaks a field this tool reads (docs/interface.md, validate). Nothing a
-sibling prints is echoed: failures are the fixed reasons of ``draft.LaunchGate`` and
-``retro_list_mismatch``. The plan check's placeholder files live in a private temporary
-directory (0700) and never touch the state directory, so ``validate`` stays read-only.
+sibling prints is echoed: failures are the fixed reasons of ``draft.LaunchGate``. The placeholder
+files live in a private temporary directory (0700) and never touch self-improve's state
+directory, so the probe never writes self-improve state. The sibling's own dry run runs its
+schema check first and may create or migrate claude-session's own ``state.db``; that is the
+sibling's state, not this tool's. (The other probe check, ``retro_list``, is registered in
+``commands.cmd_validate`` with the other checks that call the retro reader.)
 """
 
 from __future__ import annotations
@@ -15,16 +17,19 @@ import os
 import tempfile
 from pathlib import Path
 
-from . import draft, parse, retro, validatechecks
+from . import draft, validatechecks
 from .statedir import StateDir
-
-LIST_ARGV = ["retro", "list", "--json", "--limit", "1"]
 
 
 def _private_state() -> tuple[StateDir, str, str]:
     root = tempfile.mkdtemp(prefix="self-improve-probe-")  # 0700
     scratch = os.path.join(root, "tmp")
-    os.mkdir(scratch, 0o700)
+    try:
+        os.mkdir(scratch, 0o700)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.rmdir(root)
+        raise
     return StateDir(Path(root)), root, scratch
 
 
@@ -42,29 +47,3 @@ def check_launch_plan(ctx: validatechecks.Context) -> validatechecks.Result:
             with contextlib.suppress(OSError):
                 os.rmdir(path)
     return validatechecks.passed("launch_plan")
-
-
-def _mismatch() -> validatechecks.Result:
-    return validatechecks.failed(
-        "retro_list",
-        "retro_list_mismatch",
-        "session-audit retro list does not match the pinned schema.",
-    )
-
-
-@validatechecks.check("retro_list")
-def check_retro_list(_ctx: validatechecks.Context) -> validatechecks.Result:
-    result = retro._call(LIST_ARGV, timeout=retro.CALL_TIMEOUT, max_bytes=retro.LIST_MAX_BYTES)
-    if result.timed_out or result.truncated or result.returncode != 0:
-        raise retro._failed("session_audit_error")
-    try:
-        document = retro._document(result, max_bytes=retro.LIST_MAX_BYTES)
-        rows = retro._array(retro._field(document, "retros"), 0, 1)
-        retro._need(isinstance(retro._field(document, "truncated"), bool))
-        for row in rows:
-            retro._need(isinstance(row, dict))
-            retro._matching(retro._field(row, "key"), retro._SHA256)
-            retro._need(isinstance(retro._field(row, "superseded"), bool))
-    except (retro._Mismatch, parse.ParseError):
-        return _mismatch()
-    return validatechecks.passed("retro_list", None if rows else "no_rows")

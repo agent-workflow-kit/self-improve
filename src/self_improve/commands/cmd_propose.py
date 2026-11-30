@@ -154,6 +154,7 @@ class _Launch:
 
     @staticmethod
     def _private_gate_dirs() -> tuple[str, str]:
+        # todo(#29): share one private-dir helper with probe.py and remove the mkdir-failure leak
         root = tempfile.mkdtemp(prefix="self-improve-dry-")  # 0700
         scratch = os.path.join(root, "tmp")
         os.mkdir(scratch, 0o700)

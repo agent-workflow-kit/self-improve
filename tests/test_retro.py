@@ -759,7 +759,7 @@ def test_only_propose_scan_and_validate_import_the_retro_reader() -> None:
             r"(from \.+ import .*\bretro\b|from \.+retro import|self_improve\.retro)", p.read_text()
         )
     }
-    assert importers <= {"cmd_propose.py", "cmd_scan.py", "cmd_validate.py", "probe.py"}
+    assert importers <= {"cmd_propose.py", "cmd_scan.py", "cmd_validate.py"}
 
 
 @pytest.mark.parametrize(

@@ -72,6 +72,14 @@ def _unsafe(path: Path) -> CliError:
     return CliError("refused.state_unsafe", f"The state directory is unsafe (log_file): {path}")
 
 
+def _no_duplicates(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """``object_pairs_hook``: a repeated key would be validated by its last value only."""
+    record = dict(pairs)
+    if len(record) != len(pairs):
+        raise ValueError("duplicate key")
+    return record
+
+
 def select(data: bytes, since_cutoff: str | None) -> Export:
     lines: list[bytes] = []
     skipped = 0
@@ -82,7 +90,7 @@ def select(data: bytes, since_cutoff: str | None) -> Export:
             skipped += 1
             continue
         try:
-            record = json.loads(line)
+            record = json.loads(line, object_pairs_hook=_no_duplicates)
         except (ValueError, RecursionError):
             skipped += 1
             continue
