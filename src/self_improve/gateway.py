@@ -345,6 +345,11 @@ class Terminal(io.TextIOWrapper):
             os.close(self._fd)
 
 
+def sleep(seconds: float) -> None:
+    """Pause the calling thread (bounded retry loops)."""
+    time.sleep(seconds)
+
+
 def open_tty() -> Terminal:
     """Open the controlling terminal for reading and writing.
 
