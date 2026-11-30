@@ -232,7 +232,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(3, "staged context warnings", _migrate_3),
     Migration(4, "apply post-image size", _migrate_4),
 )
-"""Append only. TODO(#18, #28, #32, #35, #37, #38): each owns at most one
+"""Append only. TODO(#18, #28, #32, #37, #38): each owns at most one
 numbered migration here for the columns or tables it needs. #7 (audit pairs and the hash-only
 log) writes files, not state.db, and owns none."""
 

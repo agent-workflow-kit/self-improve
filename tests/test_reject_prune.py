@@ -522,12 +522,12 @@ def test_prune_never_touches_files_in_or_outside_the_state_dir(
     state = gateway.state_dir()
     outside = isolated_environment / "user-file"
     outside.write_text("keep")
-    for sub in ("locks", "backups/sp-aaaaaaaa", "tmp"):
+    for sub in ("locks", "backups/not-a-proposal", "tmp"):  # (#35: id-named folders are pruned)
         (state / sub).mkdir(parents=True, exist_ok=True)
     (state / "locks" / ("a" * 64 + ".lock")).write_text("")
     (state / "locks" / "log.jsonl.lock").write_text("")  # the log append's own lock
     (state / "locks" / "log.jsonl.lock").chmod(0o600)
-    (state / "backups" / "sp-aaaaaaaa" / "pre").write_text("pre-image")
+    (state / "backups" / "not-a-proposal" / "pre").write_text("pre-image")
     (state / "tmp" / "stale.tmp").write_text("temp")
     (state / "tmp" / ".si-orphan-123-abc").write_text("orphan")
     (state / "tmp" / "link").symlink_to(outside)
