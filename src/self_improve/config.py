@@ -373,8 +373,8 @@ def _check_rules(merged: dict[str, Any]) -> None:
     if collision is not None:
         raise _Problem(*collision)
     for index, entry in enumerate(merged.get("targets", [])):
-        # todo(#12): the size caps are checked before ``~/`` expansion here; #12 must re-run
-        # normalize_path (with the caps) on the expanded path.
+        # The size caps are checked before ``~/`` expansion here; resolve.build_context re-runs
+        # normalize_path (with the caps) on the expanded path (#12).
         if path_error(entry["path"]) is not None:
             raise _Problem(f"targets[{index}].path", "The path is not absolute and normal.")
     for name, hooks in merged.get("hooks", {}).items():
