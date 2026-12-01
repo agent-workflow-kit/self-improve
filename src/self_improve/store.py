@@ -247,9 +247,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(4, "apply post-image size", _migrate_4),
     Migration(5, "run target hash and session cleanup", _migrate_5),
 )
-"""Append only. TODO(#37, #38): each owns at most one
-numbered migration here for the columns or tables it needs. #7 (audit pairs and the hash-only
-log) writes files, not state.db, and owns none."""
+"""Append only: each issue owns at most one numbered migration here for the columns or tables it
+needs. #7 (audit pairs and the hash-only log) writes files, not state.db, and owns none; #37 and
+#38 (scan) use the ``scanned_retros`` and ``scan_state`` tables of migration 1 and own none."""
 
 
 def latest_version(migrations: Sequence[Migration] = MIGRATIONS) -> int:

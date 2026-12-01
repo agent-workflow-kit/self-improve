@@ -13,6 +13,7 @@ from typing import Any
 from .. import (
     config,
     draft,
+    hooks,
     idgrammar,
     leases,
     log,
@@ -21,6 +22,7 @@ from .. import (
     render,
     retention,
     scan,
+    scanstate,
     statedir,
     store,
 )
@@ -75,6 +77,7 @@ def run(inv: Invocation) -> int:
     skill = draft.check_skill_flag(None, cfg)
     limit = inv.args.limit
     report = scan.Report()
+    attention: scanstate.Streak | None = None
     if inv.dry_run:
         db = store.open_store(read_only=True)
         try:
@@ -92,21 +95,31 @@ def run(inv: Invocation) -> int:
             except CliError as exc:
                 if exc.details.get("reason") != "already_running":
                     raise
-                # TODO(#38): the wedge report (a lease held for more than 2 hours).
                 report = scan.Report()
                 report.warn("already_running")
                 lease = None
+                wedge = scanstate.report_wedge(db)  # report only: the held lease is never touched
+                if wedge.reported:
+                    report.warn("scan_wedged")
+                    inv.note("warning: scan_wedged")
+                    attention = wedge.streak
             if lease is not None:
                 try:
                     runner = scan.Scan(inv, cfg, db, lease, limit=limit)
                     report = _locked(inv, cfg, db, runner, skill)
+                    attention = _settle(inv, db, lease, report)
                 finally:
                     scan.release(db, lease)
-    if report.hard_error is not None:
-        _log(inv, report)
-        # TODO(#38): count the failure streak here (hard_error, a wedge, report.failed_all).
-        raise report.hard_error
     _log(inv, report)
+    if attention is not None:  # after the lease is released: no lease is held while a hook runs
+        hooks.fire_scan_failing(
+            cfg,
+            consecutive_failures=attention.count,
+            first_failed_at=attention.first,
+            last_failed_at=attention.last,
+        )
+    if report.hard_error is not None:
+        raise report.hard_error
     document = _document(inv, report)
     if (
         not inv.dry_run
@@ -120,6 +133,21 @@ def run(inv: Invocation) -> int:
     else:
         _say(inv, report)
     return 0
+
+
+def _settle(
+    inv: Invocation, db: store.Store, lease: leases.Lease, report: scan.Report
+) -> scanstate.Streak | None:
+    """The failure streak of this call: a hard failure or every judged draft failed is +1; a call
+    that judged a draft and not all failed resets; anything else leaves it. Fenced on the lease,
+    so a call that lost it changes nothing. Never raises."""
+    failure = report.hard_error is not None or report.failed_all
+    success = not failure and report.considered > 0
+    try:
+        return scanstate.settle(db, lease, failure=failure, success=success)
+    except Exception:  # noqa: BLE001  # bookkeeping must not hide the call's own result
+        inv.note("warning: the scan failure streak could not be recorded")
+        return None
 
 
 def _locked(

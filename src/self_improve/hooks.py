@@ -13,8 +13,10 @@ firing of the other hooks belong to later issues:
 
 * ``pre-accept`` and ``post-accept`` (issue #36) live in ``accepthooks.py`` (payloads and the
   call sites in ``apply.py``); ``run_post`` below is their best-effort runner;
-* TODO(#40): every other payload builder, ``post-attention`` (``fire_post_attention`` is only the
-  hook-point the draft flow calls), ``async`` post hooks and the ``notice-route`` contract tests.
+* TODO(#40): every other payload builder, ``post-attention`` for proposals
+  (``fire_post_attention`` is only the hook-point the draft flow calls), ``async`` post hooks and
+  the ``notice-route`` contract tests. ``scan_failing`` (issue #38) is built here
+  (``fire_scan_failing``).
 
 Verdict of a pre hook: exit 0 continues, exit 13 escalates, any other exit status, a timeout, a
 death by signal or a shell that cannot start vetoes (fail closed). Hooks run in order; the first
@@ -287,3 +289,59 @@ def fire_post_attention(cfg: config.Config, row: Proposal, reason: str) -> None:
     from recovery). Until then it does nothing, so callers can already mark the place.
     """
     del cfg, row, reason
+
+
+def scan_failing_payload(
+    *, scan_id: str, consecutive_failures: int, first_failed_at: str, last_failed_at: str
+) -> dict[str, Any]:
+    """The ``post-attention`` payload for ``scan_failing`` (``schemas/hooks/post-attention.json``).
+    A closed reason, a count and two timestamps: no text."""
+    return {
+        "tool": "self-improve",
+        "hook": "post-attention",
+        "object_type": "scan",
+        "object_id": scan_id,
+        "event_id": new_event_id(),
+        "labels": [],
+        "reads_third_party": False,
+        "tainted": False,
+        "reason": "scan_failing",
+        "details": {
+            "consecutive_failures": consecutive_failures,
+            "first_failed_at": first_failed_at,
+            "last_failed_at": last_failed_at,
+        },
+    }
+
+
+def new_scan_run_id() -> str:
+    """``sr-`` plus 8 lowercase base32 characters (the ``scan_failing`` ``object_id``)."""
+    import base64
+
+    return "sr-" + base64.b32encode(gateway.random_bytes(16)).decode("ascii").lower()[:8]
+
+
+def fire_scan_failing(
+    cfg: config.Config, *, consecutive_failures: int, first_failed_at: str, last_failed_at: str
+) -> None:
+    """``post-attention`` for a scan that keeps failing (3 consecutive failures, once per streak).
+
+    Best effort: nothing it does or fails to do changes the scan's result. The caller holds no
+    lease. TODO(#40): ``async`` hooks and the payload contract tests.
+    """
+    try:
+        specs = configured(cfg, "post-attention")
+        if not specs:
+            return
+        scan_id = new_scan_run_id()
+        payload = scan_failing_payload(
+            scan_id=scan_id,
+            consecutive_failures=consecutive_failures,
+            first_failed_at=first_failed_at,
+            last_failed_at=last_failed_at,
+        )
+        run_post(
+            specs, name="post-attention", object_id=scan_id, object_type="scan", payload=payload
+        )
+    except Exception:  # noqa: BLE001  # best effort
+        return

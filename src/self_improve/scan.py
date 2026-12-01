@@ -13,8 +13,12 @@ also enforces the daily limit, ``scan.max_per_day`` and ``scan.max_per_retro`` a
 counts, so overlapping callers (a second scan after a lease takeover, a manual ``propose``) cannot
 overspend them. The in-memory per-call budget and the deadline are checked before that.
 
-TODO(#38): the failure streak (``scan_state``), the wedged-lease report and the ``scan_failing``
-attention; ``Report.hard_error`` and ``Report.failed_all`` carry what it needs.
+The failure streak, the wedged-lease report and the ``scan_failing`` attention live in
+``scanstate.py`` and ``commands/cmd_scan.py``; ``Report.hard_error``, ``Report.failed_all`` and
+``Report.considered`` carry what the streak needs. A draft that ended ``session_timeout`` while its
+run timeout was shortened to the time left was ended by scan's own deadline, not by a fault: it is
+counted in ``Report.deadline_timeouts`` and left out of the streak (neither a failure nor a
+success).
 """
 
 from __future__ import annotations
@@ -66,8 +70,12 @@ class Report:
     proposals: list[proposals.Proposal] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     hard_error: CliError | None = None
+    deadline_timeouts: int = 0
+    """Failed drafts whose ``session_timeout`` came from a run timeout shortened by the deadline."""
+    considered: int = 0
+    """``drafted`` minus ``deadline_timeouts``: the drafts the streak judges."""
     failed_all: bool = False
-    """``drafted > 0`` and every draft of this call ended ``failed`` (for the streak, #38)."""
+    """``considered > 0`` and every considered draft ended ``failed`` (for the streak)."""
 
     def warn(self, name: str) -> None:
         if name in WARNINGS and name not in self.warnings:
@@ -102,6 +110,8 @@ class Scan:
         self.complete_now: set[str] = set()
         self.lost = False
         self.stop = False
+        self.shortened = False
+        """Whether the last run timeout was cut to the time left (set by ``_run_timeout``)."""
 
     # -- the lease ------------------------------------------------------------------------------
 
@@ -245,7 +255,9 @@ class Scan:
         left = self.deadline - gateway.monotonic()
         if left < MIN_RUN_SECONDS:
             raise CliError("internal")
-        return min(float(self.cfg.get("draft.timeout")), left)
+        full = float(self.cfg.get("draft.timeout"))
+        self.shortened = left < full
+        return min(full, left)
 
     # -- the loop -------------------------------------------------------------------------------
 
@@ -299,7 +311,10 @@ class Scan:
             if not deferred:
                 self._mark_complete(retro_id)
         report.deferred = len([r for r in eligible if r not in self.complete_now])
-        report.failed_all = report.drafted > 0 and report.failed == report.drafted
+        report.considered = report.drafted - report.deadline_timeouts
+        report.failed_all = (
+            report.considered > 0 and report.failed - report.deadline_timeouts == report.considered
+        )
         return report
 
     def _candidates(
@@ -367,6 +382,7 @@ class Scan:
         """Run one candidate and count it; ``True`` when the retro must stay incomplete."""
         report = self.report
         try:
+            self.shortened = False
             out = cmd_propose.run_candidate(call, cid)
         except cmd_propose.ScanFiltered:
             report.filtered += 1
@@ -420,6 +436,8 @@ class Scan:
                 self.dry_retro_slots[call.retro.id] = self.dry_retro_slots.get(call.retro.id, 0) + 1
             if out.row is not None and out.row.state == "failed":
                 report.failed += 1
+                if out.row.data.get("reason") == "session_timeout" and self.shortened:
+                    report.deadline_timeouts += 1
         return False
 
 
