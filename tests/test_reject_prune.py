@@ -869,3 +869,48 @@ def test_a_dry_run_blocked_by_a_lease_alone_prints_no_recovery_warning(
     leases.acquire(db, "sp-aaaaaaaa")
     code, _doc, err = cli(capsys, command, "sp-aaaaaaaa", "--dry-run")
     assert code == 20 and "recovery_pending" not in err
+
+
+# --- no hook for a rejection (issue #40) ------------------------------------------------------
+
+
+def _hooks_must_not_run(monkeypatch: pytest.MonkeyPatch, home: Path) -> list[str]:
+    """Every hook configured, the runner replaced by one that records and fails the test."""
+    from self_improve import hooks
+
+    from .test_propose import write_config
+
+    names = ("pre-draft", "pre-accept", "post-accept", "post-attention")
+    write_config(home, "hooks:\n" + "".join(f"  {n}:\n    - cmd: 'exit 0'\n" for n in names))
+    ran: list[str] = []
+
+    def spy(spec: Any, **_k: Any) -> Any:
+        ran.append(str(spec["cmd"]))
+        raise AssertionError("a hook ran for a rejection")
+
+    monkeypatch.setattr(hooks, "_run_one", spy)
+    return ran
+
+
+def test_reject_fires_no_hook(
+    db: store.Store,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_environment: Path,
+) -> None:
+    """``rejected`` is not an attention state: only ``ready`` and ``failed`` are."""
+    ran = _hooks_must_not_run(monkeypatch, isolated_environment)
+    raw(db, "sp-aaaaaaaa", "ready", target="/t/x")
+    assert cli(capsys, "reject", "sp-aaaaaaaa")[0] == 0 and ran == []
+
+
+def test_the_prune_expiry_fires_no_hook(
+    db: store.Store,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_environment: Path,
+) -> None:
+    ran = _hooks_must_not_run(monkeypatch, isolated_environment)
+    raw(db, "sp-aaaaaaaa", "ready", created=old(61), updated=old(61))
+    assert cli(capsys, "prune")[0] == 0 and ran == []
+    assert state_of(db, "sp-aaaaaaaa") == "rejected"

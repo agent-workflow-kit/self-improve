@@ -13,10 +13,8 @@ firing of the other hooks belong to later issues:
 
 * ``pre-accept`` and ``post-accept`` (issue #36) live in ``accepthooks.py`` (payloads and the
   call sites in ``apply.py``); ``run_post`` below is their best-effort runner;
-* TODO(#40): every other payload builder, ``post-attention`` for proposals
-  (``fire_post_attention`` is only the hook-point the draft flow calls), ``async`` post hooks and
-  the ``notice-route`` contract tests. ``scan_failing`` (issue #38) is built here
-  (``fire_scan_failing``).
+* ``post-attention`` (issue #40) is built here: ``fire_post_attention`` for a proposal that
+  entered ``ready`` or ``failed`` and ``fire_scan_failing`` (issue #38) for a scan streak.
 
 Verdict of a pre hook: exit 0 continues, exit 13 escalates, any other exit status, a timeout, a
 death by signal or a shell that cannot start vetoes (fail closed). Hooks run in order; the first
@@ -37,6 +35,7 @@ from typing import Any, Literal
 
 from . import config, gateway, leases, parse, secrets
 from .audit import DECISION_ID_RE, MAX_DECISION_IDS
+from .errors import STORED_FAILED_REASONS
 from .proposals import Proposal
 
 SHELL = "/bin/sh"
@@ -189,8 +188,9 @@ def run_post(
     and ends nothing (a post hook cannot undo what is stored), and so does an unexpected
     ``Exception`` from the runner (the later hooks still run). No lease is held while a post hook
     runs, so there is no tick. A ``BaseException`` (a signal exit) propagates: the caller drops
-    it and the remaining hooks do not run. TODO(#40): ``async`` post hooks (they run in order
-    and are waited for here).
+    it and the remaining hooks do not run. ``async`` is accepted and, in 0.x, changes nothing:
+    every hook runs in order and is waited for (bounded by its own timeout), so no hook outlives
+    the call, holds a lease or races the stored result.
     """
     stdin = json.dumps(payload, ensure_ascii=True, sort_keys=True)
     for spec in specs:
@@ -279,16 +279,75 @@ def run_pre_draft(
     )
 
 
-# --- post-attention (a hook-point only) -------------------------------------------------------
+# --- post-attention ---------------------------------------------------------------------------
+
+ATTENTION_STATES = {"ready": "proposal_ready", "failed": "draft_failed"}
+"""The states whose entry fires ``post-attention`` for a proposal, with their closed reason."""
+
+
+def post_attention_payload(
+    *,
+    proposal_id: str,
+    labels: Sequence[str],
+    reason: str,
+    retro_id: str,
+    candidate_id: str,
+    failure_reason: str | None,
+) -> dict[str, Any]:
+    """The ``post-attention`` payload of a proposal (``schemas/hooks/post-attention.json``).
+    Ids and closed words only: no retro, candidate, model, rationale or file text."""
+    return {
+        "tool": "self-improve",
+        "hook": "post-attention",
+        "object_type": "proposal",
+        "object_id": proposal_id,
+        "event_id": new_event_id(),
+        "labels": list(labels),
+        "reads_third_party": False,
+        "tainted": False,
+        "reason": reason,
+        "details": {
+            "retro_id": retro_id,
+            "candidate_id": candidate_id,
+            "failure_reason": failure_reason,
+        },
+    }
 
 
 def fire_post_attention(cfg: config.Config, row: Proposal, reason: str) -> None:
-    """The hook-point of ``post-attention`` (a proposal entered ``ready`` or ``failed``).
+    """``post-attention`` for a proposal that has just entered ``ready`` or ``failed``.
 
-    TODO(#40): build the payload and run the configured hooks (best effort, at most once, never
-    from recovery). Until then it does nothing, so callers can already mark the place.
+    Best effort, once per call, never raises: a payload that cannot be built, a state or a stored
+    reason that does not match ``reason``, or any failure of a hook changes nothing stored. The
+    callers hold no lease and fire it only after a live state entry (never from recovery, never
+    for a revision that leaves the state as it was).
     """
-    del cfg, row, reason
+    try:
+        specs = configured(cfg, "post-attention")
+        if not specs or ATTENTION_STATES.get(row.state) != reason:
+            return
+        d = row.data
+        failure = d["reason"] if reason == "draft_failed" else None
+        if reason == "draft_failed" and failure not in STORED_FAILED_REASONS:
+            return
+        labels = json.loads(d["labels"]) if isinstance(d["labels"], str) else list(d["labels"])
+        payload = post_attention_payload(
+            proposal_id=row.id,
+            labels=labels,
+            reason=reason,
+            retro_id=d["retro_id"],
+            candidate_id=d["candidate_id"],
+            failure_reason=failure,
+        )
+        run_post(
+            specs,
+            name="post-attention",
+            object_id=row.id,
+            object_type="proposal",
+            payload=payload,
+        )
+    except Exception:  # noqa: BLE001  # best effort
+        return
 
 
 def scan_failing_payload(
@@ -327,7 +386,7 @@ def fire_scan_failing(
     """``post-attention`` for a scan that keeps failing (3 consecutive failures, once per streak).
 
     Best effort: nothing it does or fails to do changes the scan's result. The caller holds no
-    lease. TODO(#40): ``async`` hooks and the payload contract tests.
+    lease.
     """
     try:
         specs = configured(cfg, "post-attention")

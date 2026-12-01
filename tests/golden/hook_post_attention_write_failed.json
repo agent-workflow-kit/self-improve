@@ -1,0 +1,19 @@
+{
+  "details": {
+    "candidate_id": "c1",
+    "failure_reason": "write_failed",
+    "retro_id": "ra-abcdefgh"
+  },
+  "event_id": "ev-aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "hook": "post-attention",
+  "labels": [
+    "retro=ra-abcdefgh",
+    "candidate=c1"
+  ],
+  "object_id": "sp-aaaaaaaa",
+  "object_type": "proposal",
+  "reads_third_party": false,
+  "reason": "draft_failed",
+  "tainted": false,
+  "tool": "self-improve"
+}
