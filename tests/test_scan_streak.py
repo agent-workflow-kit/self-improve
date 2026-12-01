@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 from self_improve import gateway, hooks, leases, proposals, recovery, scanstate, sigexit, store
-from self_improve.commands import cmd_propose
+from self_improve.commands import cmd_propose, cmd_scan
 from self_improve.errors import CliError
 
 from . import schemacheck
@@ -254,25 +254,54 @@ def test_a_lost_scan_lease_changes_nothing(
     assert lease_ids() == ["scan"]  # the new holder keeps its row
 
 
+def two_candidates(
+    fake: FakeScript, model: Model, clock: Clock, monkeypatch: pytest.MonkeyPatch, *, first: str
+) -> None:
+    """Two candidates: the first run (``first`` mode) uses 22 minutes, the second one times out
+    with only the time left (a later candidate in the same call, cut by scan's own deadline)."""
+    set_candidates(fake, candidate("c1", "alpha"), candidate("c2", "alpha"))
+    seen: list[str] = []
+
+    def step(prepared: Any) -> None:
+        seen.append(prepared.row.data["candidate_id"])
+        if len(seen) == 1:
+            clock.now += 22 * 60
+            model.mode = first
+        else:
+            model.mode = "timeout"
+        model(prepared)
+
+    monkeypatch.setattr(cmd_propose, "model_step", step)
+
+
+def deadline_timeouts(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The ``deadline_timeouts`` of each call's report, as the streak settle sees it."""
+    seen: list[int] = []
+    real = cmd_scan._settle
+
+    def spy(inv: Any, db: Any, lease: Any, report: Any) -> Any:
+        seen.append(report.deadline_timeouts)
+        return real(inv, db, lease, report)
+
+    monkeypatch.setattr(cmd_scan, "_settle", spy)
+    return seen
+
+
 def test_deadline_caused_timeouts_are_neutral(
     drive: Driver,
     model: Model,
+    fake: FakeScript,
     work: Path,
     fake_shell: Path,
     clock: Clock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     setup(work)
-    with store.open_store() as db, db.write() as tx:
-        tx.execute(
-            "INSERT INTO scan_state (id, consecutive_failures, first_failure_at, last_failure_at)"
-            " VALUES (1, 2, '2026-01-01T00:00:00.000000Z', '2026-01-02T00:00:00.000000Z')"
-        )
-    _hook(monkeypatch, lambda tick: setattr(clock, "now", clock.now + 22 * 60))
-    model.mode = "timeout"  # the run got 8 minutes: scan's own deadline ended it
-    code, doc, _ = drive.call()
-    assert code == 0 and counts(doc) == expect(retros=1, drafted=1, failed=1)
-    assert state()[:3] == (2, "2026-01-01T00:00:00.000000Z", "2026-01-02T00:00:00.000000Z")
+    two_candidates(fake, model, clock, monkeypatch, first="ok")
+    seen = deadline_timeouts(monkeypatch)
+    code, doc, _ = run(drive.capsys)
+    assert code == 0 and counts(doc) == expect(retros=1, drafted=2, failed=1)
+    assert seen == [1]  # the second run got 8 minutes: scan's own deadline ended it
 
 
 def test_a_timeout_of_a_full_length_run_counts(
@@ -597,17 +626,35 @@ def test_a_first_run_timeout_counts_when_draft_timeout_reaches_the_deadline(
 def test_a_long_draft_timeout_cut_by_the_remaining_deadline_is_neutral(
     drive: Driver,
     model: Model,
+    fake: FakeScript,
     work: Path,
     fake_shell: Path,
     clock: Clock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     setup(work, draft_timeout="45m")
-    preset(2)
-    _hook(monkeypatch, lambda tick: setattr(clock, "now", clock.now + 22 * 60))
+    two_candidates(fake, model, clock, monkeypatch, first="ok")
+    seen = deadline_timeouts(monkeypatch)
+    run(drive.capsys)
+    assert seen == [1]
+
+
+@pytest.mark.parametrize("timeout", ["45m", "30m"])
+def test_the_first_run_of_a_call_is_never_neutral_whatever_the_pre_run_overhead(
+    timeout: str,
+    drive: Driver,
+    model: Model,
+    work: Path,
+    fake_shell: Path,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    setup(work, draft_timeout=timeout)
+    _hook(monkeypatch, lambda tick: setattr(clock, "now", clock.now + 7))  # retro show, hooks
     model.mode = "timeout"
+    seen = deadline_timeouts(monkeypatch)
     drive.call()
-    assert streak() == 2
+    assert seen == [0] and streak() == 1
 
 
 def test_a_timeout_cut_by_less_than_a_second_still_counts(
@@ -628,18 +675,18 @@ def test_a_timeout_cut_by_less_than_a_second_still_counts(
 def test_a_max_turns_end_with_a_shortened_timeout_counts_as_a_failure(
     drive: Driver,
     model: Model,
+    fake: FakeScript,
     work: Path,
     fake_shell: Path,
     clock: Clock,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     setup(work)
-    preset(2)
-    _hook(monkeypatch, lambda tick: setattr(clock, "now", clock.now + 22 * 60))
-    model.mode = "timeout"
+    two_candidates(fake, model, clock, monkeypatch, first="ok")
     model.end_reason = "max_turns"  # outcome ``timeout`` also covers the turn limit
-    drive.call()
-    assert streak() == 3
+    seen = deadline_timeouts(monkeypatch)
+    run(drive.capsys)
+    assert seen == [0]
 
 
 def test_a_store_error_while_reporting_a_wedge_is_still_already_running(

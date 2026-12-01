@@ -19,8 +19,9 @@ The failure streak, the wedged-lease report and the ``scan_failing`` attention l
 run timeout was shortened to the time left was ended by scan's own deadline, not by a fault: it is
 counted in ``Report.deadline_timeouts`` and left out of the streak (neither a failure nor a
 success). "Shortened" means cut below what an uncut call could give, ``min(draft.timeout,
-DEADLINE_SECONDS)``, by more than ``SHORTENED_TOLERANCE``; a run that ended on the turn limit
-(``runs.end_reason`` ``max_turns``) is never neutral.
+DEADLINE_SECONDS)``, by more than ``SHORTENED_TOLERANCE``, and only when an earlier candidate of
+the same call already started a model run (the first run of a call is never neutral); a run that
+ended on the turn limit (``runs.end_reason`` ``max_turns``) is never neutral.
 """
 
 from __future__ import annotations
@@ -116,6 +117,11 @@ class Scan:
         self.stop = False
         self.shortened = False
         """Whether the last run timeout was cut to the time left (set by ``_run_timeout``)."""
+        self.asked = False
+        """Whether ``_run_timeout`` was asked for the candidate in hand (it is asked twice)."""
+        self.earlier_run = False
+        """Whether an earlier candidate of this call prepared a model run (the first never is
+        deadline-cut)."""
 
     # -- the lease ------------------------------------------------------------------------------
 
@@ -273,7 +279,12 @@ class Scan:
         if left < MIN_RUN_SECONDS:
             raise CliError("internal")
         full = float(self.cfg.get("draft.timeout"))
-        self.shortened = left < min(full, DEADLINE_SECONDS) - SHORTENED_TOLERANCE
+        # Only time spent on earlier model runs of this call is what the deadline cut: the
+        # overhead before the first run (retro show, launch checks, hooks) never makes it neutral.
+        self.shortened = self.earlier_run and (
+            left < min(full, DEADLINE_SECONDS) - SHORTENED_TOLERANCE
+        )
+        self.asked = True
         return min(full, left)
 
     # -- the loop -------------------------------------------------------------------------------
@@ -400,6 +411,8 @@ class Scan:
         report = self.report
         try:
             self.shortened = False
+            self.earlier_run = self.earlier_run or self.asked
+            self.asked = False
             out = cmd_propose.run_candidate(call, cid)
         except cmd_propose.ScanFiltered:
             report.filtered += 1
