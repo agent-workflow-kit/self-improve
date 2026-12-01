@@ -141,6 +141,37 @@ def wrap(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
     return guarded
 
 
+EXTRA_NAMES = ("notice-route",)
+"""The only names ``allow_extra`` accepts: the sibling that a ``live`` test runs for real. Never
+``crontab``, a shell, ``claude`` or anything that writes outside its own isolated files."""
+
+
+def allow_extra(monkeypatch: pytest.MonkeyPatch, path: str) -> str:
+    """Let the exec guard pass exactly one more real binary, for the one test that holds
+    ``monkeypatch`` (the override is undone at that test's teardown, so no other test sees it).
+
+    ``path`` must be an absolute path to a file whose base name, and whose resolved target's base
+    name, are in ``EXTRA_NAMES`` (a link called ``notice-route`` to any other program is refused);
+    the guard still refuses every other binary, and ``crontab`` stays refused whatever the name.
+    Returns the resolved path that is now allowed."""
+    real = os.path.realpath(path)
+    if (
+        not os.path.isabs(path)
+        or os.path.basename(path) not in EXTRA_NAMES
+        or os.path.basename(real) not in EXTRA_NAMES
+    ):
+        raise RealExecRefused(f"allow_extra: {path!r} (resolving to {real!r}) is not {EXTRA_NAMES}")
+    if os.path.basename(real) == "crontab" or not os.path.isfile(real):
+        raise RealExecRefused(f"allow_extra: {real!r} is not a plain program file")
+    original = allowed_paths
+
+    def widened() -> set[str]:
+        return {*original(), real}
+
+    monkeypatch.setattr(sys.modules[__name__], "allowed_paths", widened)
+    return real
+
+
 def install(monkeypatch: pytest.MonkeyPatch) -> None:
     real_popen = subprocess.Popen
 

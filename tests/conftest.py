@@ -9,9 +9,13 @@ import pytest
 
 from self_improve import gateway
 
-from . import execguard, homeguard
+from . import execguard, homeguard, liveworld
 from .fakes import CONFIG_ENV, FakeScript
 from .golden import Golden
+
+REAL_ENVIRON = dict(os.environ)
+"""Captured at import, before the per-test scrub of ``CLAUDE*`` and ``SELF_IMPROVE*`` names: the
+live modules read their opt-in and login variables from here."""
 
 REAL_HOME = gateway._password_home()
 """The real home, captured before any test runs."""
@@ -78,6 +82,13 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
 @pytest.fixture(autouse=True)
 def refuse_real_exec(monkeypatch: pytest.MonkeyPatch) -> None:
     execguard.install(monkeypatch)
+
+
+@pytest.fixture(scope="session")
+def world(tmp_path_factory: pytest.TempPathFactory) -> Iterator[liveworld.World]:
+    """The one private root, ledger, report and cleanup of a billed live run (``make live``).
+    Only the ``live`` modules ask for it; it skips or refuses before anything is billed."""
+    yield from liveworld.build(tmp_path_factory, REAL_ENVIRON, REAL_HOME)
 
 
 @pytest.fixture

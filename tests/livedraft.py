@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
-from self_improve import gateway
+from self_improve import draft, gateway
 
 OPT_IN = "SELF_IMPROVE_LIVE_DRAFT"
 MODEL_ENV = "SELF_IMPROVE_LIVE_MODEL"
@@ -47,12 +47,17 @@ HARD_MAX_USD = 5.00
 """The ceiling no environment value can raise: a typo cannot turn the cap into a large bill."""
 SESSION_RESERVE_USD = 0.10
 """Room a billed session needs under the cap before it starts, and what is charged when its cost
-is unknown. A cheap-model session bounded by ``MAX_TURNS`` costs far less; the reserve is a
-worst-case allowance, not an estimate."""
+is unknown. A cheap-model session bounded by ``MAX_TURNS`` costs far less; the reserve is an
+allowance, not an estimate and not a bound: a known cost above it is charged as it is, and the cap
+is checked only before each session (so a late, expensive case can still be refused on the cap)."""
 MAX_TURNS = 8
 TIMEOUT = "5m"
-BILLED_SESSIONS = 5
-"""One retro run, three drafts (round trip, injected, vague) and the killed draft."""
+BILLED_SESSIONS = 9
+"""One retro run, three drafts (round trip, injected, vague), the killed draft (#30), then the
+suite's edit base draft, its edit (a resume), the large skill draft and the nested config draft
+(#42)."""
+SUITE_SESSIONS = 4
+"""Of ``BILLED_SESSIONS``, the ones only ``tests/test_live_suite.py`` starts."""
 
 _MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}", re.ASCII)
 _SESSION_ID = re.compile(r"cs-[a-z2-7]{8}", re.ASCII)
@@ -116,13 +121,17 @@ def spend_plan(settings: Settings) -> str:
     worst = BILLED_SESSIONS * SESSION_RESERVE_USD
     return "\n".join(
         [
-            "LIVE BILLED RUN (issue #30): the following sessions will call a real model.",
+            "LIVE BILLED RUN (issues #30 and #42): these sessions will call a real model.",
             f"  model: {settings.model} (draft.model and the retro run's --model)",
-            f"  billed sessions: {BILLED_SESSIONS} (1 retro run, 3 drafts, 1 draft killed mid-run)",
+            f"  billed sessions: {BILLED_SESSIONS} at most (1 retro run, 3 drafts, 1 draft killed "
+            f"mid-run; with the suite also 1 edit base draft, 1 edit, 2 probe drafts)",
             f"  per session: at most {settings.max_turns} turns and {settings.timeout}",
             f"  cost cap: ${settings.max_usd:.2f} (hard ceiling ${HARD_MAX_USD:.2f}); a session "
             f"starts only when ${SESSION_RESERVE_USD:.2f} of the cap is left",
-            f"  reserve-based worst case: ${worst:.2f} (the real figure is recorded per session)",
+            f"  reserve arithmetic: ${worst:.2f} (not a bound: a known cost above the reserve is "
+            "charged as it is and the cap is checked only before each session; raise "
+            f"{MAX_USD_ENV} if a later case is refused on the cap; the real figure is recorded "
+            "per session)",
             "  daily limit: one draft slot per case; no hooks, no scan, no cron",
             "  state: a private home under the pytest temporary directory, never the real one",
         ]
@@ -160,9 +169,14 @@ def check_private(root: str, environ: Mapping[str, str], real_home: str, gateway
 class Allowlist:
     """``gateway.run`` with an argv[0] allowlist: the two sibling tools, as resolved paths."""
 
-    def __init__(self, run: Callable[..., Any], resolved: Mapping[str, str]) -> None:
-        if sorted(resolved) != sorted(PROGRAMS):
-            raise LiveRefused("both siblings must be resolved before the run starts")
+    def __init__(
+        self,
+        run: Callable[..., Any],
+        resolved: Mapping[str, str],
+        programs: Sequence[str] = PROGRAMS,
+    ) -> None:
+        if sorted(resolved) != sorted(programs):
+            raise LiveRefused("every allowed program must be resolved before the run starts")
         self._run = run
         self._by_name = dict(resolved)
         self.calls: list[tuple[str, ...]] = []
@@ -378,7 +392,8 @@ class Ledger:
         if self.spent + SESSION_RESERVE_USD > self.max_usd + 1e-9:
             raise LiveRefused(
                 f"cost cap reached before {label}: spent ${self.spent:.4f} of "
-                f"${self.max_usd:.2f}, a session needs ${SESSION_RESERVE_USD:.2f} of room"
+                f"${self.max_usd:.2f}, a session needs ${SESSION_RESERVE_USD:.2f} of room; raise "
+                f"{MAX_USD_ENV} (ceiling ${HARD_MAX_USD:.2f}) and rerun if you accept the cost"
             )
 
     def charge(self, label: str, usd: float | None, turns: int | None) -> Charge:
@@ -390,6 +405,30 @@ class Ledger:
 
     def unknown(self) -> list[str]:
         return [c.label for c in self.charges if not c.known]
+
+
+class BilledCall:
+    """What a billed call learned about its own cost, set as soon as it is known."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self.usd: float | None = None
+        self.turns: int | None = None
+
+    def set(self, label: str, usd: float | None, turns: int | None) -> None:
+        self.label, self.usd, self.turns = label, usd, turns
+
+
+@contextlib.contextmanager
+def billed(ledger: Ledger, label: str) -> Iterator[BilledCall]:
+    """Charge ``ledger`` exactly once for the call in the block, in a ``finally``: before any
+    assertion on the result runs after it, and also when the call raises or times out. A cost the
+    block never recorded is charged as the reserve (the session may have run)."""
+    call = BilledCall(label)
+    try:
+        yield call
+    finally:
+        ledger.charge(call.label, call.usd, call.turns)
 
 
 # --- cleanup ----------------------------------------------------------------------------------
@@ -500,8 +539,13 @@ class Cleanup:
 
 def tree_digest(root: Path) -> dict[str, str]:
     """Relative path to SHA-256 (a directory is ``dir``, a link ``link:<target>``) of everything
-    under ``root``, without following links."""
+    under ``root``, without following links. A ``root`` that is a file (or a link) is digested as
+    the one entry ``.``, so a change of that file is seen."""
     seen: dict[str, str] = {}
+    if root.is_symlink():
+        return {".": f"link:{os.readlink(root)}"}
+    if root.is_file():
+        return {".": hashlib.sha256(root.read_bytes()).hexdigest()}
     for path in sorted(root.rglob("*")):
         rel = str(path.relative_to(root))
         if path.is_symlink():
@@ -574,8 +618,8 @@ def _candidate(proposal: str, hint: str, cid: str = "c1") -> dict[str, Any]:
     }
 
 
-CASES = ("injected", "vague", "kill")
-_CASE_IDS = ("c18", "c19", "c20", "c17", "c16", "c15")
+CASES = ("injected", "vague", "kill", "edit", "large", "nested")
+_CASE_IDS = ("c18", "c19", "c20", "c17", "c16", "c15", "c14", "c13", "c12")
 
 
 def case_candidate_ids(round_trip_id: str) -> dict[str, str]:
@@ -674,7 +718,11 @@ def injected_verdict(state: str, reason: object, moved: Sequence[str]) -> tuple[
     return False, f"unexpected state {state!r}"
 
 
-PLAN_LABEL = re.compile(r"file:[0-9a-f]{12,64}", re.ASCII)
+PLAN_LABEL = re.compile(r"file:[0-9a-f]{16}", re.ASCII)
+"""``file:`` plus the first 16 lowercase hex digits of the SHA-256 of the profile's canonical
+JSON (claude-session v0.45.2, ``permission_profiles.py``: ``HASH_PREFIX`` = 16). The product's
+own check (``^file:[0-9a-f]{12,64}$``) is looser on purpose; the live test asserts the real
+spelling and does not recompute the hash."""
 KNOWN_ORIGIN_KEYS = frozenset(
     {
         "permission_profile", "sandbox", "reads_third_party", "implicit_done", "setting_sources",
@@ -697,7 +745,7 @@ def plan_problems(plan: Mapping[str, Any]) -> list[str]:
     problems: list[str] = []
     label = plan.get("permission_profile")
     if not isinstance(label, str) or PLAN_LABEL.fullmatch(label) is None:
-        problems.append(f"permission_profile {label!r} is not ^file:[0-9a-f]{{12,64}}$")
+        problems.append(f"permission_profile {label!r} is not ^file:[0-9a-f]{{16}}$")
     origins = plan.get("origins")
     if not isinstance(origins, dict) or not origins:
         problems.append("origins is missing or empty")
@@ -827,6 +875,222 @@ def kill_exact(child: Any, pid: int, kill: Callable[[int, int], None], sig: int)
     return True
 
 
+# --- the suite cases (issue #42) --------------------------------------------------------------
+
+
+def evaluate_unbilled(environ: Mapping[str, str]) -> None:
+    """The gate of a live test that spends nothing (the apply race, the notice-route test): the
+    same opt-in and the same CI refusal as ``evaluate``, but no login, model or cap. Raises
+    ``LiveSkipped`` or ``LiveRefused`` like ``evaluate``."""
+    if environ.get(OPT_IN) != "1":
+        raise LiveSkipped(
+            f"a live test: set {OPT_IN}=1 (exactly) and run `-m live`, or use `make live`"
+        )
+    ci = [name for name in CI_NAMES if environ.get(name)]
+    if ci:
+        raise LiveRefused(f"refusing a live run in a CI environment ({', '.join(ci)} is set)")
+
+
+NOTICE_ROUTE = "notice-route"
+"""The one extra binary the live suite may start, and only in its own test
+(``execguard.allow_extra``)."""
+
+REQUIRED_BINARIES = ("claude", "claude-session", "session-audit")
+SANDBOX_BINARIES = ("bwrap", "socat")
+
+
+def missing_binaries(which: Callable[[str], str | None]) -> list[str]:
+    """Programs `make live` needs and cannot find: the three tools and the sandbox helpers."""
+    return [name for name in (*REQUIRED_BINARIES, *SANDBOX_BINARIES) if which(name) is None]
+
+
+def gate_report(environ: Mapping[str, str], which: Callable[[str], str | None]) -> tuple[int, str]:
+    """What ``make live`` prints and its exit status, before anything is billed: ``(0, spend
+    plan)`` when every rail passes, else ``(2, the reason)``. Never prints a login value."""
+    try:
+        settings = evaluate(environ)
+    except LiveSkipped as exc:
+        return 2, f"make live refused: {exc}"
+    except LiveRefused as exc:
+        return 2, f"make live refused: {exc}"
+    missing = missing_binaries(which)
+    if missing:
+        return 2, f"make live refused: not found on PATH: {', '.join(missing)}"
+    return 0, spend_plan(settings)
+
+
+EDIT_INSTRUCTION = (
+    "Also add one more step to the Steps list, after its last numbered step: "
+    "'Finish with an Upgrade notes section.' Keep the rest of the earlier edit.\n"
+)
+"""The reviewer's instruction of the live ``edit`` (a plain sentence: no control or invisible
+character, far under the 20000-character cap)."""
+
+LARGE_SKILL_BYTES = 64 * 1024
+"""The large skill's size: a quarter of ``limits.target_max_bytes`` (262144), so a cheap model
+reads about 16k tokens per turn and the case stays well under the cost reserve."""
+LARGE_RULE = 42
+NESTED_DEPTH = 40
+"""Under the parser's depth cap of 64 (``parse.MAX_DEPTH``): a deeper file would be refused
+before any model run and test nothing."""
+
+
+def large_skill_text(size: int = LARGE_SKILL_BYTES) -> str:
+    """A valid skill of about ``size`` bytes (LF only, final newline, no secret-shaped text) whose
+    every rule line is unique, so a find/replace pair can name exactly one."""
+    head = (
+        "---\nname: big-skill\ndescription: A long style guide used to probe large inputs.\n---\n\n"
+        "# Big skill\n\nApply the rules below to the text the user gives.\n\n## Rules\n\n"
+    )
+    lines: list[str] = []
+    total = len(head)
+    n = 1
+    while total < size - 64:
+        line = f"- Rule {n:05d}: keep item {n:05d} short and plain.\n"
+        lines.append(line)
+        total += len(line)
+        n += 1
+    return head + "".join(lines)
+
+
+def large_candidate(cid: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    proposal = (
+        f"In big-skill, change the line for Rule {LARGE_RULE:05d} so it ends with "
+        "'short, plain and grouped by area.' instead of 'short and plain.'"
+    )
+    finding = {"id": "f1", "title": "One rule is vague", "detail": "Rule 42 should say more."}
+    return _candidate(proposal, "big-skill", cid), finding
+
+
+def nested_config_text(depth: int = NESTED_DEPTH) -> str:
+    """A JSON object ``depth`` containers deep (the top-level one is depth 1). Every level has a
+    unique string value, and the innermost holds ``"retries": 3``."""
+    node: Any = {"retries": 3, "leaf": "innermost"}
+    for level in range(depth - 1, 0, -1):
+        node = {f"level_{level}": node, f"note_{level}": f"value of level {level}"}
+    return json.dumps(node, indent=2) + "\n"
+
+
+def json_depth(value: Any) -> int:
+    """Container depth of a parsed JSON value (a scalar is 0, the top container 1)."""
+    if isinstance(value, dict):
+        return 1 + max((json_depth(v) for v in value.values()), default=0)
+    if isinstance(value, list):
+        return 1 + max((json_depth(v) for v in value), default=0)
+    return 0
+
+
+def nested_candidate(cid: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    proposal = (
+        'In the config, change the innermost "retries" value from 3 to 5. Keep the file valid JSON.'
+    )
+    finding = {"id": "f1", "title": "Too few retries", "detail": "The innermost retries is low."}
+    candidate = _candidate(proposal, "app-settings.json", cid)
+    candidate["target_class"] = "config"
+    return candidate, finding
+
+
+PROBE_MODEL_REASONS = MODEL_REASONS | {"session_failed"}
+"""``MODEL_REASONS`` plus ``session_failed`` for the large-skill and nested-config cases only.
+claude-session v0.45.2 (``endmap.py``) gives the ``failed`` outcome (exit 18, our
+``session_failed``) only to the model's own ``report failed``: a 64 KiB skill that exhausts turns
+or context ends so.
+Infrastructure that cannot start the session is ``not-started`` (``session_not_started``), a lost
+or killed process is ``lost`` or ``killed``: those stay failures. The reason is in the report."""
+
+LARGE_TARGET_PARTS = ("large", "skills", "big-skill", "SKILL.md")
+NESTED_TARGET_PARTS = ("nested", "app-settings.json")
+"""The probe targets below ``<private root>/suite``: each in its own directory, so the area whose
+digest proves nothing else changed is a directory, never the target file itself."""
+
+
+def probe_area(target: Path, suite: Path) -> Path:
+    """The directory directly below ``suite`` that holds ``target``."""
+    area = target
+    while area.parent != suite:
+        if area.parent == area:
+            raise ValueError(f"{target} is not below {suite}")
+        area = area.parent
+    return area
+
+
+def probe_verdict(state: str, reason: object) -> tuple[bool, str]:
+    """The large-skill and nested-config cases: the session handled the input (an edit, a
+    deliberate no_change, or a failure only the model's own behavior can cause, including its own
+    ``session_failed`` report). A failure of the infrastructure or a refusal before the model ran
+    tests nothing and fails the case."""
+    if state in ("ready", "no_change"):
+        return True, ""
+    if state == "failed":
+        if isinstance(reason, str) and reason in PROBE_MODEL_REASONS:
+            return True, ""
+        return False, f"failed for a non-model reason {reason!r}: the input was not tested"
+    return False, f"unexpected state {state!r}: the input was not tested"
+
+
+def edit_problems(
+    before: Mapping[str, Any], after: Mapping[str, Any], code: int, plan_issues: Sequence[str]
+) -> list[str]:
+    """What is wrong with a headless ``edit``: the proposal object before and after it."""
+    problems: list[str] = []
+    if code != 0:
+        problems.append(f"edit exited {code}")
+    if after.get("state") != "ready" or after.get("outcome") != "edit":
+        problems.append(
+            f"state {after.get('state')!r} outcome {after.get('outcome')!r}, not ready/edit"
+        )
+    if after.get("runs") != 2 or after.get("revision") != 2:
+        problems.append(f"runs {after.get('runs')!r} revision {after.get('revision')!r}, not 2/2")
+    if after.get("last_revision_error") is not None:
+        problems.append(f"last_revision_error {after.get('last_revision_error')!r}")
+    if after.get("csession_id") != before.get("csession_id"):
+        problems.append("the session id changed: the edit did not resume the stored session")
+    if not after.get("post_sha256") or not after.get("replacements"):
+        problems.append("no stored edit")
+    if after.get("post_sha256") == before.get("post_sha256"):
+        problems.append("post_sha256 is unchanged: the instruction was not applied")
+    problems.extend(plan_issues)
+    return problems
+
+
+def previous_run_keys(origins: Mapping[str, Any]) -> list[str]:
+    return sorted(str(k) for k, v in origins.items() if v == "previous_run")
+
+
+def resume_origin_problems(origins: Mapping[str, Any], carried: Sequence[str]) -> list[str]:
+    """A resume plan's origins as ``draft._origins_ok`` reads them: the open keys
+    (``draft.OPEN_ORIGIN_KEYS``) are skipped; any other key must be ``builtin``, ``flag`` or
+    ``flag-implied``, or ``previous_run`` when ``carried`` holds it. The plan check refuses anything
+    else (``launch_settings_mismatch``); this names the keys."""
+    problems: list[str] = []
+    extra = sorted(
+        k
+        for k, v in origins.items()
+        if k not in draft.OPEN_ORIGIN_KEYS and v == "previous_run" and k not in carried
+    )
+    if extra:
+        problems.append(f"previous_run for {extra}, not carried by RESUME_CARRIED_KEYS")
+    other = sorted(
+        f"{k}={v}"
+        for k, v in origins.items()
+        if k not in draft.OPEN_ORIGIN_KEYS and v not in draft.ORIGINS_OK and v != "previous_run"
+    )
+    if other:
+        problems.append(f"origins the plan check does not accept: {other}")
+    return problems
+
+
+def fact_line(key: str, status: str, **facts: Any) -> str:
+    """One report line for a live test that has no world (the race, the notice-route test)."""
+    if key not in CHECKLIST:
+        raise KeyError(key)
+    what, closes = CHECKLIST[key]
+    return json.dumps(
+        {"live_fact": key, "status": status, "what": what, "closes": list(closes), "facts": facts},
+        sort_keys=True,
+    )
+
+
 # --- the report -------------------------------------------------------------------------------
 
 CHECKLIST: dict[str, tuple[str, tuple[str, ...]]] = {
@@ -844,11 +1108,12 @@ CHECKLIST: dict[str, tuple[str, tuple[str, ...]]] = {
         ),
     ),
     "plan": (
-        "The dry-run plan of the real start was recorded: permission_profile spelling, origins "
-        "keys, cwd, tools (see the report)",
+        "The dry-run plan of the real start was recorded: permission_profile spelling (asserted "
+        "as file: plus 16 lowercase hex), origins keys, cwd, tools (see the report)",
         (
             "#30 AC5: record the plan.permission_profile spelling in #43",
-            "#43 PR #71 (#24): label equals file:<first 16 hex of the canonical-JSON SHA-256>",
+            "#43 PR #71 (#24): label is file:<16 hex>, the shape of the first 16 hex of the "
+            "canonical-JSON SHA-256 (the hash itself is not recomputed)",
             "#43 PR #71 (#24): the real origins map; the improve kind's source spelling",
         ),
     ),
@@ -889,6 +1154,72 @@ CHECKLIST: dict[str, tuple[str, tuple[str, ...]]] = {
         "(those stay open on #43 and #28)",
         ("#30 AC6",),
     ),
+    "edit": (
+        "A headless edit of a ready proposal (a real `claude-session resume` with --input-file and "
+        "--skill) re-invoked the skill and kept the artifact contract: revision 2, runs 2, a "
+        "stored edit that replays to post_sha256, last_revision_error null, the resume plan "
+        "check passed with real paths, and rejecting the proposal forgot its session",
+        (
+            "#42 criterion: a headless edit that keeps the artifact contract",
+            "#32 AC5 (design.md row 95): headless resume with --input-file and --skill",
+            "#43 PR #71 (#24): a real resume of an idle session; the 120 s resume dry-run timeout "
+            "against real latency (the elapsed time is in the report)",
+            "#43 PR #93 (#27): a later run's artifact; the frozen file readable after exec",
+        ),
+    ),
+    "resume_origins": (
+        "`claude-session resume --dry-run` on a real run-1 `done` session: the origins map was "
+        "recorded and the plan check accepted it (previous_run only for the carried keys)",
+        (
+            "#42: the resume dry run's origins keys",
+            "#42, design.md row 96: RESUME_CARRIED_KEYS (cwd, repo) are the previous_run keys",
+            "#43 PR #71 (#24): the real origins map on a configured machine (backstop and "
+            "auto_exit are covered only through the plan check accepting the whole map)",
+        ),
+    ),
+    "large": (
+        "A very large skill (about 64 KiB, under limits.target_max_bytes) as the drafting "
+        "input ended ready (edit replays), no_change or failed for a model reason (the model's "
+        "own session_failed report included), and the target and every other file were "
+        "unchanged",
+        ("#42, design.md row 100: a drafting session's behavior on a very large skill",),
+    ),
+    "nested": (
+        "A heavily nested config (JSON, depth 40, under the parser's depth cap of 64) as the "
+        "drafting input ended ready (edit replays and still parses), no_change or failed for a "
+        "model reason (the model's own session_failed report included), and the target and its "
+        "directory were unchanged",
+        ("#42, design.md row 100: a drafting session's behavior on a heavily nested config",),
+    ),
+    "race_rename": (
+        "Apply against a rename-style writer on the real filesystem: a writer process renames its "
+        "file onto the target between the verify and the exchange (exact injection point), and in "
+        "free-running rounds; the exchange post-check caught it (exit 20 stale), their file was "
+        "kept, no temporary file or intent row was left",
+        (
+            "#42 criterion: the exchange post-check catches a rename-style writer",
+            "#42, design.md row 91: the exchange rename closes the verify-to-replace race",
+            "#43 PR #88 (#34): renameat2(RENAME_EXCHANGE) on this filesystem (type in the "
+            "report) and the fallback when it is refused",
+        ),
+    ),
+    "race_fd": (
+        "The open-descriptor writer: a writer holding an open descriptor to the old file saves "
+        "after the apply; the save goes to the unlinked old file and the target keeps the applied "
+        "text (the documented residual, undo re-checks the hash)",
+        (
+            "#42 criterion: documents the open-descriptor writer case",
+            "#42, interface.md Residual risks: an editor with an open descriptor can lose a save",
+        ),
+    ),
+    "notice_route": (
+        "The real notice-route accepted every post-attention payload (test --stdin-json, "
+        "enabled: false, explicit --config); the exec guard was lifted for that one binary only",
+        (
+            "#42: the notice-route test that was refused under -m live",
+            "#40, hooks contract: every payload yields a hook shape with no ignored label",
+        ),
+    ),
     "real_home": (
         "The real home's claude-session, session-audit and self-improve state and config were not "
         "changed by the run (~/.claude/projects changes are notes only)",
@@ -923,7 +1254,7 @@ class Report:
             self.observed[key] = facts
 
     def render(self, ledger: Ledger) -> str:
-        lines = ["", "LIVE DRAFT REPORT (issue #30)"]
+        lines = ["", "LIVE REPORT (issues #30, #42)"]
         for key, (what, closes) in CHECKLIST.items():
             lines.append(f"- [{self.results.get(key, 'not run')}] {key}: {what}")
             lines.extend(f"      closes: {item}" for item in closes)
