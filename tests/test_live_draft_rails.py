@@ -959,7 +959,12 @@ def test_the_live_snapshot_watches_the_sibling_state_and_config(tmp_path: Path) 
     (tmp_path / ".local/state/self-improve/z.db").write_text("x")
     changes = homeguard.diff(before, homeguard.snapshot(str(tmp_path), homeguard.LIVE_WATCHED))
     fatal, notes = ld.split_home_changes(changes)
-    assert len(fatal) == 1 and "self-improve/z.db" in fatal[0]
+    # The parent directory entry may also be reported as changed, depending on mtime ticks.
+    assert any(c.startswith("added ") and c.endswith("self-improve/z.db") for c in fatal)
+    assert all("/self-improve" in c for c in fatal)
+    assert not any(
+        "claude-session" in c or "session-audit" in c or ".claude/projects" in c for c in fatal
+    )
     assert any("session-audit/x.db" in c for c in notes)
     assert any("claude-session/y.db" in c for c in notes)
     assert any("p.jsonl" in c for c in notes)
