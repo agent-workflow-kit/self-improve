@@ -100,6 +100,8 @@ From architecture §20 and the seed: *what is audited, when, output, how improve
 | A drafting session's behavior on a very large skill or a heavily nested config | not verified | cap by size; first live suite checks |
 | Retro candidate quality on real transcripts | not verified | live checklist issue |
 
+The drafting round trip has a billed, human-run live test; its procedure, cost bound and checklist are in [live-draft.md](live-draft.md). Rows stay "not verified" until the run is recorded.
+
 ## Modules (planned)
 
 | Module | Responsibility |
