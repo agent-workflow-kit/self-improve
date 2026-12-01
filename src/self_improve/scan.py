@@ -43,6 +43,7 @@ from . import (
     resolve,
     retro,
     session,
+    sigexit,
     store,
 )
 from .commands import cmd_propose
@@ -115,6 +116,7 @@ class Scan:
         self.complete_now: set[str] = set()
         self.lost = False
         self.stop = False
+        self.signal: sigexit.SignalExit | None = None
         self.shortened = False
         """Whether the last run timeout was cut to the time left (set by ``_run_timeout``)."""
         self.asked = False
@@ -140,6 +142,12 @@ class Scan:
     def tick(self) -> None:
         if not self.renew():
             raise session.LeaseLost
+
+    def note_signal(self, stop: sigexit.SignalExit) -> None:
+        """A signal the ``post-attention`` hook swallowed: the candidate keeps its stored result,
+        then ``run`` re-raises it before the next candidate starts."""
+        self.signal = self.signal or stop
+        self.stop = True
 
     def _fenced(self, tx: Any) -> bool:
         """Inside a write transaction: whether the scan lease row is still ours."""
@@ -366,6 +374,7 @@ class Scan:
                 retro_cap=int(self.cfg.get("scan.max_per_retro")),
             ),
             tick=self.tick,
+            on_signal=self.note_signal,
         )
         call = cmd_propose.Call(
             args=argparse.Namespace(again=False, model=None),
@@ -400,6 +409,8 @@ class Scan:
                 return True
             call.budget = cmd_propose.parse.ParseBudget()  # one per candidate, as ``propose`` does
             deferred = self._one(call, cid)
+            if self.signal is not None:
+                raise self.signal
             if not self.renew():
                 return True
             if deferred or self.stop:

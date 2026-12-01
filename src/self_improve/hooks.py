@@ -13,10 +13,8 @@ firing of the other hooks belong to later issues:
 
 * ``pre-accept`` and ``post-accept`` (issue #36) live in ``accepthooks.py`` (payloads and the
   call sites in ``apply.py``); ``run_post`` below is their best-effort runner;
-* TODO(#40): every other payload builder, ``post-attention`` for proposals
-  (``fire_post_attention`` is only the hook-point the draft flow calls), ``async`` post hooks and
-  the ``notice-route`` contract tests. ``scan_failing`` (issue #38) is built here
-  (``fire_scan_failing``).
+* ``post-attention`` (issue #40) is built here: ``fire_post_attention`` for a proposal that
+  entered ``ready`` or ``failed`` and ``fire_scan_failing`` (issue #38) for a scan streak.
 
 Verdict of a pre hook: exit 0 continues, exit 13 escalates, any other exit status, a timeout, a
 death by signal or a shell that cannot start vetoes (fail closed). Hooks run in order; the first
@@ -31,12 +29,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from . import config, gateway, leases, parse, secrets
+from . import config, gateway, idgrammar, leases, parse, secrets
 from .audit import DECISION_ID_RE, MAX_DECISION_IDS
+from .errors import STORED_FAILED_REASONS
 from .proposals import Proposal
 
 SHELL = "/bin/sh"
@@ -76,8 +77,79 @@ def new_event_id() -> str:
     return "ev-" + base64.b32encode(raw).decode("ascii").lower().rstrip("=")[:26]
 
 
+# --- row-derived fields: one validator for every payload and the env ---------------------------
+
+HOOK_PAYLOAD_INVALID = "hook_payload_invalid"
+MAX_LABELS = 64
+SCAN_RUN_ID_RE = re.compile(r"sr-[a-z2-7]{8}")
+HOOK_NAMES = frozenset({"pre-draft", "pre-accept", "post-accept", "post-attention"})
+
+
+class PayloadInvalid(ValueError):
+    """A stored value that must reach a hook (id, label) does not match its grammar."""
+
+
+@dataclass(frozen=True)
+class RowIds:
+    """The row-derived fields of a payload, every one checked against its grammar."""
+
+    proposal_id: str
+    labels: tuple[str, ...]
+    retro_id: str
+    candidate_id: str
+
+
+def _matches(pattern: re.Pattern[str], value: object) -> bool:
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
+
+
+def row_ids(row: Proposal) -> RowIds:
+    """The proposal id, ``retro_id``, ``candidate_id`` and ``labels`` of ``row``, or raise
+    ``PayloadInvalid``. Labels: a list (or its JSON text) of at most ``MAX_LABELS`` distinct
+    strings, each of the label grammar. Stored text never reaches a payload or the environment
+    unchecked."""
+    try:
+        d = row.data
+        raw = d["labels"]
+        labels = json.loads(raw) if isinstance(raw, str) else raw
+        retro_id, candidate_id = d["retro_id"], d["candidate_id"]
+    except (KeyError, TypeError, ValueError) as exc:
+        raise PayloadInvalid("unreadable row") from exc
+    if not _matches(idgrammar.PROPOSAL_ID_RE, row.id):
+        raise PayloadInvalid("proposal id")
+    if not _matches(idgrammar.RETRO_ID_RE, retro_id):
+        raise PayloadInvalid("retro id")
+    if not _matches(idgrammar.CANDIDATE_RE, candidate_id):
+        raise PayloadInvalid("candidate id")
+    if not isinstance(labels, list) or len(labels) > MAX_LABELS:
+        raise PayloadInvalid("labels")
+    if any(not _matches(idgrammar.LABEL_RE, label) for label in labels):
+        raise PayloadInvalid("label")
+    if len(set(labels)) != len(labels):
+        raise PayloadInvalid("duplicate label")
+    return RowIds(row.id, tuple(labels), retro_id, candidate_id)
+
+
+def checked_row(row: Proposal) -> RowIds | None:
+    """``row_ids`` that fails closed: ``None`` and the warning ``hook_payload_invalid`` on standard
+    error (the hook does not fire), never an exception."""
+    try:
+        return row_ids(row)
+    except Exception:  # noqa: BLE001  # any corrupt row: no hook, no crash
+        print(f"warning: {HOOK_PAYLOAD_INVALID}", file=sys.stderr)
+        return None
+
+
+def _check_env_args(name: str, object_id: str, object_type: str) -> None:
+    pattern = {"proposal": idgrammar.PROPOSAL_ID_RE, "scan": SCAN_RUN_ID_RE}.get(object_type)
+    if name not in HOOK_NAMES or pattern is None or not _matches(pattern, object_id):
+        raise PayloadInvalid("hook environment")
+
+
 def hook_env(name: str, object_id: str, object_type: str) -> dict[str, str]:
-    """The caller's environment without credential variables, plus the three ``SELF_IMPROVE_*``."""
+    """The caller's environment without credential variables, plus the three ``SELF_IMPROVE_*``.
+    ``PayloadInvalid`` unless ``name``, ``object_type`` and ``object_id`` are of their grammar."""
+    _check_env_args(name, object_id, object_type)
     env = {k: v for k, v in os.environ.items() if not secrets.is_masked_name(k)}
     env["SELF_IMPROVE_HOOK"] = name
     env["SELF_IMPROVE_ID"] = object_id
@@ -158,6 +230,11 @@ def run_pre(
     ``decision_ids`` collects the valid ones of every hook that ran, in order and without
     repeats, up to ``MAX_DECISION_IDS``.
     """
+    try:
+        _check_env_args(name, object_id, object_type)
+    except PayloadInvalid:  # fail closed: the hook does not run and the step is vetoed
+        print(f"warning: {HOOK_PAYLOAD_INVALID}", file=sys.stderr)
+        return HookResult("veto", "not_started")
     stdin = json.dumps(payload, ensure_ascii=True, sort_keys=True)
     ids: list[str] = []
     warnings: list[str] = []
@@ -182,17 +259,39 @@ def run_post(
     object_id: str,
     object_type: str,
     payload: Mapping[str, Any],
+    tick: Callable[[], None] | None = None,
 ) -> None:
     """Run the post hooks ``specs`` once each, in order, whatever any of them answers.
+
+    ``tick`` is for a caller that holds a lease while the hooks run (``scan``'s): it is called
+    about every ``leases.RENEW_SECONDS``; when it raises, the running hook's process group is
+    ended and no later hook runs.
 
     Best effort: an exit status, a timeout, a signal or a shell that cannot start changes nothing
     and ends nothing (a post hook cannot undo what is stored), and so does an unexpected
     ``Exception`` from the runner (the later hooks still run). No lease is held while a post hook
     runs, so there is no tick. A ``BaseException`` (a signal exit) propagates: the caller drops
-    it and the remaining hooks do not run. TODO(#40): ``async`` post hooks (they run in order
-    and are waited for here).
+    it and the remaining hooks do not run. ``async`` is accepted and, in 0.x, changes nothing:
+    every hook runs in order and is waited for (bounded by its own timeout), so no hook outlives
+    the call, holds a lease or races the stored result.
     """
+    try:
+        _check_env_args(name, object_id, object_type)
+    except PayloadInvalid:  # fail closed: nothing fires
+        print(f"warning: {HOOK_PAYLOAD_INVALID}", file=sys.stderr)
+        return
     stdin = json.dumps(payload, ensure_ascii=True, sort_keys=True)
+    lost = False
+
+    def beat() -> None:
+        nonlocal lost
+        try:
+            if tick is not None:
+                tick()
+        except BaseException:
+            lost = True
+            raise
+
     for spec in specs:
         try:
             _run_one(
@@ -201,9 +300,11 @@ def run_post(
                 object_id=object_id,
                 object_type=object_type,
                 stdin=stdin,
-                tick=None,
+                tick=None if tick is None else beat,
             )
         except Exception:  # noqa: BLE001  # best effort: nothing a hook does may fail the call
+            if lost:
+                return  # the caller's lease is gone: no later hook runs
             continue
 
 
@@ -257,12 +358,14 @@ def run_pre_draft(
     specs = configured(cfg, "pre-draft")
     if not specs:
         return HookResult("continue")
-    d = row.data
+    ids = checked_row(row)
+    if ids is None:  # fail closed: a corrupt row never reaches a hook and the step is vetoed
+        return HookResult("veto", "not_started")
     payload = pre_draft_payload(
-        proposal_id=row.id,
-        labels=json.loads(d["labels"]) if isinstance(d["labels"], str) else list(d["labels"]),
-        retro_id=d["retro_id"],
-        candidate_id=d["candidate_id"],
+        proposal_id=ids.proposal_id,
+        labels=ids.labels,
+        retro_id=ids.retro_id,
+        candidate_id=ids.candidate_id,
         revision=revision,
         target_class=candidate["target_class"],
         risk=candidate["risk"],
@@ -279,16 +382,84 @@ def run_pre_draft(
     )
 
 
-# --- post-attention (a hook-point only) -------------------------------------------------------
+# --- post-attention ---------------------------------------------------------------------------
+
+ATTENTION_STATES = {"ready": "proposal_ready", "failed": "draft_failed"}
+"""The states whose entry fires ``post-attention`` for a proposal, with their closed reason."""
 
 
-def fire_post_attention(cfg: config.Config, row: Proposal, reason: str) -> None:
-    """The hook-point of ``post-attention`` (a proposal entered ``ready`` or ``failed``).
+def post_attention_payload(
+    *,
+    proposal_id: str,
+    labels: Sequence[str],
+    reason: str,
+    retro_id: str,
+    candidate_id: str,
+    failure_reason: str | None,
+) -> dict[str, Any]:
+    """The ``post-attention`` payload of a proposal (``schemas/hooks/post-attention.json``).
+    Ids and closed words only: no retro, candidate, model, rationale or file text."""
+    return {
+        "tool": "self-improve",
+        "hook": "post-attention",
+        "object_type": "proposal",
+        "object_id": proposal_id,
+        "event_id": new_event_id(),
+        "labels": list(labels),
+        "reads_third_party": False,
+        "tainted": False,
+        "reason": reason,
+        "details": {
+            "retro_id": retro_id,
+            "candidate_id": candidate_id,
+            "failure_reason": failure_reason,
+        },
+    }
 
-    TODO(#40): build the payload and run the configured hooks (best effort, at most once, never
-    from recovery). Until then it does nothing, so callers can already mark the place.
+
+def fire_post_attention(
+    cfg: config.Config,
+    row: Proposal,
+    reason: str,
+    tick: Callable[[], None] | None = None,
+) -> None:
+    """``post-attention`` for a proposal that has just entered ``ready`` or ``failed``.
+
+    Best effort, once per call, never raises: a payload that cannot be built, a state or a stored
+    reason that does not match ``reason``, or any failure of a hook changes nothing stored. The
+    callers fire it only after a live state entry (never from recovery, never for a revision that
+    leaves the state as it was) and hold no proposal lease; ``scan`` holds its own and passes
+    ``tick`` to keep it alive while the hook runs. A corrupt row (``row_ids``) fires nothing and
+    warns ``hook_payload_invalid``.
     """
-    del cfg, row, reason
+    try:
+        specs = configured(cfg, "post-attention")
+        if not specs or ATTENTION_STATES.get(row.state) != reason:
+            return
+        failure = row.data["reason"] if reason == "draft_failed" else None
+        if reason == "draft_failed" and failure not in STORED_FAILED_REASONS:
+            return
+        ids = checked_row(row)
+        if ids is None:
+            return
+        payload = post_attention_payload(
+            proposal_id=ids.proposal_id,
+            labels=ids.labels,
+            reason=reason,
+            retro_id=ids.retro_id,
+            candidate_id=ids.candidate_id,
+            failure_reason=failure,
+        )
+        run_post(
+            specs,
+            name="post-attention",
+            object_id=row.id,
+            object_type="proposal",
+            payload=payload,
+            tick=tick,
+        )
+    except Exception:  # noqa: BLE001  # best effort
+        return
 
 
 def scan_failing_payload(
@@ -327,7 +498,7 @@ def fire_scan_failing(
     """``post-attention`` for a scan that keeps failing (3 consecutive failures, once per streak).
 
     Best effort: nothing it does or fails to do changes the scan's result. The caller holds no
-    lease. TODO(#40): ``async`` hooks and the payload contract tests.
+    lease.
     """
     try:
         specs = configured(cfg, "post-attention")

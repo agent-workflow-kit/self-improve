@@ -60,6 +60,7 @@ from . import (
     accepthooks,
     audit,
     gateway,
+    hooks,
     leases,
     log,
     proposals,
@@ -769,11 +770,26 @@ def _after_release(
     try:
         if c.derived.action == "accept" and after is not None and entered:
             sessioncleanup.forget_after_state_entry(c.db, after)  # prune retries a failure
-        if not signalled:
-            post_accept_hook(c, inv, result, post_sha256)
     except sigexit.SignalExit:
-        pass  # the remaining steps are skipped; the stored result is reported as usual
+        return  # the remaining steps are skipped; the stored result is reported as usual
+    except Exception:  # noqa: BLE001  (best effort: nothing here changes the stored result)
+        pass
+    if signalled:
+        return
+    # Separate phases: an error in the post-accept payload or hook must not skip the attention
+    # hook (``write_failed``); a signal ends both, and is never retried.
+    try:
+        post_accept_hook(c, inv, result, post_sha256)
+    except sigexit.SignalExit:
+        return
     except Exception:  # noqa: BLE001  (a payload that cannot be built changes nothing stored)
+        pass
+    try:
+        if c.derived.action == "accept" and after is not None and entered:
+            hooks.fire_post_attention(c.cfg, after, "draft_failed")  # only a ``failed`` row
+    except sigexit.SignalExit:
+        pass
+    except Exception:  # noqa: BLE001
         pass
 
 

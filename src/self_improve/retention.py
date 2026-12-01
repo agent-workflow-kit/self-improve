@@ -179,7 +179,8 @@ def run(
         report.warnings.extend(recovery.warnings)
         report.notes.extend(recovery.notes)
         report.expired = proposals.expire_open(db, open_seconds=windows.open, now=when)
-        # TODO(#40): fire the hooks of the expired rows.
+        # No hook: an expired row enters ``rejected``, which is not an attention state (only
+        # ``ready`` and ``failed`` fire ``post-attention``, issue #40).
         # Sessions first (also those of the rows just expired): a row is deleted only once its
         # session is forgotten, so a failed forget is retried by the next run, never lost.
         pending = _prune_sessions(db, lease, report)

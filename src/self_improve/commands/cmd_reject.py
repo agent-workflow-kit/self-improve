@@ -78,7 +78,7 @@ def run(inv: Invocation) -> int:
         # The draft session is forgotten after the row is committed (best effort, never blocks
         # the result; ``prune`` retries a failure).
         sessioncleanup.forget_after_state_entry(db, after)
-        # TODO(#40): the post-attention hook for the new state.
+        # No hook: ``rejected`` is not an attention state (only ``ready`` and ``failed``).
         if not retention.log_entered(after, inv.actor, inv.decision_ids):
             inv.note("warning: the log record could not be written")
     if inv.json:

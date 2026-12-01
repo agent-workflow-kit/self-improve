@@ -128,6 +128,9 @@
           "object_type": {
             "const": "proposal"
           },
+          "object_id": {
+            "$ref": "../defs.json#/$defs/proposal_id"
+          },
           "details": {
             "required": [
               "retro_id",

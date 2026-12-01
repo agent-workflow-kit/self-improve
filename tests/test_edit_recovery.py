@@ -675,8 +675,8 @@ def test_a_hook_configuration_that_recovery_ignores_fires_on_a_live_propose(
     fake_shell: Path,
 ) -> None:
     """Positive control of ``test_recovery_never_calls_a_hook_or_the_attention_command``: the same
-    configuration, on a path that does fire (``post-attention`` is only a hook-point until #40, so
-    ``pre-draft`` stands in), touches its own marker."""
+    configuration, on a path that does fire, touches both markers (``pre-draft`` and the
+    ``post-attention`` of the draft that became ``ready``)."""
     ran = work / "pre-draft-ran"
     write_config(
         Path(os.environ["HOME"]),
@@ -684,7 +684,7 @@ def test_a_hook_configuration_that_recovery_ignores_fires_on_a_live_propose(
         f'  pre-draft:\n    - cmd: "touch {ran}"\n',
     )
     ready(fake, spy, work, frozen, capsys)
-    assert ran.exists() and not (work / "hook-ran").exists()
+    assert ran.exists() and (work / "hook-ran").exists()
 
 
 def test_a_row_recorded_before_migration_five_is_runner_lost(

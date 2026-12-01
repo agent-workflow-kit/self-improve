@@ -789,7 +789,11 @@ def test_recovery_fires_no_hook_and_no_post_accept(
     """A crash between the outcome record and the state change; the real hooks are configured
     and must not run when the next command recovers the row."""
     ready(db, target)
-    config(pre_accept=[f"count {tmp_path}/pre"], post_accept=[f"count {tmp_path}/post"])
+    config(
+        pre_accept=[f"count {tmp_path}/pre"],
+        post_accept=[f"count {tmp_path}/post"],
+        post_attention=[f"count {tmp_path}/attn"],
+    )
 
     def die(*_a: Any, **_k: Any) -> Any:
         raise Crash
@@ -805,6 +809,7 @@ def test_recovery_fires_no_hook_and_no_post_accept(
     report = apply.recover(db, state_dir(db))
     assert len(report.recovered) == 1
     assert len(lines(tmp_path / "pre")) == 1 and lines(tmp_path / "post") == []
+    assert lines(tmp_path / "attn") == []
     assert row(db)["state"] == "applied"
 
 
@@ -941,3 +946,73 @@ def test_a_signal_already_in_flight_wins_over_a_second_one_and_skips_the_post_ho
     assert code == 130
     assert lines(tmp_path / "post") == []
     assert forgot == ([1] if action == "accept" else [])
+
+
+# --- post-attention after accept (issue #40) --------------------------------------------------
+
+
+def test_a_failed_write_fires_post_attention_draft_failed_once_after_the_release(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    config(
+        post_accept=[f"count {tmp_path}/accepted"],
+        post_attention=[f"stdin {tmp_path}/in; count {tmp_path}/n"],
+    )
+    monkeypatch.setattr(apply, "store_pre_image", lambda *_a: (_ for _ in ()).throw(OSError("x")))
+    held: list[int] = []
+    real = hooks._run_one
+
+    def spy(*a: Any, **k: Any) -> Any:
+        held.append(db.conn.execute("SELECT count(*) FROM leases").fetchone()[0])
+        return real(*a, **k)
+
+    monkeypatch.setattr(hooks, "_run_one", spy)
+    assert run_accept(capsys, target)[0] == 12
+    payload = json.loads((tmp_path / "in").read_text())
+    assert schemacheck.errors(payload, "hooks/post-attention.json") == []
+    assert payload["reason"] == "draft_failed" and payload["object_id"] == PID
+    assert payload["details"]["failure_reason"] == "write_failed"
+    assert len(lines(tmp_path / "n")) == 1 and len(lines(tmp_path / "accepted")) == 1
+    assert held == [0, 0]  # no lease held while either hook ran
+
+
+def test_an_invalid_edit_at_accept_fires_post_attention_with_its_reason(
+    capsys: pytest.CaptureFixture[str], db: store.Store, target: Path, tmp_path: Path
+) -> None:
+    ready(db, target, replacements=json.dumps([{"old": "not there", "new": "x"}]))
+    config(post_attention=[f"stdin {tmp_path}/in; count {tmp_path}/n"])
+    assert run_accept(capsys, target)[0] == 12
+    payload = json.loads((tmp_path / "in").read_text())
+    assert payload["reason"] == "draft_failed"
+    assert payload["details"]["failure_reason"] == "invalid_edit"
+    assert len(lines(tmp_path / "n")) == 1
+
+
+def test_an_applied_accept_fires_no_post_attention(
+    capsys: pytest.CaptureFixture[str], db: store.Store, target: Path, tmp_path: Path
+) -> None:
+    ready(db, target)
+    config(post_attention=[f"count {tmp_path}/n"])
+    assert run_accept(capsys, target)[0] == 0
+    assert row(db)["state"] == "applied" and lines(tmp_path / "n") == []
+
+
+def test_a_stale_accept_fires_no_post_attention(
+    capsys: pytest.CaptureFixture[str],
+    db: store.Store,
+    target: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ready(db, target)
+    config(post_attention=[f"count {tmp_path}/n"])
+    monkeypatch.setattr(
+        apply, "pre_accept_hook", lambda _c, _i: (target.write_text(PRE + "my edit\n"), ())[1]
+    )
+    assert run_accept(capsys, target)[0] == 20
+    assert row(db)["state"] == "stale" and lines(tmp_path / "n") == []

@@ -1,0 +1,16 @@
+{
+  "details": {
+    "consecutive_failures": 3,
+    "first_failed_at": "2026-11-30T10:00:00Z",
+    "last_failed_at": "2026-11-30T12:00:00Z"
+  },
+  "event_id": "ev-aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "hook": "post-attention",
+  "labels": [],
+  "object_id": "sr-abcdefgh",
+  "object_type": "scan",
+  "reads_third_party": false,
+  "reason": "scan_failing",
+  "tainted": false,
+  "tool": "self-improve"
+}

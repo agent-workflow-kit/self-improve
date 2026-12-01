@@ -34,6 +34,7 @@ from . import (
     confirm,
     edit,
     gateway,
+    hooks,
     hunks,
     leases,
     parse,
@@ -651,11 +652,11 @@ def _render(make: Callable[[], str]) -> str:
 
 def _record(
     db: store.Store, p: Proposal, failure: StepFailure, inv: Invocation, lease: leases.Lease | None
-) -> None:
+) -> Proposal | None:
     """Write the proposal's outcome of a failed step 4 to 6 (compare-and-set; lease-free before
     the lease is taken, fenced on its token at step 12) and log the state entered."""
     if failure.event is None:
-        return
+        return None
     with db.write() as tx:
         proposals.transition(
             tx,
@@ -670,6 +671,7 @@ def _record(
         inv.note("warning: the log record could not be written")
     if after is not None:  # a state that keeps no draft session (best effort; prune retries)
         sessioncleanup.forget_after_state_entry(db, after)
+    return after
 
 
 def _name_later(conn: sqlite3.Connection, p: Proposal, error: CliError) -> CliError:
@@ -697,18 +699,38 @@ def _name_later(conn: sqlite3.Connection, p: Proposal, error: CliError) -> CliEr
     return CliError("refused.target_changed", proposal_id=found[0])
 
 
+def _fire_attention(cfg: config.Config, after: Proposal) -> None:
+    """``post-attention`` for a row that ended ``failed``. A signal while the hook runs is
+    dropped here: the stored ``CliError`` is what is reported, not the signal's exit code."""
+    try:
+        hooks.fire_post_attention(cfg, after, "draft_failed")
+    except sigexit.SignalExit:
+        pass
+
+
 def _attempt(
     db: store.Store,
     p: Proposal,
     inv: Invocation,
     lease: leases.Lease | None,
     make: Callable[[], Derived],
+    cfg: config.Config,
+    deferred: list[Callable[[bool], None]] | None = None,
 ) -> Derived:
-    """Run steps 4 to 7 and write the proposal's outcome when one fails."""
+    """Run steps 4 to 7 and write the proposal's outcome when one fails. A proposal that ends
+    ``failed`` fires ``post-attention`` (issue #40) once the lease is released: at once when none
+    is held, else with the caller's deferred steps."""
     try:
         return make()
     except StepFailure as failure:
-        _record(db, p, failure, inv, lease)
+        after = _record(db, p, failure, inv, lease)
+        if after is not None and after.state == "failed":
+            if deferred is None:
+                _fire_attention(cfg, after)
+            else:
+                deferred.append(
+                    lambda signalled: None if signalled else _fire_attention(cfg, after)
+                )
         with db.read() as conn:
             named = _name_later(conn, p, failure.error)
         raise named from None
@@ -765,7 +787,9 @@ def run(inv: Invocation, action: str, execute: Executor) -> int:
             p = _load(conn, ref)
             check_free(inv, conn, p)
             _check_state(action, p)
-        derived = _attempt(db, p, inv, None, lambda: derive(action, p, cfg, ctx, state, budget))
+        derived = _attempt(
+            db, p, inv, None, lambda: derive(action, p, cfg, ctx, state, budget), cfg
+        )
         return _confirm_and_hand_off(inv, action, execute, db, state, p, cfg, budget, derived)
 
 
@@ -852,6 +876,8 @@ def _locked(
             inv,
             lease,
             lambda: derive(action, again, cfg, ctx, state, budget, expected=derived.identity),
+            cfg,
+            deferred,
         )
         if (
             second.plan_sha256 != derived.plan_sha256

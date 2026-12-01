@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -1213,7 +1214,9 @@ def test_the_attention_hook_fires_only_on_a_state_change_to_ready(
 ) -> None:
     fired: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        hooks, "fire_post_attention", lambda cfg, row, reason: fired.append((row.state, reason))
+        hooks,
+        "fire_post_attention",
+        lambda cfg, row, reason, tick=None: fired.append((row.state, reason)),
     )
     pid, _ = ready(fake, spy, work, frozen, capsys)
     fired.clear()
@@ -1226,6 +1229,75 @@ def test_the_attention_hook_fires_only_on_a_state_change_to_ready(
     writes_revision(fake, spy, frozen, run=4, replacements=[{"old": "Body.", "new": "Fuller."}])
     assert edit_cli(capsys, pid, instruction(work))[0] == 0
     assert fired == [("ready", "proposal_ready")]
+
+
+def _to_ready_by_edit(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> tuple[str, Callable[[], tuple[int, Any, str]]]:
+    """A proposal that an edit just moved to ``no_change``: the next edit enters ``ready``."""
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen, run=2, outcome="no_change", replacements=[], rationale="x")
+    assert edit_cli(capsys, pid, instruction(work))[0] == 0
+
+    def again() -> tuple[int, Any, str]:
+        writes_revision(fake, spy, frozen, run=3, replacements=[{"old": "Body.", "new": "Fuller."}])
+        return edit_cli(capsys, pid, instruction(work))
+
+    return pid, again
+
+
+def test_the_attention_hook_waits_for_a_confirmed_release_of_the_lease(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fired: list[str] = []
+    monkeypatch.setattr(
+        hooks, "fire_post_attention", lambda cfg, row, reason, tick=None: fired.append(reason)
+    )
+    _pid, again = _to_ready_by_edit(fake, spy, work, frozen, capsys)
+    fired.clear()
+    real = leases.release
+
+    def failing_release(db: Any, lease: Any) -> bool:
+        if sys._getframe(1).f_code.co_name == "_run_locked":
+            raise OSError("release failed")
+        return real(db, lease)
+
+    monkeypatch.setattr(leases, "release", failing_release)
+    code, doc, _ = again()
+    assert code == 0 and doc["state"] == "ready"
+    assert fired == []  # the lease may still be held: no hook, the row is stored
+
+
+def test_a_signal_in_the_attention_hook_keeps_the_stored_edit_result(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _pid, again = _to_ready_by_edit(fake, spy, work, frozen, capsys)
+
+    def signalled(*_a: Any, **_k: Any) -> Any:
+        raise sigexit.SignalExit(130)
+
+    monkeypatch.setattr(
+        hooks,
+        "configured",
+        lambda cfg, name: [{"cmd": "x", "timeout": 1.0}] if name == "post-attention" else [],
+    )
+    monkeypatch.setattr(hooks, "_run_one", signalled)
+    code, doc, _ = again()
+    assert code == 0 and doc["state"] == "ready"
 
 
 def test_a_revision_of_an_again_proposal_supersedes_the_older_rows(

@@ -247,7 +247,9 @@ def test_again_that_ends_failed_or_no_change_supersedes_nothing(
 def attention(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     fired: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        hooks, "fire_post_attention", lambda cfg, row, reason: fired.append((row.state, reason))
+        hooks,
+        "fire_post_attention",
+        lambda cfg, row, reason, tick=None: fired.append((row.state, reason)),
     )
     return fired
 

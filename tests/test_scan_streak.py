@@ -35,6 +35,13 @@ from .test_propose import (  # noqa: F401  (fixtures)
 from .test_scan import Clock, _hook, clock, counts, expect, lease_ids, run
 
 
+@pytest.fixture(autouse=True)
+def only_scan_attention(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests count the ``scan_failing`` hook runs; the per-proposal ``post-attention`` of the
+    drafts a scan makes (issue #40, ``tests/test_hook_payloads.py``) is out of their scope."""
+    monkeypatch.setattr(hooks, "fire_post_attention", lambda *_a, **_k: None)
+
+
 def setup(work: Path, hook: Path | None = None, draft_timeout: str | None = None) -> None:
     """Scan on, room for many calls in one test, optionally one ``post-attention`` hook and a
     ``draft.timeout``."""

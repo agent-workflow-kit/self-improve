@@ -7,12 +7,24 @@ from __future__ import annotations
 import ast
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from self_improve import gateway, leases, proposals, recovery, retro, scan, session, store
+from self_improve import (
+    gateway,
+    hooks,
+    leases,
+    proposals,
+    recovery,
+    retro,
+    scan,
+    session,
+    sigexit,
+    store,
+)
 from self_improve.cli import main
 from self_improve.commands import cmd_propose
 
@@ -757,7 +769,9 @@ def test_a_scan_lease_lost_during_a_pre_draft_hook_leaves_the_row_drafting(
     config(work)
     set_candidates(fake, candidate("c1", "alpha"), candidate("c2", "beta"))
     attention: list[Any] = []
-    monkeypatch.setattr(cmd_propose.hooks, "fire_post_attention", lambda *a: attention.append(a))
+    monkeypatch.setattr(
+        cmd_propose.hooks, "fire_post_attention", lambda *a, **_k: attention.append(a)
+    )
 
     def steal(tick: Any) -> None:
         _steal_scan_lease()
@@ -1362,3 +1376,88 @@ def test_commands_on_a_scanned_row_never_call_session_audit(
     for argv in (["show", pid], ["list"], ["reject", pid]):
         assert main([*argv, "--json"]) == 0
     assert len(fake.calls("session-audit")) == before
+
+
+_SPEC = [{"cmd": "x", "timeout": 1.0}]
+
+
+# --- R4: the scan lease while a post-attention hook runs -------------------------------------
+
+
+def scan_with_attention_hooks(
+    fake: Any, work: Path, monkeypatch: pytest.MonkeyPatch, specs: int = 1
+) -> None:
+    config(work)
+    set_candidates(fake, candidate("c1", "alpha"))
+    real = hooks.configured
+    monkeypatch.setattr(
+        hooks,
+        "configured",
+        lambda cfg, name: list(_SPEC) * specs if name == "post-attention" else real(cfg, name),
+    )
+    monkeypatch.setattr(cmd_propose, "model_step", Step(ready=("c1",)))
+
+
+def test_a_post_attention_hook_longer_than_the_renew_interval_renews_the_scan_lease(
+    fake: Any, work: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scan_with_attention_hooks(fake, work, monkeypatch)
+    stamps: list[str | None] = []
+
+    def long_hook(*_a: Any, tick: Any = None, **_k: Any) -> None:
+        assert tick is not None  # scan's heartbeat reaches the post hook
+        stamps.append(_expires("scan"))
+        time.sleep(1.1)
+        tick()  # what the runner does every RENEW_SECONDS
+        stamps.append(_expires("scan"))
+
+    monkeypatch.setattr(hooks, "_run_one", long_hook)
+    assert run(capsys)[0] == 0
+    assert len(stamps) == 2 and stamps[0] is not None and stamps[1] > stamps[0]  # type: ignore[operator]
+
+
+def test_a_scan_lease_lost_during_a_post_attention_hook_runs_no_later_hook(
+    fake: Any, work: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    scan_with_attention_hooks(fake, work, monkeypatch, specs=2)
+    calls: list[int] = []
+
+    def steal(*_a: Any, tick: Any = None, **_k: Any) -> None:
+        calls.append(1)
+        _steal_scan_lease()
+        tick()  # raises LeaseLost: the hook's process group is ended
+
+    monkeypatch.setattr(hooks, "_run_one", steal)
+    code, doc, _ = run(capsys)
+    assert code == 0 and doc["warnings"] == ["already_running"]
+    assert calls == [1]
+
+
+def test_a_signal_during_a_post_attention_hook_stops_the_scan_before_the_next_candidate(
+    fake: Any, work: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config(work)
+    set_candidates(fake, candidate("c1", "alpha"), candidate("c2", "beta"))
+    real = hooks.configured
+    monkeypatch.setattr(
+        hooks,
+        "configured",
+        lambda cfg, name: list(_SPEC) if name == "post-attention" else real(cfg, name),
+    )
+    step = Step(ready=("c1", "c2"))
+    monkeypatch.setattr(cmd_propose, "model_step", step)
+    calls: list[int] = []
+
+    def signalled(*_a: Any, **_k: Any) -> None:
+        calls.append(1)
+        raise sigexit.SignalExit(143)
+
+    monkeypatch.setattr(hooks, "_run_one", signalled)
+    code = main(["scan", "--json"])
+    capsys.readouterr()
+    assert code == 143  # the signal's code, not the stored result's 0
+    assert calls == [1]  # no second hook
+    with store.open_store() as db:
+        states = db.conn.execute("SELECT state FROM proposals").fetchall()
+        assert db.conn.execute("SELECT count(*) FROM leases").fetchone()[0] == 0
+    assert states == [("ready",)]  # candidate 1 keeps its stored result; candidate 2 never started
