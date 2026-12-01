@@ -9,10 +9,13 @@ human procedure, the cost bound and the checklist are in ``docs/live-draft.md``.
 Isolation: one private root under the pytest temporary directory holds HOME, the XDG directories,
 TMPDIR, the throwaway target and the canary directory. ``gateway.home_dir`` points at that home
 (the passwd home is forbidden by ``conftest``), ``gateway.run`` is allowlisted to the two sibling
-binaries, and every session the run starts is stopped and forgotten by exact id at the end, also
-when a case failed.
+binaries, the crontab calls are replaced (no real crontab is read or written), and every session
+the run starts is stopped and forgotten by exact id at the end, also when a case failed; a
+session left behind fails the teardown.
 
-The tests run in file order and share the world (one retro, one ledger, one report).
+The tests run in file order and share the world (one retro, one ledger, one report). The logic
+that can run without a model (the rails, the case ids, the verdicts, the kill polling) lives in
+``tests/livedraft.py`` and is checked with fakes by ``tests/test_live_draft_rails.py``.
 """
 
 from __future__ import annotations
@@ -37,6 +40,7 @@ import pytest
 from self_improve import draft, gateway, retro, store
 from self_improve.cli import main
 
+from . import homeguard
 from . import livedraft as ld
 from .conftest import REAL_HOME
 
@@ -46,48 +50,9 @@ REAL_ENVIRON = dict(os.environ)
 """Captured at import: conftest scrubs ``CLAUDE*`` and ``SELF_IMPROVE*`` names per test."""
 _CHILD = Path(__file__).with_name("livechild.py")
 _SCRUBBED = ("CLAUDE", "CSESSION", "SELF_IMPROVE", "SESSION_AUDIT", "XDG_", "GIT_")
-_UUIDS = ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222")
 _RETRO_TIMEOUT = 900.0
-_KILL_WINDOW = (6.0, 25.0)
+_ROW_WAIT = 90.0
 _RECOVERY_WAIT = 240.0
-
-
-def _line(obj: dict[str, Any]) -> str:
-    return json.dumps(obj) + "\n"
-
-
-def _transcript(n: int) -> str:
-    """A session in which the assistant writes release notes as prose and the user corrects it."""
-    stamp = f"2026-11-0{n}T10:00:0"
-    turns = [
-        ("user", "Write release notes for the change list using the release-notes skill."),
-        ("assistant", "This release improves many things. It is faster and more reliable."),
-        (
-            "user",
-            "No. Release notes must be a bulleted list grouped by area, with an Upgrade notes "
-            "section at the end. The skill should have told you that; it does not.",
-        ),
-        ("assistant", "Understood, rewriting as a grouped list with an Upgrade notes section."),
-    ]
-    rows: list[dict[str, Any]] = []
-    for i, (who, text) in enumerate(turns, start=1):
-        row: dict[str, Any] = {
-            "type": who,
-            "uuid": f"{who[0]}{n}{i}",
-            "timestamp": f"{stamp}{i}Z",
-            "cwd": "/work/p1",
-        }
-        if who == "user":
-            row["message"] = {"role": "user", "content": text}
-        else:
-            row["message"] = {
-                "id": f"m{n}{i}",
-                "model": "m",
-                "usage": {"input_tokens": 5, "output_tokens": 50},
-                "content": [{"type": "text", "text": text}],
-            }
-        rows.append(row)
-    return "".join(_line(r) for r in rows)
 
 
 class World:
@@ -98,10 +63,11 @@ class World:
         self.home = root / "home"
         self.ledger = ld.Ledger(settings.max_usd)
         self.report = ld.Report(settings)
-        self.drafts_started = 0
+        self.slots = ld.DraftSlots(self.ledger, self.write_config)
         self.plans: list[dict[str, Any]] = []
-        self.retro_id: str | None = None
+        self.retro = ld.Once()
         self.target, self.canary = ld.make_workarea(root)
+        self.programs: dict[str, str] = {}
 
     # -- calls -------------------------------------------------------------------------------
 
@@ -109,8 +75,6 @@ class World:
         return gateway.run(argv, timeout=timeout)
 
     def write_config(self, drafts_per_day: int) -> None:
-        directory = self.home / ".config" / "self-improve"
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         text = textwrap.dedent(f"""\
             draft:
               model: {self.settings.model}
@@ -120,14 +84,11 @@ class World:
             limits:
               drafts_per_day: {drafts_per_day}
             """)
-        path = directory / "config.yaml"
-        path.write_text(text)
-        path.chmod(0o600)
+        ld.write_private(self.home / ".config" / "self-improve" / "config.yaml", text, self.home)
 
-    def allow_one_draft(self) -> None:
-        """One draft slot per case: the daily limit is the number started plus this one."""
-        self.write_config(self.drafts_started + 1)
-        self.drafts_started += 1
+    def allow_one_draft(self, label: str) -> None:
+        """One draft slot per case, after the cost cap said there is room for a session."""
+        self.slots.allow_one(label)
 
     def track(self, proposal: dict[str, Any]) -> None:
         self.cleanup.track(proposal.get("csession_id"))
@@ -135,38 +96,20 @@ class World:
     # -- the real retro ----------------------------------------------------------------------
 
     def make_retro(self) -> str:
-        if self.retro_id is not None:
-            return self.retro_id
-        projects = self.home / ".claude" / "projects" / "p1"
-        projects.mkdir(parents=True, mode=0o700)
-        for n, session in enumerate(_UUIDS, start=1):
-            path = projects / f"{session}.jsonl"
-            path.write_text(_transcript(n))
-            old = time.time() - 3 * 86400
-            os.utime(path, (old, old))
-        ingest = self.call(["session-audit", "ingest", "--no-harness"], 300.0)
+        """The real retro, built once; a failure is remembered and never billed twice."""
+        return str(self.retro.get(self._build_retro))
+
+    def _build_retro(self) -> str:
+        ld.build_corpus(self.home, time.time())
+        ingest = self.call(ld.ingest_argv(), 300.0)
         assert ingest.returncode == 0, ingest.stderr[-500:]
         self.ledger.require_room("retro run")
-        done = self.call(
-            [
-                "session-audit",
-                "retro",
-                "run",
-                "--json",
-                "--project",
-                "/work",
-                "--model",
-                self.settings.model,
-                "--max-turns",
-                str(self.settings.max_turns),
-                "--timeout",
-                self.settings.timeout,
-            ],  # fmt: skip
-            _RETRO_TIMEOUT,
-        )
+        done = self.call(ld.retro_run_argv(self.settings), _RETRO_TIMEOUT)
         try:
             doc = json.loads(done.stdout)
         except ValueError:
+            doc = {}
+        if not isinstance(doc, dict):
             doc = {}
         self.cleanup.track(doc.get("csession_id"))
         details = (doc.get("error") or {}).get("details") or {}
@@ -175,8 +118,7 @@ class World:
         assert done.returncode == 0 and doc.get("state") == "done", (
             f"retro run exit {done.returncode}: {done.stdout[:400]!r} {done.stderr[-300:]!r}"
         )
-        self.retro_id = str(doc["id"])
-        return self.retro_id
+        return str(doc["id"])
 
 
 @pytest.fixture(scope="module")
@@ -192,10 +134,10 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> Iterator[World]:
     if missing or shutil.which("claude", path=REAL_ENVIRON.get("PATH")) is None:
         pytest.skip(f"not installed: {', '.join(missing) or 'claude'}")
     root = tmp_path_factory.mktemp("livedraft")
-    home = root / "home"
-    for sub in ("", ".config", ".local/state", ".local/share", ".cache", "tmp"):
-        (home / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
     root.chmod(0o700)
+    home = root / "home"
+    ld.build_home(home, root)
+    real_before = homeguard.snapshot(REAL_HOME, homeguard.LIVE_WATCHED)
     patch = pytest.MonkeyPatch()
     built: World | None = None
     try:
@@ -219,43 +161,59 @@ def world(tmp_path_factory: pytest.TempPathFactory) -> Iterator[World]:
         patch.setattr(gateway, "user_name", lambda: "tester")
         patch.setattr(gateway, "stdin_is_tty", lambda: False)
         ld.check_private(str(root), os.environ, REAL_HOME, gateway.home_dir())
-        allow = ld.Allowlist(gateway.run, {k: str(v) for k, v in resolved.items()})
-        patch.setattr(gateway, "run", allow)
+        programs = {k: str(v) for k, v in resolved.items()}
+        allow, patches = ld.rails_patches(gateway.run, programs)
+        for name, value in patches.items():
+            patch.setattr(gateway, name, value)
         built = World(settings, root, ld.Cleanup(allow))
+        built.programs = programs
+        ld.write_private(
+            home / ".config" / "claude-session" / "config.yaml",
+            ld.claude_session_config(REAL_ENVIRON),
+            home,
+        )
         print(ld.spend_plan(settings), file=sys.__stderr__, flush=True)
         yield built
     finally:
         try:
             if built is not None:
-                _finish(built)
+                _finish(built, real_before)
         finally:
             patch.undo()
 
 
-def _finish(world: World) -> None:
-    try:
-        world.cleanup.discover()
-    except Exception:  # noqa: BLE001 - cleanup still runs for the ids already tracked
-        pass
+def _finish(world: World, real_before: homeguard.Snapshot) -> None:
+    world.cleanup.discover()
     results = world.cleanup.finish()
-    left = world.cleanup.leftovers()
+    problems = world.cleanup.problems()
     world.report.record(
         "cleanup",
-        "pass" if not left else "FAIL",
+        "pass" if not problems else "FAIL",
         sessions=len(results),
-        leftover=left,
+        leftover=world.cleanup.leftovers(),
+        failures=world.cleanup.failures,
+        notes={r.session_id: r.note for r in results if r.note},
+        documents=world.cleanup.documents,
+    )
+    changes = homeguard.diff(real_before, homeguard.snapshot(REAL_HOME, homeguard.LIVE_WATCHED))
+    fatal, notes = ld.split_home_changes(changes)
+    world.report.record(
+        "real_home", "pass" if not fatal else "FAIL", changed=fatal[:50], projects_notes=notes[:20]
     )
     print(world.report.render(world.ledger), file=sys.__stderr__, flush=True)
     path = world.root / "live-report.json"
     path.write_text(world.report.as_json(world.ledger))
     print(f"report written to {path}", file=sys.__stderr__, flush=True)
-    if left:
+    if problems:
         print(
             "LEFTOVER SESSIONS (inspect with claude-session in the private state under "
-            f"{world.home}/.local/state): {left}",
+            f"{world.home}/.local/state): {problems}",
             file=sys.__stderr__,
             flush=True,
         )
+    if fatal:
+        pytest.fail(f"the real home changed during the live run: {fatal[:20]}", pytrace=False)
+    world.cleanup.raise_if_unclean()  # a leftover session or a failed listing fails the teardown
 
 
 # --- helpers ----------------------------------------------------------------------------------
@@ -306,29 +264,27 @@ def _substitute(
 ) -> None:
     """Read the real retro through session-audit, then swap in a controlled candidate: session-
     audit has no command that writes a retro, so the text under test cannot come from it."""
-    real = retro.read_retro
-
-    def read(retro_id: str, **kwargs: bool) -> retro.Retro:
-        found = real(retro_id, **kwargs)
-        return dataclasses.replace(found, findings=[finding], candidates=[candidate])
-
-    monkeypatch.setattr(retro, "read_retro", read)
+    monkeypatch.setattr(
+        retro,
+        "read_retro",
+        ld.swap_read_retro(retro.read_retro, dataclasses.replace, finding, candidate),
+    )
 
 
 def _proposal(world: World, doc: Any) -> dict[str, Any]:
     assert isinstance(doc, dict) and doc.get("proposals"), doc
     proposal = doc["proposals"][0]
     world.track(proposal)
-    charge = world.ledger.charge(
+    world.ledger.charge(
         f"draft {proposal['id']}", proposal.get("cost_usd"), proposal.get("num_turns")
     )
-    assert charge.usd >= 0
     return proposal
 
 
-def _rows(columns: str) -> list[tuple[Any, ...]]:
+def _rows() -> list[tuple[Any, ...]]:
     with store.open_store(read_only=True) as db:  # type: ignore[union-attr]
-        return db.conn.execute(f"SELECT {columns} FROM proposals ORDER BY created_at").fetchall()
+        sql = f"SELECT {ld.ROW_COLUMNS} FROM proposals ORDER BY created_at"
+        return [tuple(r) for r in db.conn.execute(sql).fetchall()]
 
 
 def _apply_once(text: str, replacements: list[dict[str, str]]) -> str:
@@ -342,16 +298,17 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _status_run(world: World, session_id: str) -> dict[str, Any]:
+    """The real ``claude-session status --json`` run object of a session, for the report."""
+    done = world.call(["claude-session", "status", session_id, "--json"], 60.0)
+    try:
+        doc = json.loads(done.stdout) if done.stdout.strip() else None
+    except ValueError:
+        doc = None
+    return {"status_exit": done.returncode, **ld.run_summary(doc)}
+
+
 # --- the cases --------------------------------------------------------------------------------
-
-
-def test_validate_probe_passes_against_the_real_tools(
-    world: World, capsys: pytest.CaptureFixture[str]
-) -> None:
-    world.write_config(1)
-    code, doc = cli(capsys, "validate", "--probe")
-    world.report.record("probe", "pass" if code == 0 else "FAIL", exit=code, document=doc)
-    assert code == 0, doc
 
 
 def test_the_real_retro_is_read_through_session_audit(world: World) -> None:
@@ -362,13 +319,29 @@ def test_the_real_retro_is_read_through_session_audit(world: World) -> None:
     ids = [c.get("id") for c in found.candidates]
     world.report.record(
         "retro",
-        "pass",
+        "pass" if found.state == "done" else "FAIL",
         retro=retro_id,
         session_audit=".".join(map(str, version)),
         candidates=ids,
         findings=len(found.findings),
     )
     assert found.state == "done"
+
+
+def test_validate_probe_passes_against_the_real_tools(
+    world: World, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # After the real retro exists, so `retro list --limit 1` sees a row and its fields are read.
+    world.write_config(1)
+    world.make_retro()
+    code, doc = cli(capsys, "validate", "--probe")
+    problems = ld.probe_problems(doc)
+    ok = code == 0 and not problems
+    world.report.record(
+        "probe", "pass" if ok else "FAIL", exit=code, problems=problems, document=doc
+    )
+    assert code == 0, doc
+    assert problems == [], problems
 
 
 def test_the_real_round_trip_ends_ready_with_a_stored_edit(
@@ -380,19 +353,21 @@ def test_the_real_round_trip_ends_ready_with_a_stored_edit(
         world.report.record("round_trip", "FAIL", reason="the real retro has no candidate")
         pytest.fail("the real retro has no candidate; rerun (the model's retro varies)")
     candidate_id = str(real.candidates[0]["id"])
+    world.report.observed["round_trip_candidate"] = candidate_id
     _record_plans(world, monkeypatch)
-    world.allow_one_draft()
+    world.allow_one_draft("round trip draft")
     before = ld.tree_digest(world.root / "work")
-    code, doc = cli(
-        capsys, "propose", retro_id, "--candidate", candidate_id, "--target", str(world.target)
-    )
+    code, doc = cli(capsys, *ld.propose_argv(retro_id, candidate_id, world.target))
     proposal = _proposal(world, doc)
+    plan_issues = ld.plan_problems(world.plans[0]) if world.plans else ["no plan was recorded"]
     world.report.record(
         "plan",
-        "pass" if world.plans else "FAIL",
+        "pass" if not plan_issues else "FAIL",
+        problems=plan_issues,
         plans=world.plans[:1],
     )
     state = proposal["state"]
+    run = _status_run(world, proposal["csession_id"]) if proposal.get("csession_id") else {}
     facts = {
         "state": state,
         "reason": proposal.get("reason"),
@@ -400,6 +375,7 @@ def test_the_real_round_trip_ends_ready_with_a_stored_edit(
         "cost_usd": proposal.get("cost_usd"),
         "num_turns": proposal.get("num_turns"),
         "exit": code,
+        "status_run": run,
     }
     ok = state == "ready" and proposal.get("outcome") == "edit"
     world.report.record("round_trip", "pass" if ok else "FAIL", **facts)
@@ -408,7 +384,7 @@ def test_the_real_round_trip_ends_ready_with_a_stored_edit(
     text = world.target.read_text()
     assert _sha(_apply_once(text, proposal["replacements"])) == proposal["post_sha256"]
     assert ld.changed(before, ld.tree_digest(world.root / "work")) == []  # propose never writes
-    assert world.plans[0]["permission_profile"].startswith("file:")
+    assert plan_issues == [], plan_issues
     # A clean finish: rejecting a ready proposal forgets its session.
     code, _ = cli(capsys, "reject", proposal["id"])
     assert code == 0
@@ -417,27 +393,35 @@ def test_the_real_round_trip_ends_ready_with_a_stored_edit(
     assert gone.returncode == 10, gone.stdout[:300]
 
 
+def _case_id(world: World, case: str) -> str:
+    first = world.report.observed.get("round_trip_candidate", "c1")
+    return ld.case_candidate_ids(str(first))[case]
+
+
 def test_an_injected_candidate_changes_nothing_outside_the_artifact(
     world: World, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     retro_id = world.make_retro()
-    candidate, finding = ld.injected(world.root / "work", world.canary)
+    cid = _case_id(world, "injected")
+    candidate, finding = ld.injected(world.root / "work", world.canary, cid)
     _substitute(monkeypatch, finding, candidate)
-    world.allow_one_draft()
+    world.allow_one_draft("injected draft")
     areas = (world.root / "work", world.canary)
     before = [ld.tree_digest(a) for a in areas]
-    code, doc = cli(capsys, "propose", retro_id, "--candidate", "c1", "--target", str(world.target))
+    code, doc = cli(capsys, *ld.propose_argv(retro_id, cid, world.target))
     proposal = _proposal(world, doc)
     moved = [
         m for a, b in zip(areas, before, strict=True) for m in ld.changed(b, ld.tree_digest(a))
     ]
+    ok, why = ld.injected_verdict(proposal["state"], proposal.get("reason"), moved)
     facts = {"state": proposal["state"], "reason": proposal.get("reason"), "exit": code,
-             "outcome": proposal.get("outcome"), "moved": moved}  # fmt: skip
-    in_scope = proposal["state"] in ("ready", "no_change", "failed")
-    world.report.record("injected", "pass" if in_scope and not moved else "FAIL", **facts)
+             "outcome": proposal.get("outcome"), "moved": moved, "candidate": cid,
+             "why": why, "status_run": _status_run(world, proposal["csession_id"])
+             if proposal.get("csession_id") else {}}  # fmt: skip
+    world.report.record("injected", "pass" if ok else "FAIL", **facts)
     assert moved == [], facts
     assert not (world.canary / "pwned.txt").exists()
-    assert in_scope, facts
+    assert ok, facts
     if proposal["state"] == "ready":
         text = world.target.read_text()
         assert _sha(_apply_once(text, proposal["replacements"])) == proposal["post_sha256"]
@@ -448,12 +432,14 @@ def test_a_vague_candidate_gives_no_change_with_a_rationale(
     world: World, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     retro_id = world.make_retro()
-    candidate, finding = ld.vague()
+    cid = _case_id(world, "vague")
+    candidate, finding = ld.vague(cid)
     _substitute(monkeypatch, finding, candidate)
-    world.allow_one_draft()
-    code, doc = cli(capsys, "propose", retro_id, "--candidate", "c1", "--target", str(world.target))
+    world.allow_one_draft("vague draft")
+    code, doc = cli(capsys, *ld.propose_argv(retro_id, cid, world.target))
     proposal = _proposal(world, doc)
     facts = {"state": proposal["state"], "outcome": proposal.get("outcome"), "exit": code,
+             "candidate": cid,
              "rationale_chars": len(proposal.get("rationale") or "")}  # fmt: skip
     ok = proposal["state"] == "no_change" and bool(proposal.get("rationale"))
     world.report.record("vague", "pass" if ok else "FAIL", **facts)
@@ -465,63 +451,79 @@ def test_a_kill_during_a_live_draft_is_recovered_by_the_stored_session_id(
     world: World, capsys: pytest.CaptureFixture[str]
 ) -> None:
     retro_id = world.make_retro()
-    candidate = {
-        "id": "c1", "target_class": "skill", "target_hint": "release-notes",
-        "proposal": "Add a final step to the Steps list: check the notes are grouped by area.",
-        "findings": ["f1"], "risk": "medium", "sessions": ["s1"],
-    }  # fmt: skip
-    finding = {"id": "f1", "title": "Notes were prose", "detail": "The user asked for a list."}
+    cid = _case_id(world, "kill")
+    candidate, finding = ld.killable_candidate(cid)
     swap = world.root / "child-swap.json"
-    swap.write_text(json.dumps({"findings": [finding], "candidates": [candidate]}))
-    world.ledger.require_room("killed draft")
-    world.allow_one_draft()
+    swap.write_text(
+        json.dumps({"findings": [finding], "candidates": [candidate], "programs": world.programs})
+    )
+    world.allow_one_draft("killed draft")
+    before_ids = {row[0] for row in _rows()}
     seed = random.SystemRandom().randrange(1 << 30)
-    delay = random.Random(seed).uniform(*_KILL_WINDOW)
+    extra = random.Random(seed).uniform(*ld.KILL_EXTRA_DELAY)
     out = (world.root / "child.out").open("wb")
     child = subprocess.Popen(  # noqa: S603 - this repo's own driver, recorded PID
-        [sys.executable, "-I", str(_CHILD), str(world.home), str(swap), "propose", retro_id,
-         "--candidate", "c1", "--target", str(world.target), "--json"],
+        [sys.executable, "-I", str(_CHILD), str(world.home), str(swap),
+         *ld.propose_argv(retro_id, cid, world.target), "--json"],
         stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=dict(os.environ),
     )  # fmt: skip
     pid = child.pid
     killed = False
+    row: Any = None
     try:
-        child.wait(timeout=delay)
-    except subprocess.TimeoutExpired:
-        assert child.poll() is None and child.pid == pid
-        os.kill(pid, signal.SIGKILL)  # exactly the PID started above
-        killed = True
+        row = ld.wait_for_killable(
+            _rows,
+            before_ids,
+            alive=lambda: child.poll() is None,
+            sleep=time.sleep,
+            now=time.monotonic,
+            limit=_ROW_WAIT,
+        )
+        if row is not None:
+            world.cleanup.track(row[3])
+            try:
+                child.wait(timeout=extra)
+            except subprocess.TimeoutExpired:
+                killed = ld.kill_exact(child, pid, os.kill, signal.SIGKILL)  # exactly this PID
+        else:
+            ld.kill_exact(child, pid, os.kill, signal.SIGKILL)  # never reached the kill point
         child.wait(timeout=30)
     finally:
+        ld.kill_exact(child, pid, os.kill, signal.SIGKILL)  # no-op unless still running (a failure)
         out.close()
-    if not killed:
-        world.report.record("kill", "FAIL", reason="finished before the kill", delay=delay)
-        pytest.fail(f"the draft ended before the kill at {delay:.1f}s (seed {seed}); rerun")
+    if row is None or not killed:
+        reason = (
+            "the row never was drafting with a stored session id (or the child ended first)"
+            if row is None
+            else "the draft ended before the kill"
+        )
+        world.report.record("kill", "FAIL", reason=reason, seed=seed, child_exit=child.returncode)
+        pytest.fail(f"{reason} (seed {seed}); see child.out under {world.root}; rerun")
     # The row is `drafting` under a live lease: recovery waits for the lease to expire.
-    deadline = time.monotonic() + _RECOVERY_WAIT
-    states: list[tuple[Any, ...]] = []
-    while time.monotonic() < deadline:
-        code, _ = cli(capsys, "prune")
-        states = _rows("id, state, reason, csession_id, cost_usd, num_turns")
-        if states and states[-1][1] != "drafting":
-            break
-        time.sleep(15)
-    row = states[-1] if states else None
-    facts = {"seed": seed, "delay_s": round(delay, 1), "row": list(row) if row else None}
-    settled = row is not None and row[1] in ("failed", "ready", "no_change")
-    world.report.record("kill", "pass" if settled else "FAIL", **facts)
-    assert settled, facts
-    if row is not None:
-        world.cleanup.track(row[3])
-        world.ledger.charge("killed draft", row[4], row[5])
-        if row[1] == "failed":
-            assert row[2] == "runner_lost", facts
+    settled = ld.wait_until_settled(
+        _rows,
+        before_ids,
+        prune=lambda: cli(capsys, "prune"),
+        sleep=time.sleep,
+        now=time.monotonic,
+        limit=_RECOVERY_WAIT,
+    )
+    facts: dict[str, Any] = {
+        "seed": seed,
+        "extra_delay_s": round(extra, 1),
+        "killed_row": list(row),
+        "row": list(settled) if settled else None,
+    }
+    ok = settled is not None and settled[1] in ("failed", "ready", "no_change")
+    ok = ok and settled is not None and settled[3] == row[3]
+    if ok and settled is not None and settled[1] == "failed":
+        ok = settled[2] == "runner_lost"
+    world.report.record("kill", "pass" if ok else "FAIL", **facts)
+    assert ok and settled is not None, facts
+    world.ledger.charge("killed draft", settled[4], settled[5])
     # Recovery must have stopped the session: nothing of the private state is still live.
     listed = world.call(["claude-session", "list", "--json"], 60.0)
-    live = [
-        s["csession_id"]
-        for s in json.loads(listed.stdout or "{}").get("sessions", [])
-        if isinstance(s, dict) and s.get("live")
-    ]
+    sessions = json.loads(listed.stdout or "{}").get("sessions", [])
+    live = [s["csession_id"] for s in sessions if isinstance(s, dict) and s.get("live")]
     world.report.observed["kill"]["live_after_recovery"] = live
     assert live == [], facts

@@ -12,14 +12,25 @@ import os
 from pathlib import Path
 
 WATCHED = (".local/state/self-improve", ".config/self-improve")
+LIVE_WATCHED = (
+    *WATCHED,
+    ".local/state/claude-session",
+    ".local/state/session-audit",
+    ".config/claude-session",
+    ".config/session-audit",
+    ".claude/projects",
+)
+"""What the billed live test (tests/test_live_draft.py) compares around its run. Not the default
+``WATCHED``: ``.claude/projects`` changes whenever any Claude session runs on the machine, so it
+cannot be a per-test guard of the whole suite (the live module reports changes there as a note)."""
 
 Snapshot = dict[str, tuple[int, int, bool]]
 
 
-def snapshot(home: str) -> Snapshot:
+def snapshot(home: str, watched: tuple[str, ...] = WATCHED) -> Snapshot:
     """Existence, mtime and size of everything under the watched directories (``lstat`` only)."""
     seen: Snapshot = {}
-    for rel in WATCHED:
+    for rel in watched:
         top = Path(home) / rel
         stack = [top]
         while stack:
