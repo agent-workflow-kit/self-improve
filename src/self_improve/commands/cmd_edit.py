@@ -308,10 +308,11 @@ def _run_locked(
         after.state != row.state or after.data["revision"] != row.data["revision"]
     ):
         cmd_propose._log(hand, after, verdict.decision_ids)  # the lease is still held
+        released = False
         with contextlib.suppress(Exception):
-            leases.release(db, lease)  # then post-attention (the caller's release is a no-op)
-        if after.state == "ready" and row.state != "ready":
-            cmd_propose._attention(hand, after)
+            released = leases.release(db, lease)  # the caller's release is then a no-op
+        if released and after.state == "ready" and row.state != "ready":
+            cmd_propose._attention(hand, after)  # only once the release is confirmed
     if failure is not None:
         raise failure
     assert after is not None

@@ -699,6 +699,15 @@ def _name_later(conn: sqlite3.Connection, p: Proposal, error: CliError) -> CliEr
     return CliError("refused.target_changed", proposal_id=found[0])
 
 
+def _fire_attention(cfg: config.Config, after: Proposal) -> None:
+    """``post-attention`` for a row that ended ``failed``. A signal while the hook runs is
+    dropped here: the stored ``CliError`` is what is reported, not the signal's exit code."""
+    try:
+        hooks.fire_post_attention(cfg, after, "draft_failed")
+    except sigexit.SignalExit:
+        pass
+
+
 def _attempt(
     db: store.Store,
     p: Proposal,
@@ -717,12 +726,10 @@ def _attempt(
         after = _record(db, p, failure, inv, lease)
         if after is not None and after.state == "failed":
             if deferred is None:
-                hooks.fire_post_attention(cfg, after, "draft_failed")
+                _fire_attention(cfg, after)
             else:
                 deferred.append(
-                    lambda signalled: (
-                        None if signalled else hooks.fire_post_attention(cfg, after, "draft_failed")
-                    )
+                    lambda signalled: None if signalled else _fire_attention(cfg, after)
                 )
         with db.read() as conn:
             named = _name_later(conn, p, failure.error)

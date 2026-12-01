@@ -14,13 +14,11 @@ is looked at.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from . import hooks
 from .errors import CliError
-from .proposals import Proposal
 
 if TYPE_CHECKING:
     from .applyflow import ConfirmedPlan
@@ -80,11 +78,6 @@ def post_accept_payload(
     }
 
 
-def _labels(row: Proposal) -> list[str]:
-    raw = row.data["labels"]
-    return json.loads(raw) if isinstance(raw, str) else list(raw)
-
-
 def run_pre_accept(c: ConfirmedPlan, tick: Callable[[], None]) -> tuple[str, ...]:
     """Run ``hooks.pre-accept``; returns the hooks' ``decision_id`` values. Raises the veto
     (exit 11) or the hold (exit 13) as a ``CliError`` (``tick`` renews the lease)."""
@@ -92,9 +85,12 @@ def run_pre_accept(c: ConfirmedPlan, tick: Callable[[], None]) -> tuple[str, ...
     if not specs:
         return ()
     d = c.derived
+    ids = hooks.checked_row(d.proposal)
+    if ids is None:  # fail closed: a corrupt row never reaches a hook; the step is vetoed
+        raise CliError(VERDICT_ERRORS["veto"])
     payload = pre_accept_payload(
-        proposal_id=d.proposal.id,
-        labels=_labels(d.proposal),
+        proposal_id=ids.proposal_id,
+        labels=ids.labels,
         action=d.action,
         target_path=d.plan.path,
         tier=d.tier,
@@ -120,9 +116,12 @@ def run_post_accept(c: ConfirmedPlan, result: str, post_sha256: str | None) -> N
     if not specs:
         return
     d = c.derived
+    ids = hooks.checked_row(d.proposal)
+    if ids is None:  # fail closed: nothing fires
+        return
     payload = post_accept_payload(
-        proposal_id=d.proposal.id,
-        labels=_labels(d.proposal),
+        proposal_id=ids.proposal_id,
+        labels=ids.labels,
         action=d.action,
         result=result,
         pre_sha256=d.identity.sha256,

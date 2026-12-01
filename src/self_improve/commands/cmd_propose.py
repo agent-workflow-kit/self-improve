@@ -42,6 +42,7 @@ from .. import (
     retro,
     scratch,
     session,
+    sigexit,
     statedir,
     store,
     targets,
@@ -578,6 +579,7 @@ def _hand_off(
     """
     out = Outcome(row.data["candidate_id"], "draft", warnings=warnings)
     started = False
+    lost = False
     hook_ids: tuple[str, ...] = ()
     try:
         _log(hand, row)
@@ -597,8 +599,10 @@ def _hand_off(
             model_step(prepared)
     except session.LeaseLost:
         # A lost lease before the run (a hook heartbeat): the new holder settles the row, which
-        # stays ``drafting``; nothing is written here and no attention fires.
+        # stays ``drafting`` or is settled by that holder; nothing is written, logged or fired
+        # here (a recovery fire of a row another process settled would be a double fire).
         out.error = CliError("refused.already_running")
+        lost = True
     except CliError as exc:
         if started:
             out.error = exc
@@ -613,7 +617,7 @@ def _hand_off(
         raise
     with hand.db.read() as conn:
         out.row = proposals.get(conn, row.id)
-    if out.row is not None and out.row.state != "drafting":
+    if not lost and out.row is not None and out.row.state != "drafting":
         _log(hand, out.row, hook_ids)
         _attention(hand, out.row)
     return out
@@ -623,11 +627,13 @@ ATTENTION_REASONS = {"ready": "proposal_ready", "failed": "draft_failed"}
 
 
 def _attention(hand: Hand, row: proposals.Proposal) -> None:
-    """Step 14: ``post-attention`` for a row that entered ``ready`` or ``failed`` (best effort)."""
+    """Step 14: ``post-attention`` for a row that entered ``ready`` or ``failed`` (best effort).
+    ``hand.tick`` (``scan``'s lease renewal) runs while the hook does. A signal during the hook
+    is dropped: the stored result is what the command reports."""
     reason = ATTENTION_REASONS.get(row.state)
     if reason is not None:
-        with contextlib.suppress(Exception):
-            hooks.fire_post_attention(hand.cfg, row, reason)
+        with contextlib.suppress(Exception, sigexit.SignalExit):
+            hooks.fire_post_attention(hand.cfg, row, reason, hand.tick)
 
 
 def _fail_row(hand: Hand, row: proposals.Proposal, lease: leases.Lease, reason: str) -> None:

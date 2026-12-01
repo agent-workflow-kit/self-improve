@@ -9,6 +9,7 @@ documented rules, not of the router's code: refresh it by hand against a newer t
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any
 
@@ -54,6 +55,8 @@ def _check_numbers(value: Any) -> None:
             _check_numbers(v)
     elif isinstance(value, int) and not isinstance(value, bool) and not -INT64 <= value < INT64:
         raise Rejected("integer out of range")
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise Rejected("float overflow")  # ``1e999``: the router's ``_parse_float`` rejects it
 
 
 def check(text: str) -> dict[str, Any]:
@@ -75,10 +78,13 @@ def check(text: str) -> dict[str, Any]:
         raise Rejected("payload_unrecognized")
     if not HOOK_RE.fullmatch(hook) or not SOURCE_RE.fullmatch(tool):
         raise Rejected("/hook or /tool")
-    labels = doc.get("labels")
     ignored = 0
+    if "labels" not in doc:  # absent: nothing ignored
+        labels: Any = []
+    else:
+        labels = doc["labels"]
     if not isinstance(labels, list):
-        ignored = 1
+        ignored = 1  # present but not a list
     else:
         seen: set[str] = set()
         for item in labels[:MAX_LABELS_EXAMINED]:

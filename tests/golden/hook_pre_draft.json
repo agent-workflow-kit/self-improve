@@ -1,0 +1,20 @@
+{
+  "candidate_id": "c1",
+  "event_id": "ev-aaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "hook": "pre-draft",
+  "labels": [
+    "retro=ra-abcdefgh",
+    "candidate=c1"
+  ],
+  "model": null,
+  "object_id": "sp-aaaaaaaa",
+  "object_type": "proposal",
+  "reads_third_party": false,
+  "retro_id": "ra-abcdefgh",
+  "revision": 1,
+  "risk": "medium",
+  "tainted": false,
+  "target_class": "skill",
+  "tier": "ordinary",
+  "tool": "self-improve"
+}

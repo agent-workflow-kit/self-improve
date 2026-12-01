@@ -25,10 +25,12 @@ from .golden import Golden
 from .test_propose import (  # noqa: F401  (fixtures)
     RETRO,
     Step,
+    candidate,
     cli,
     fake,
     modes,
     rows,
+    set_candidates,
     skill,
     step,
     work,
@@ -84,6 +86,22 @@ def test_golden_payload_per_reason_validates_against_the_schema(
     golden.check_json(name, payload)
 
 
+def test_golden_pre_draft_payload_validates_against_the_schema(golden: Golden) -> None:
+    payload = hooks.pre_draft_payload(
+        proposal_id="sp-aaaaaaaa",
+        labels=LABELS,
+        retro_id=RETRO,
+        candidate_id="c1",
+        revision=1,
+        target_class="skill",
+        risk="medium",
+        tier="ordinary",
+        model=None,
+    )
+    assert schemacheck.errors(payload, "hooks/pre-draft.json") == []
+    golden.check_json("hook_pre_draft.json", payload)
+
+
 @pytest.mark.parametrize(("name", "make"), CASES, ids=[c[0] for c in CASES])
 def test_the_pinned_notice_route_rules_accept_every_post_attention_payload(
     name: str, make: Any
@@ -108,6 +126,20 @@ def test_the_pinned_rules_reject_what_the_router_rejects() -> None:
             noticeroute_rules.check(bad)
     ignored = json.loads(good) | {"labels": ["Bad Label", "k=v"]}
     assert noticeroute_rules.check(json.dumps(ignored))["labels_ignored"] == 1
+
+
+def test_the_pinned_rules_count_absent_labels_as_none_ignored_and_a_non_list_as_one() -> None:
+    base = {"tool": "self-improve", "hook": "post-attention"}
+    assert noticeroute_rules.check(json.dumps(base))["labels_ignored"] == 0
+    assert noticeroute_rules.check(json.dumps(base | {"labels": "x=y"}))["labels_ignored"] == 1
+    assert noticeroute_rules.check(json.dumps(base | {"labels": None}))["labels_ignored"] == 1
+
+
+@pytest.mark.parametrize("number", ["1e999", "-1e999"])
+def test_the_pinned_rules_reject_a_float_overflow(number: str) -> None:
+    text = '{"tool": "self-improve", "hook": "post-attention", "n": ' + number + "}"
+    with pytest.raises(noticeroute_rules.Rejected):
+        noticeroute_rules.check(text)
 
 
 def test_scan_failing_timestamps_are_text_for_where_only() -> None:
@@ -245,16 +277,30 @@ def test_no_text_of_the_row_reaches_any_payload(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The candidate's rationale, the replacement and the target's own text carry a marker."""
-    seen = tmp_path / "in.json"
-    hook_config(f"stdin {seen}")
+    """The candidate (its proposal text and hint), the stored rationale and the target's own text
+    carry a marker; the stdin of ``pre-draft`` and ``post-attention`` carries none of it."""
+    pre, post = tmp_path / "pre.json", tmp_path / "post.json"
+    write_config(
+        Path(os.environ["HOME"]),
+        f"hooks:\n  pre-draft:\n    - cmd: {json.dumps(f'stdin {pre}')}\n"
+        f"  post-attention:\n    - cmd: {json.dumps(f'stdin {post}')}\n",
+    )
+    set_candidates(fake, candidate("c1") | {"proposal": MARKER, "target_hint": MARKER})
+    inner = Step(ready=("c1",))
 
-    monkeypatch.setattr(cmd_propose, "model_step", Step(ready=("c1",)))
+    def marked(prepared: Any) -> None:
+        inner(prepared)
+        with prepared.db.write() as tx:
+            tx.execute("UPDATE proposals SET rationale = ?", (MARKER,))
+
+    monkeypatch.setattr(cmd_propose, "model_step", marked)
     code, doc = propose(capsys, work, text=f"# Demo\nBody.\n{MARKER}\n")
-    assert code == 0
-    text = seen.read_text()
-    for forbidden in (MARKER, "Better body.", "The body can say more.", "Body.", "skills/demo"):
-        assert forbidden not in text
+    assert code == 0 and doc["proposals"][0]["state"] == "ready"
+    for seen in (pre, post):
+        text = seen.read_text()
+        assert text
+        for forbidden in (MARKER, "Better body.", "The body can say more.", "Body.", "skills/demo"):
+            assert forbidden not in text
 
 
 def test_the_dropin_hooks_append_to_the_user_list_and_both_run_in_order(
@@ -466,28 +512,34 @@ def test_a_hostile_proposal_row_puts_no_text_into_any_attention_payload(
 @pytest.mark.live
 def test_the_real_notice_route_accepts_every_payload(tmp_path: Path) -> None:
     """Needs the real ``notice-route`` on PATH; pipes each payload through
-    ``notice-route test --stdin-json`` in a private home and asserts a hook shape with no ignored
-    label. Never part of ``make verify``."""
+    ``notice-route test --stdin-json --config <tmp>/config.yaml`` and asserts a hook shape with no
+    ignored label. The config (``enabled: false``) is passed explicitly: notice-route reads its
+    home from the passwd database, so ``HOME`` and ``XDG_*`` isolate nothing. Never part of
+    ``make verify``."""
     binary = shutil.which("notice-route")
     if binary is None:
         pytest.skip("notice-route is not installed")
     from self_improve import gateway
 
-    home = tmp_path / "home"
-    home.mkdir(mode=0o700)
-    env = {
-        "HOME": str(home),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "XDG_STATE_HOME": str(home / ".state"),
-        "PATH": os.environ["PATH"],
-    }
+    config = tmp_path / "config.yaml"
+    config.write_text("enabled: false\n")
+    config.chmod(0o600)
     for hook, payload in every_payload():
         done = gateway.run(
-            [binary, "test", "--stdin-json", "--json", "--exit-zero-on-noop"],
+            [
+                binary,
+                "test",
+                "--stdin-json",
+                "--json",
+                "--exit-zero-on-noop",
+                "--config",
+                str(config),
+            ],
             timeout=30,
             stdin=json.dumps(payload),
-            env=env,
+            env={"PATH": os.environ["PATH"]},
         )
         assert done.returncode == 0, hook
         doc = json.loads(done.stdout)
+        assert doc["source"] == "self-improve" and doc["hook"] == hook
         assert doc["shape"] == "hook" and doc["labels_ignored"] == 0
