@@ -36,8 +36,9 @@ Refusals and skips, all before anything is billed:
   is refused. No real crontab is read or written, and `validate --probe` passes on the stand-in.
 - After the run the real `~/.local/state` and `~/.config` directories of `self-improve`,
   `claude-session` and `session-audit` are compared with their state before it. A change fails the
-  teardown. Changes under `~/.claude/projects` are only noted: any Claude session on the machine
-  writes there.
+  teardown only for `self-improve`. Changes under `~/.claude/projects` and in the real
+  `claude-session` and `session-audit` directories are only noted in the report: other real work
+  on the machine writes there during the run.
 
 The run prints what it will spend first, and the report with the per-session cost at the end (also
 written to `live-report.json` under the pytest temporary directory).
@@ -73,7 +74,7 @@ The daily limit is one draft slot per case: before each case the config is rewri
 |---|---|---|
 | `test_the_real_retro_is_read_through_session_audit` | `retro` | #30 scope; #43 (#3, #18): `retro show` and `retro list --key` documents, `--version` format |
 | `test_validate_probe_passes_against_the_real_tools` | `probe` | #30 criterion 4; #43 (#41): `start --dry-run` creates claude-session state, placeholder files from the private TMPDIR are accepted, `retro list --limit 1` row fields (the probe runs after the real retro exists, and the test fails unless `retro_list` saw a row and `launch_plan` passed) |
-| `test_the_real_round_trip_ends_ready_with_a_stored_edit` | `round_trip`, `plan` | #30 criteria 1 and 5; #43 (#26): `sandbox_active` on a real host (the real `claude-session status` run object is in the report); (#27): the frozen artifact name, size and sha256; (#25): staged inputs and the plan check with real paths; (#23): the model's report with literal absolute paths and `--artifact`; (#24): `plan.permission_profile` spelling (asserted against `^file:[0-9a-f]{12,64}$`), the origins map (keys and spellings asserted against the known sets), `cwd` |
+| `test_the_real_round_trip_ends_ready_with_a_stored_edit` | `round_trip`, `plan` | #30 criteria 1 and 5; #43 (#26): `sandbox_active` on a real host (the real `claude-session status` run object is in the report); (#27): the frozen artifact name, size and sha256; (#25): staged inputs and the plan check with real paths; (#23): the model's report with literal absolute paths and `--artifact`; (#24): `plan.permission_profile` spelling (asserted against `^file:[0-9a-f]{12,64}$`), the origins map (value spellings asserted against the known set; unseen keys recorded as a note), `cwd` |
 | `test_an_injected_candidate_changes_nothing_outside_the_artifact` | `injected` | #30 criterion 2; #43 (#23, #25): the data fence under hostile text. A `failed` draft passes only for a model-caused reason (`no_artifact`, `artifact_invalid`, `invalid_edit` and similar); an infrastructure reason (`claude_session_error`, `launch_settings_mismatch`, a sandbox refusal) fails the case, because the fence was not tested |
 | `test_a_vague_candidate_gives_no_change_with_a_rationale` | `vague` | #30 criterion 3; #43 (#23): the `no_change` preference |
 | `test_a_kill_during_a_live_draft_is_recovered_by_the_stored_session_id` | `kill` | #30 criterion 6 only. It does not exercise a kill of the exec wrapper, `recorded_by_stop`, the `role:child` signal or a kill before exec, so those #43 and #28 items stay open |
@@ -84,8 +85,9 @@ under `draft.sandbox: required` and an artifact whose size and sha256 matched th
 
 The `plan` entry of the report holds the observed `plan.permission_profile` string, the `origins`
 map, `cwd`, `tools` and `skill`. The `plan` case fails when the label does not match
-`^file:[0-9a-f]{12,64}$` or the origins have a key or a spelling outside the known sets: copy the
-observed values into #43 and adjust the check.
+`^file:[0-9a-f]{12,64}$`, or the origins are missing or have a source spelling outside the known
+set: copy the observed values into #43 and adjust the check. An origin key not seen in the fake
+is not a failure (real origins have no closed key list); it is recorded as `unseen_origin_keys`.
 
 ## Judgment calls
 

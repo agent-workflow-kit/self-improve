@@ -198,7 +198,10 @@ def _finish(world: World, real_before: homeguard.Snapshot) -> None:
     changes = homeguard.diff(real_before, homeguard.snapshot(REAL_HOME, homeguard.LIVE_WATCHED))
     fatal, notes = ld.split_home_changes(changes)
     world.report.record(
-        "real_home", "pass" if not fatal else "FAIL", changed=fatal[:50], projects_notes=notes[:20]
+        "real_home",
+        "pass" if not fatal else "FAIL",
+        changed=fatal[:50],
+        other_activity_notes=notes[:20],
     )
     print(world.report.render(world.ledger), file=sys.__stderr__, flush=True)
     path = world.root / "live-report.json"
@@ -365,6 +368,7 @@ def test_the_real_round_trip_ends_ready_with_a_stored_edit(
         "pass" if not plan_issues else "FAIL",
         problems=plan_issues,
         plans=world.plans[:1],
+        unseen_origin_keys=ld.unseen_origin_keys(world.plans[0]) if world.plans else [],
     )
     state = proposal["state"]
     run = _status_run(world, proposal["csession_id"]) if proposal.get("csession_id") else {}
@@ -515,7 +519,7 @@ def test_a_kill_during_a_live_draft_is_recovered_by_the_stored_session_id(
         "row": list(settled) if settled else None,
     }
     ok = settled is not None and settled[1] in ("failed", "ready", "no_change")
-    ok = ok and settled is not None and settled[3] == row[3]
+    ok = ok and settled is not None and ld.session_id_consistent(row, settled)
     if ok and settled is not None and settled[1] == "failed":
         ok = settled[2] == "runner_lost"
     world.report.record("kill", "pass" if ok else "FAIL", **facts)

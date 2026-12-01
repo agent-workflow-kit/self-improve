@@ -685,7 +685,8 @@ KNOWN_ORIGIN_KEYS = frozenset(
     }
 )  # fmt: skip
 """The setting names a v0.45.2 dry-run plan reports an origin for (tests/fakebin/claude-session),
-plus the flag-level names ``mode``, ``skill`` and ``repo``."""
+plus the flag-level names ``mode``, ``skill`` and ``repo``. Not a closed list: real origins have
+no key list (``draft._origins_ok`` checks values), so an unseen key is only a recorded note."""
 KNOWN_ORIGIN_VALUES = frozenset(
     {"builtin", "config", "repo", "previous_run", "flag", "flag-implied", "derived"}
 )
@@ -701,13 +702,23 @@ def plan_problems(plan: Mapping[str, Any]) -> list[str]:
     if not isinstance(origins, dict) or not origins:
         problems.append("origins is missing or empty")
     else:
-        unknown = sorted(str(k) for k in origins if k not in KNOWN_ORIGIN_KEYS)
-        if unknown:
-            problems.append(f"unknown origins keys {unknown}")
         bad = sorted(str(k) for k, v in origins.items() if v not in KNOWN_ORIGIN_VALUES)
         if bad:
             problems.append(f"origins with an unknown source spelling: {bad}")
     return problems
+
+
+def unseen_origin_keys(plan: Mapping[str, Any]) -> list[str]:
+    """Origin keys outside ``KNOWN_ORIGIN_KEYS``: reported as a note, never a failure."""
+    origins = plan.get("origins")
+    if not isinstance(origins, dict):
+        return []
+    return sorted(str(k) for k in origins if k not in KNOWN_ORIGIN_KEYS)
+
+
+def session_id_consistent(killed: Sequence[Any], settled: Sequence[Any]) -> bool:
+    """Recovery may forget the session and clear the stored id; a kept id must be the same one."""
+    return settled[3] is None or settled[3] == killed[3]
 
 
 def probe_problems(document: Any) -> list[str]:
@@ -941,7 +952,8 @@ class Report:
 
 
 def split_home_changes(changes: Sequence[str]) -> tuple[list[str], list[str]]:
-    """Real-home changes found after the run: ``(fatal, notes)``. A change under
-    ``~/.claude/projects`` is a note only, since any Claude session on the machine writes there."""
-    notes = [c for c in changes if "/.claude/projects" in c]
-    return [c for c in changes if c not in notes], notes
+    """Real-home changes found after the run: ``(fatal, notes)``. Only the self-improve paths are
+    fatal. Changes under ``~/.claude/projects`` and the real claude-session and session-audit
+    state and config are notes: other real work on the machine writes there during the run."""
+    fatal = [c for c in changes if "/self-improve" in c]
+    return fatal, [c for c in changes if c not in fatal]

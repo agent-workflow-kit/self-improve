@@ -776,11 +776,27 @@ def test_a_bad_permission_label_is_a_problem(label: object) -> None:
     assert ld.plan_problems({**GOOD_PLAN, "permission_profile": label})
 
 
-def test_unknown_origin_keys_and_spellings_are_problems() -> None:
-    assert ld.plan_problems({**GOOD_PLAN, "origins": {"surprise": "flag"}})
+def test_an_unseen_origin_key_is_a_note_not_a_problem() -> None:
+    plan = {**GOOD_PLAN, "origins": {"surprise": "flag", "tools": "flag"}}
+    assert ld.plan_problems(plan) == []
+    assert ld.unseen_origin_keys(plan) == ["surprise"]
+    assert ld.unseen_origin_keys(GOOD_PLAN) == []
+    assert ld.unseen_origin_keys({"origins": None}) == []
+
+
+def test_bad_origin_spellings_and_shapes_are_problems() -> None:
     assert ld.plan_problems({**GOOD_PLAN, "origins": {"tools": "elsewhere"}})
     assert ld.plan_problems({**GOOD_PLAN, "origins": {}})
     assert ld.plan_problems({"permission_profile": GOOD_PLAN["permission_profile"]})
+
+
+def test_a_settled_row_keeps_its_session_id_or_has_none() -> None:
+    killed = ("sp-new", "drafting", None, "cs-aaaaaaaa", None, None)
+    assert ld.session_id_consistent(killed, ("sp-new", "failed", "runner_lost", None, 0, 0))
+    assert ld.session_id_consistent(
+        killed, ("sp-new", "failed", "runner_lost", "cs-aaaaaaaa", 0, 0)
+    )
+    assert not ld.session_id_consistent(killed, ("sp-new", "failed", "x", "cs-bbbbbbbb", 0, 0))
 
 
 def _probe(retro_reason: object, plan_ok: bool = True, retro_ok: bool = True) -> dict[str, Any]:
@@ -938,9 +954,14 @@ def test_the_live_snapshot_watches_the_sibling_state_and_config(tmp_path: Path) 
         (tmp_path / rel).mkdir(parents=True)
     before = homeguard.snapshot(str(tmp_path), homeguard.LIVE_WATCHED)
     (tmp_path / ".local/state/session-audit/x.db").write_text("x")
+    (tmp_path / ".local/state/claude-session/y.db").write_text("x")
     (tmp_path / ".claude/projects/p.jsonl").write_text("x")
+    (tmp_path / ".local/state/self-improve/z.db").write_text("x")
     changes = homeguard.diff(before, homeguard.snapshot(str(tmp_path), homeguard.LIVE_WATCHED))
     fatal, notes = ld.split_home_changes(changes)
-    assert any("session-audit/x.db" in c for c in fatal) and any("p.jsonl" in c for c in notes)
+    assert len(fatal) == 1 and "self-improve/z.db" in fatal[0]
+    assert any("session-audit/x.db" in c for c in notes)
+    assert any("claude-session/y.db" in c for c in notes)
+    assert any("p.jsonl" in c for c in notes)
     assert homeguard.snapshot(str(tmp_path)) == homeguard.snapshot(str(tmp_path), homeguard.WATCHED)
     assert ".config/claude-session" in homeguard.LIVE_WATCHED

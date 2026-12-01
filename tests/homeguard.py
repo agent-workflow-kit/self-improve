@@ -21,8 +21,9 @@ LIVE_WATCHED = (
     ".claude/projects",
 )
 """What the billed live test (tests/test_live_draft.py) compares around its run. Not the default
-``WATCHED``: ``.claude/projects`` changes whenever any Claude session runs on the machine, so it
-cannot be a per-test guard of the whole suite (the live module reports changes there as a note)."""
+``WATCHED``: ``.claude/projects`` and the real claude-session and session-audit paths change
+whenever other work runs on the machine, so they cannot be a per-test guard of the whole suite
+(the live module reports changes there as notes; only the self-improve paths are fatal)."""
 
 Snapshot = dict[str, tuple[int, int, bool]]
 
