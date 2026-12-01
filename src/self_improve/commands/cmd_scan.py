@@ -78,6 +78,7 @@ def run(inv: Invocation) -> int:
     limit = inv.args.limit
     report = scan.Report()
     attention: scanstate.Streak | None = None
+    failure: Exception | None = None
     if inv.dry_run:
         db = store.open_store(read_only=True)
         try:
@@ -98,15 +99,18 @@ def run(inv: Invocation) -> int:
                 report = scan.Report()
                 report.warn("already_running")
                 lease = None
-                wedge = scanstate.report_wedge(db)  # report only: the held lease is never touched
-                if wedge.reported:
-                    report.warn("scan_wedged")
-                    inv.note("warning: scan_wedged")
-                    attention = wedge.streak
+                attention = _report_wedge(inv, db, report)
             if lease is not None:
                 try:
                     runner = scan.Scan(inv, cfg, db, lease, limit=limit)
-                    report = _locked(inv, cfg, db, runner, skill)
+                    try:
+                        report = _locked(inv, cfg, db, runner, skill)
+                    except Exception as exc:  # a hard failure outside the loop counts too
+                        failure = exc
+                        report = runner.report
+                        report.hard_error = (
+                            exc if isinstance(exc, CliError) else CliError("internal")
+                        )
                     attention = _settle(inv, db, lease, report)
                 finally:
                     scan.release(db, lease)
@@ -118,6 +122,8 @@ def run(inv: Invocation) -> int:
             first_failed_at=attention.first,
             last_failed_at=attention.last,
         )
+    if failure is not None:
+        raise failure
     if report.hard_error is not None:
         raise report.hard_error
     document = _document(inv, report)
@@ -133,6 +139,21 @@ def run(inv: Invocation) -> int:
     else:
         _say(inv, report)
     return 0
+
+
+def _report_wedge(inv: Invocation, db: store.Store, report: scan.Report) -> scanstate.Streak | None:
+    """Report the held lease once when it is wedged (report only: it is never touched). A store
+    error is noted and the call goes on as plain "already running". Never raises."""
+    try:
+        wedge = scanstate.report_wedge(db)
+    except Exception:  # noqa: BLE001  # the wedge report must not turn "already running" into 12
+        inv.note("warning: the wedged scan lease could not be checked")
+        return None
+    if not wedge.reported:
+        return None
+    report.warn("scan_wedged")
+    inv.note("warning: scan_wedged")
+    return wedge.streak
 
 
 def _settle(

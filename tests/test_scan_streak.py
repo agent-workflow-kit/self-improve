@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from self_improve import gateway, hooks, leases, proposals, recovery, scanstate, store
+from self_improve import gateway, hooks, leases, proposals, recovery, scanstate, sigexit, store
 from self_improve.commands import cmd_propose
 from self_improve.errors import CliError
 
@@ -35,8 +35,9 @@ from .test_propose import (  # noqa: F401  (fixtures)
 from .test_scan import Clock, _hook, clock, counts, expect, lease_ids, run
 
 
-def setup(work: Path, hook: Path | None = None) -> None:
-    """Scan on, room for many calls in one test, optionally one ``post-attention`` hook."""
+def setup(work: Path, hook: Path | None = None, draft_timeout: str | None = None) -> None:
+    """Scan on, room for many calls in one test, optionally one ``post-attention`` hook and a
+    ``draft.timeout``."""
     document: dict[str, Any] = {
         "scan": {"enabled": True, "max_per_day": 100, "max_per_retro": 100, "max_per_run": 5},
         "limits": {"drafts_per_day": 100},
@@ -44,6 +45,8 @@ def setup(work: Path, hook: Path | None = None) -> None:
             {"path": str(skill(work, n)), "class": "skill", "name": n} for n in ("alpha", "beta")
         ],
     }
+    if draft_timeout is not None:
+        document["draft"] = {"timeout": draft_timeout}
     if hook is not None:
         document["hooks"] = {
             "post-attention": [
@@ -77,6 +80,8 @@ class Model:
     def __init__(self) -> None:
         self.mode = "ok"
         self.ok = Step()
+        self.end_reason = "timeout"
+        """The end reason the ``runs`` row of a ``timeout`` run records."""
 
     def __call__(self, prepared: Any) -> None:
         if self.mode == "ok":
@@ -84,6 +89,12 @@ class Model:
             return
         reason = "session_timeout" if self.mode == "timeout" else "no_artifact"
         with prepared.db.write() as tx:
+            if self.mode == "timeout":
+                tx.execute(
+                    "INSERT INTO runs (proposal_id, run_number, kind, state, outcome, end_reason)"
+                    " VALUES (?, 1, 'draft', 'exited', 'timeout', ?)",
+                    (prepared.row.id, self.end_reason),
+                )
             proposals.transition(
                 tx, prepared.row.id, "draft_failed", lease=prepared.lease, reason=reason
             )
@@ -557,3 +568,245 @@ def test_settle_returns_the_streak_only_at_exactly_three() -> None:
         outcomes = [scanstate.settle(db, lease, failure=True, success=False) for _ in range(5)]
     assert [o is not None for o in outcomes] == [False, False, True, False, False]
     assert outcomes[2] is not None and outcomes[2].count == 3
+
+
+# --- round 1 review (issue #38) -----------------------------------------------------------------
+
+
+def preset(count: int) -> None:
+    """A stored streak of ``count`` failures."""
+    with store.open_store() as db, db.write() as tx:
+        tx.execute(
+            "INSERT OR REPLACE INTO scan_state (id, consecutive_failures, first_failure_at,"
+            " last_failure_at) VALUES (1, ?, '2026-01-01T00:00:00.000000Z',"
+            " '2026-01-02T00:00:00.000000Z')",
+            (count,),
+        )
+
+
+@pytest.mark.parametrize("timeout", ["45m", "30m"])
+def test_a_first_run_timeout_counts_when_draft_timeout_reaches_the_deadline(
+    timeout: str, drive: Driver, model: Model, work: Path, fake_shell: Path, clock: Clock
+) -> None:
+    setup(work, draft_timeout=timeout)
+    model.mode = "timeout"  # the run got the most an uncut call could give (30 minutes)
+    drive.call()
+    assert streak() == 1
+
+
+def test_a_long_draft_timeout_cut_by_the_remaining_deadline_is_neutral(
+    drive: Driver,
+    model: Model,
+    work: Path,
+    fake_shell: Path,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    setup(work, draft_timeout="45m")
+    preset(2)
+    _hook(monkeypatch, lambda tick: setattr(clock, "now", clock.now + 22 * 60))
+    model.mode = "timeout"
+    drive.call()
+    assert streak() == 2
+
+
+def test_a_timeout_cut_by_less_than_a_second_still_counts(
+    drive: Driver,
+    model: Model,
+    work: Path,
+    fake_shell: Path,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    setup(work, draft_timeout="30m")
+    _hook(monkeypatch, lambda tick: setattr(clock, "now", clock.now + 0.5))
+    model.mode = "timeout"
+    drive.call()
+    assert streak() == 1
+
+
+def test_a_max_turns_end_with_a_shortened_timeout_counts_as_a_failure(
+    drive: Driver,
+    model: Model,
+    work: Path,
+    fake_shell: Path,
+    clock: Clock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    setup(work)
+    preset(2)
+    _hook(monkeypatch, lambda tick: setattr(clock, "now", clock.now + 22 * 60))
+    model.mode = "timeout"
+    model.end_reason = "max_turns"  # outcome ``timeout`` also covers the turn limit
+    drive.call()
+    assert streak() == 3
+
+
+def test_a_store_error_while_reporting_a_wedge_is_still_already_running(
+    drive: Driver, work: Path, fake_shell: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup(work)
+    hold(timedelta(hours=3))
+
+    def boom(db: Any) -> Any:
+        raise CliError("failed.store_unwritable")
+
+    monkeypatch.setattr(scanstate, "report_wedge", boom)
+    code, doc, err = drive.call()
+    assert code == 0 and doc["warnings"] == ["already_running"]
+    assert "scan_wedged" not in err and streak() == 0
+
+
+def test_a_recovery_that_raises_counts_as_a_hard_failure(
+    drive: Driver, work: Path, fake_shell: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hook = tmp_path / "hook.json"
+    setup(work, hook)
+
+    def boom(*a: Any, **kw: Any) -> Any:
+        raise CliError("failed.store_unwritable")
+
+    monkeypatch.setattr(recovery, "recover_all", boom)
+    for expected in (1, 2, 3):
+        code, _, _ = drive.call(fresh=False)
+        assert code == 12 and streak() == expected
+        assert lease_ids() == []
+    assert fired(hook) == 1
+
+
+def test_an_unexpected_error_outside_the_loop_counts_and_is_re_raised(
+    drive: Driver, work: Path, fake_shell: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup(work)
+
+    def boom(*a: Any, **kw: Any) -> Any:
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(recovery, "recover_all", boom)
+    code, _, _ = drive.call(fresh=False)
+    assert code == 1 and streak() == 1 and lease_ids() == []
+
+
+def test_a_signal_releases_the_scan_lease_and_leaves_the_streak(
+    drive: Driver, work: Path, fake_shell: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup(work)
+    preset(2)
+
+    def term(*a: Any, **kw: Any) -> Any:
+        raise sigexit.SignalExit(143)
+
+    monkeypatch.setattr(recovery, "recover_all", term)
+    code, _, _ = drive.call(fresh=False)
+    assert code == 143 and streak() == 2 and lease_ids() == []
+
+
+def test_a_killed_scan_leaves_a_drafting_row_that_the_next_call_recovers(
+    drive: Driver, model: Model, work: Path, fake_shell: Path
+) -> None:
+    setup(work)
+    preset(1)
+    drive.call()  # one ok draft; the streak resets
+    assert streak() == 0
+    with store.open_store() as db:
+        pid = db.conn.execute("SELECT id FROM proposals").fetchone()[0]
+        with db.write() as tx:  # what a SIGKILL mid-run leaves: drafting, no proposal lease
+            tx.execute("UPDATE proposals SET state = 'drafting' WHERE id = ?", (pid,))
+            tx.execute("DELETE FROM leases")
+    hold(timedelta(minutes=10), expires_in=-30)  # the dead scan's lapsed lease
+    code, _, _ = drive.call()
+    assert code == 0
+    with store.open_store() as db:
+        states = {r[0] for r in db.conn.execute("SELECT state FROM proposals WHERE id = ?", (pid,))}
+    assert states != {"drafting"} and lease_ids() == []
+    assert streak() == 0  # the recovered row is not a failure of this call
+
+
+def test_a_vetoing_pre_draft_hook_counts_as_a_failed_draft(
+    drive: Driver, work: Path, fake_shell: Path
+) -> None:
+    write_config(
+        Path(os.environ["HOME"]),
+        json.dumps(
+            {
+                "scan": {"enabled": True, "max_per_day": 100, "max_per_retro": 100},
+                "limits": {"drafts_per_day": 100},
+                "targets": [{"path": str(skill(work, "alpha")), "class": "skill", "name": "alpha"}],
+                "hooks": {"pre-draft": [{"cmd": "exit 1"}]},
+            }
+        ),
+    )
+    code, doc, _ = drive.call()
+    assert code == 0 and doc["failed"] == 1 and streak() == 1
+
+
+def test_a_hard_error_beside_a_successful_draft_counts(
+    drive: Driver, model: Model, fake: FakeScript, work: Path, fake_shell: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    setup(work)
+    set_candidates(fake, candidate("c1", "alpha"), candidate("c2", "alpha"))
+    real = cmd_propose.run_candidate
+    seen: list[str] = []
+
+    def one_then_hard(call: Any, cid: str) -> Any:
+        seen.append(cid)
+        if len(seen) == 2:
+            raise CliError("failed.launch_settings_mismatch")
+        return real(call, cid)
+
+    monkeypatch.setattr(cmd_propose, "run_candidate", one_then_hard)
+    code, _, _ = run(drive.capsys)
+    assert seen == ["c1", "c2"] and code == 12
+    assert streak() == 1  # one good draft does not hide the hard error
+
+
+def test_a_per_row_recovery_failure_that_recovery_notes_is_not_a_failure(
+    drive: Driver, model: Model, work: Path, fake_shell: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from self_improve import apply
+
+    setup(work)
+    drive.call()  # one ok draft; the retro is complete afterwards
+    preset(1)
+
+    def noted(*a: Any, **kw: Any) -> Any:
+        report = apply.Recovery()
+        report.notes.append("warning: a row could not be settled")
+        return report
+
+    monkeypatch.setattr(recovery, "recover_all", noted)
+    code, _, _ = drive.call(fresh=False)
+    assert code == 22 and streak() == 1  # nothing to do: the streak is untouched
+
+
+def test_report_wedge_counts_one_lease_once() -> None:
+    hold(timedelta(hours=3))
+    with store.open_store() as db:
+        assert scanstate.report_wedge(db).reported is True
+        assert scanstate.report_wedge(db).reported is False
+    assert streak() == 1
+
+
+def test_report_wedge_checks_the_lease_again_inside_the_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hold(timedelta(hours=3))
+    real = scanstate._wedged
+    calls: list[int] = []
+
+    def renewed_between(row: Any, now: Any) -> bool:
+        verdict = real(row, now)
+        calls.append(1)
+        if len(calls) == 1:  # the holder renews/replaces its lease between the read and the write
+            with store.open_store() as other, other.write() as tx:
+                tx.execute(
+                    "UPDATE leases SET started_at = ? WHERE object_id = 'scan'",
+                    (store.format_ts(gateway.now()),),
+                )
+        return verdict
+
+    monkeypatch.setattr(scanstate, "_wedged", renewed_between)
+    with store.open_store() as db:
+        assert scanstate.report_wedge(db).reported is False
+    assert len(calls) == 2 and state()[:3] == (0, None, None) and state()[3] is None

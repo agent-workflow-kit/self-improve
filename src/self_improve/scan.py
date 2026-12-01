@@ -18,7 +18,9 @@ The failure streak, the wedged-lease report and the ``scan_failing`` attention l
 ``Report.considered`` carry what the streak needs. A draft that ended ``session_timeout`` while its
 run timeout was shortened to the time left was ended by scan's own deadline, not by a fault: it is
 counted in ``Report.deadline_timeouts`` and left out of the streak (neither a failure nor a
-success).
+success). "Shortened" means cut below what an uncut call could give, ``min(draft.timeout,
+DEADLINE_SECONDS)``, by more than ``SHORTENED_TOLERANCE``; a run that ended on the turn limit
+(``runs.end_reason`` ``max_turns``) is never neutral.
 """
 
 from __future__ import annotations
@@ -50,6 +52,8 @@ DEADLINE_SECONDS = 30 * 60
 """The scan deadline, tested before every candidate (a fixed constant)."""
 MIN_RUN_SECONDS = 60.0
 """No run starts with less time than this left."""
+SHORTENED_TOLERANCE = 1.0
+"""A run timeout this close to what an uncut call gets is not counted as cut by the deadline."""
 MAX_RETROS_SHOWN = 20
 ABANDON_AFTER = 3
 """``retro show`` failures (calls, kept per retro) after which a retro is abandoned."""
@@ -218,6 +222,19 @@ class Scan:
                 ).fetchone()[0]
             )
 
+    def _end_reason(self, proposal_id: str) -> str | None:
+        """The end reason claude-session reported for the proposal's latest run (``timeout`` or
+        ``max_turns`` for a ``session_timeout`` outcome), ``None`` when none is stored."""
+        if self.db is None:
+            return None
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT end_reason FROM runs WHERE proposal_id = ?"
+                " ORDER BY run_number DESC LIMIT 1",
+                (proposal_id,),
+            ).fetchone()
+        return None if row is None else row[0]
+
     def _has_proposal(self, retro_id: str, candidate_id: str) -> bool:
         if self.db is None:
             return False
@@ -256,7 +273,7 @@ class Scan:
         if left < MIN_RUN_SECONDS:
             raise CliError("internal")
         full = float(self.cfg.get("draft.timeout"))
-        self.shortened = left < full
+        self.shortened = left < min(full, DEADLINE_SECONDS) - SHORTENED_TOLERANCE
         return min(full, left)
 
     # -- the loop -------------------------------------------------------------------------------
@@ -436,7 +453,11 @@ class Scan:
                 self.dry_retro_slots[call.retro.id] = self.dry_retro_slots.get(call.retro.id, 0) + 1
             if out.row is not None and out.row.state == "failed":
                 report.failed += 1
-                if out.row.data.get("reason") == "session_timeout" and self.shortened:
+                if (
+                    out.row.data.get("reason") == "session_timeout"
+                    and self.shortened
+                    and self._end_reason(out.row.id) == "timeout"
+                ):
                     report.deadline_timeouts += 1
         return False
 
