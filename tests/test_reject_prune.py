@@ -103,6 +103,7 @@ def test_reject_refuses_other_states_and_leaves_them(
     details = doc["error"]["details"]
     assert details["reason"] == "not_ready" and details["state"] == state
     assert details["expected"] == list(ALLOWED)
+    schemacheck.assert_valid(doc, "cli/error.json")
     assert db.conn.execute("SELECT * FROM proposals").fetchall() == before
     assert log_lines() == []
 
