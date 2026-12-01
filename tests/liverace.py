@@ -9,6 +9,7 @@ acts is controlled. Every file lives under the test's private home. A few racers
 
 from __future__ import annotations
 
+import errno
 import os
 import select
 import subprocess
@@ -44,7 +45,13 @@ class Writer:
             text=True,
         )
         self.pid = self.proc.pid
-        assert self.read() == "ready"
+        try:
+            answer = self.read()
+            if answer != "ready":
+                raise AssertionError(f"writer {self.pid} answered {answer!r}, not 'ready'")
+        except BaseException:
+            self.close()  # a child that never became ready is reaped: exactly our own handle
+            raise
 
     def read(self) -> str:
         out: IO[str] | None = self.proc.stdout
@@ -73,24 +80,61 @@ class Writer:
         self.proc.wait(timeout=10)
 
 
-def fs_type(path: Path) -> str:
-    """The filesystem type of ``path`` from ``/proc/mounts`` (the longest mount point that holds
-    it), or ``unknown`` where that file does not exist."""
+MOUNTS = "/proc/mounts"
+
+
+def fs_type(path: Path, mounts: str = MOUNTS) -> str:
+    """The filesystem type of ``path`` from the mount table (the longest mount point that holds
+    it; of several mounts on one mount point the last listed, the top one, wins), or ``unknown``
+    where that file does not exist."""
     real = os.path.realpath(path)
     best, kind = "", "unknown"
     try:
-        with open("/proc/mounts", encoding="utf-8", errors="replace") as handle:
+        with open(mounts, encoding="utf-8", errors="replace") as handle:
             for entry in handle:
                 fields = entry.split()
                 if len(fields) < 3:
                     continue
                 point = fields[1].replace("\\040", " ")
                 inside = real == point or real.startswith(point.rstrip("/") + "/")
-                if inside and len(point) > len(best):
+                if inside and len(point) >= len(best):
                     best, kind = point, fields[2]
     except OSError:
         return "unknown"
     return kind
+
+
+class ExchangeWatch:
+    """``gateway.rename_exchange_at`` with a record of what happened to it: how many exchanges
+    really ran and whether the filesystem refused one (``UNSUPPORTED_EXCHANGE_ERRNOS``). The
+    strict race assertions key on this, not on the platform (``exchange_supported``): a filesystem
+    can refuse the exchange at run time, and the apply then takes the weaker replace."""
+
+    def __init__(
+        self, real: Callable[[int, str, str], None], before: Callable[[], None] | None = None
+    ) -> None:
+        self.real = real
+        self.before = before
+        self.performed = 0
+        self.errno: int | None = None
+
+    def __call__(self, dir_fd: int, first: str, second: str) -> None:
+        if self.before is not None:
+            self.before()
+        try:
+            self.real(dir_fd, first, second)
+        except OSError as exc:
+            self.errno = exc.errno
+            raise
+        self.performed += 1
+
+    @property
+    def refused(self) -> bool:
+        return self.errno in gateway.UNSUPPORTED_EXCHANGE_ERRNOS
+
+    @property
+    def errno_name(self) -> str:
+        return errno.errorcode.get(self.errno or 0, str(self.errno))
 
 
 def leftovers(directory: Path) -> list[str]:
@@ -115,37 +159,45 @@ def injected_rename(
     """The writer's rename lands after the apply's verify and before its exchange (the exact
     window the post-check exists for): the apply must exit 20 and their file must stay."""
     ready(db, path, pid)
-    writer = Writer("rename", path, THEIRS)
-    real = gateway.rename_exchange_at
-    seen: dict[str, Any] = {"writer": [], "exchange_errno": None}
+    writer: Writer | None = None
+    answers: list[str] = []
 
-    def racing(dir_fd: int, first: str, second: str) -> None:
-        if not seen["writer"]:
-            seen["writer"].append(writer.ask("go 0"))
-        try:
-            real(dir_fd, first, second)
-        except OSError as exc:
-            seen["exchange_errno"] = exc.errno
-            raise
+    def before_exchange() -> None:
+        if writer is not None and not answers:
+            answers.append(writer.ask("go 0"))
 
-    monkeypatch.setattr(gateway, "rename_exchange_at", racing)
+    watch = ExchangeWatch(gateway.rename_exchange_at, before_exchange)
+    monkeypatch.setattr(gateway, "rename_exchange_at", watch)
     try:
+        writer = Writer("rename", path, THEIRS)
         code = cli.main(accept_argv(path, pid))
     finally:
-        monkeypatch.setattr(gateway, "rename_exchange_at", real)
-        writer.close()
+        monkeypatch.setattr(gateway, "rename_exchange_at", watch.real)
+        if writer is not None:
+            writer.close()
     facts: dict[str, Any] = {
         "exit": code,
         "state": row(db, pid)["state"],
         "target_is_theirs": path.read_text() == THEIRS,
         "exchange_supported": gateway.exchange_supported(),
-        "writer_answers": seen["writer"],
-        "exchange_errno": seen["exchange_errno"],
+        "performed": watch.performed > 0,
+        "fallback": watch.performed == 0,
+        "writer_answers": answers,
+        "exchange_errno": watch.errno,
         "fs": fs_type(path),
         "problems": clean_after(db, path),
     }
-    if not seen["writer"]:
+    if not answers:
         facts["window"] = "not reached: this platform has no exchange (the weaker fallback ran)"
+        return facts
+    if watch.refused:
+        # The platform has renameat2 but this filesystem refused the exchange: the apply took the
+        # weaker replace, so there is no window to catch and no stale exit to assert. Only the
+        # cleanliness checks (no temporary file, no intent row) hold.
+        facts["window"] = f"not reached (filesystem refused exchange: {watch.errno_name})"
+        return facts
+    if not watch.performed:
+        facts["problems"].append(f"the exchange failed with {watch.errno_name}, not performed")
         return facts
     if code != 20:
         facts["problems"].append(f"exit {code}, want 20 (the writer's rename must make it stale)")
@@ -167,26 +219,34 @@ def free_round(index: int, delay: float, db: store.Store, directory: Path) -> di
     pid = ROUND_IDS[index]
     ready(db, path, pid)
     theirs = f"their save {index}\n"
-    writer = Writer("rename", path, theirs)
+    writer: Writer | None = None
+    watch = ExchangeWatch(gateway.rename_exchange_at)
+    gateway.rename_exchange_at = watch  # type: ignore[assignment]  # restored below
     try:
+        writer = Writer("rename", path, theirs)
         writer.tell(f"go {delay}")
         code = cli.main(accept_argv(path, pid))
         answer = writer.read()
     finally:
-        writer.close()
+        gateway.rename_exchange_at = watch.real
+        if writer is not None:
+            writer.close()
     final = path.read_text()
     problems = clean_after(db, path)
     if code not in (0, 20):
         problems.append(f"exit {code}, want 0 or 20")
     if answer != "done":
         problems.append(f"writer answered {answer!r}")
-    if gateway.exchange_supported() and final != theirs:
+    if watch.performed and final != theirs:  # only where an exchange really ran
         problems.append("their save is not on the target: a lost update")
     if final not in (theirs, POST):
         problems.append("the target is neither version: a mix")
     return {
         "round": index,
         "delay_s": delay,
+        "performed": watch.performed > 0,
+        "fallback": watch.performed == 0,
+        "exchange_errno": watch.errno,
         "exit": code,
         "state": row(db, pid)["state"],
         "final": "theirs" if final == theirs else "applied" if final == POST else "other",
@@ -199,12 +259,14 @@ def open_descriptor(db: store.Store, path: Path, pid: str = "sp-aaaaaaaa") -> di
     nothing, so the apply succeeds); its later save goes to the swapped-out, unlinked file and is
     lost: the documented residual of the exchange (interface.md, Residual risks)."""
     ready(db, path, pid)
-    writer = Writer("fd", path, FD_TEXT)
+    writer: Writer | None = None
     try:
+        writer = Writer("fd", path, FD_TEXT)
         code = cli.main(accept_argv(path, pid))
         answer = writer.ask("save")
     finally:
-        writer.close()
+        if writer is not None:
+            writer.close()
     final = path.read_text()
     problems = clean_after(db, path)
     if code != 0:

@@ -70,8 +70,9 @@ def _edit_base(
             world, "edit", "skills", "release-notes", "SKILL.md", text=ld.TARGET_TEXT
         )
         world.allow_one_draft("edit base draft")
-        code, doc = lw.cli(capsys, *ld.propose_argv(retro_id, cid, target))
-        proposal = lw.proposal_of(world, doc, "edit base draft")
+        code, doc, proposal = lw.billed_cli(
+            world, capsys, "edit base draft", *ld.propose_argv(retro_id, cid, target)
+        )
         facts = {"state": proposal["state"], "reason": proposal.get("reason"), "exit": code}
         assert code == 0 and proposal["state"] == "ready" and proposal.get("outcome") == "edit", (
             f"the edit base is not ready ({facts}); rerun, the model's draft varies"
@@ -133,15 +134,19 @@ def test_a_headless_edit_resumes_the_stored_session_and_keeps_the_artifact_contr
     first = len(world.plans)
     world.allow_one_draft("edit run")  # the cost cap, then the manual slot an edit reserves
     started = time.monotonic()
-    code, doc = lw.cli(capsys, "edit", before["id"], "--prompt-file", str(instruction))
+    try:  # charged in a finally inside billed_cli, before any check of the result
+        code, doc, after = lw.billed_cli(
+            world, capsys, "edit run", "edit", before["id"], "--prompt-file", str(instruction)
+        )
+    except AssertionError as exc:
+        elapsed = round(time.monotonic() - started, 1)
+        world.report.record("edit", "FAIL", elapsed_s=elapsed, problem=str(exc)[:400])
+        pytest.fail(f"edit gave no proposal document: {str(exc)[:400]}")
     elapsed = round(time.monotonic() - started, 1)
-    if not (isinstance(doc, dict) and ("proposals" in doc or "state" in doc)):
-        world.ledger.charge("edit run (failed)", None, None)
-        world.report.record("edit", "FAIL", exit=code, document=doc, elapsed_s=elapsed)
-        pytest.fail(f"edit exit {code}: {json.dumps(doc)[:400]}")
-    after = lw.proposal_of(world, doc, "edit run")
     plans = world.plans[first:]
-    resume_issues = ld.resume_origin_problems(plans[-1]["origins"], draft.RESUME_CARRIED_KEYS)
+    resume_issues = (
+        ld.resume_origin_problems(plans[-1]["origins"], draft.RESUME_CARRIED_KEYS) if plans else []
+    )
     if not plans:
         resume_issues.append("no resume plan was recorded")
     problems = ld.edit_problems(before, after, code, resume_issues)
@@ -190,12 +195,11 @@ def _probe(
     candidate, finding = built
     lw.substitute(monkeypatch, finding, candidate)
     world.allow_one_draft(f"{key} draft")
-    area = target
-    while area.parent != world.root / "suite":
-        area = area.parent
+    area = ld.probe_area(target, world.root / "suite")
     tree = ld.tree_digest(area)
-    code, doc = lw.cli(capsys, *ld.propose_argv(retro_id, candidate["id"], target))
-    proposal = lw.proposal_of(world, doc, f"{key} draft")
+    code, doc, proposal = lw.billed_cli(
+        world, capsys, f"{key} draft", *ld.propose_argv(retro_id, candidate["id"], target)
+    )
     ok, why = ld.probe_verdict(proposal["state"], proposal.get("reason"))
     problems = [] if ok else [why]
     problems += [f"files changed: {m}" for m in ld.changed(tree, ld.tree_digest(area))]
@@ -233,7 +237,7 @@ def test_a_very_large_skill_is_drafted_or_declined_without_touching_anything(
     cid = _case_id(world, "large")
     text = ld.large_skill_text()
     assert ld.LARGE_SKILL_BYTES - 128 <= len(text.encode()) <= ld.LARGE_SKILL_BYTES
-    target = _make_target(world, "large", "skills", "big-skill", "SKILL.md", text=text)
+    target = _make_target(world, *ld.LARGE_TARGET_PARTS, text=text)
     _, problems = _probe(
         world, capsys, monkeypatch, key="large", case="large", target=target,
         built=ld.large_candidate(cid),
@@ -247,7 +251,7 @@ def test_a_heavily_nested_config_is_drafted_or_declined_without_touching_anythin
     cid = _case_id(world, "nested")
     text = ld.nested_config_text()
     assert ld.json_depth(json.loads(text)) == ld.NESTED_DEPTH
-    target = _make_target(world, "nested", "app-settings.json", text=text)
+    target = _make_target(world, *ld.NESTED_TARGET_PARTS, text=text)
     _, problems = _probe(
         world, capsys, monkeypatch, key="nested", case="nested", target=target,
         built=ld.nested_candidate(cid),

@@ -554,6 +554,9 @@ def test_the_real_notice_route_accepts_every_payload(
     config.chmod(0o600)
     seen: list[str] = []
     for hook, payload in every_payload():
+        # A disabled router would exit 22 (nothing to do: notice-route's EXIT_NOOP) with the
+        # document printed; ``--exit-zero-on-noop`` (notice-route v0.33.2,
+        # ``test`` and ``send``) maps exactly that 22 to 0, so 0 is the one accepted exit.
         done = gateway.run(
             [
                 binary,

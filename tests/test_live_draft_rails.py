@@ -767,12 +767,17 @@ GOOD_PLAN = {
 
 def test_a_good_plan_has_no_problem() -> None:
     assert ld.plan_problems(GOOD_PLAN) == []
-    assert ld.plan_problems({**GOOD_PLAN, "permission_profile": "file:" + "a" * 64}) == []
+    assert ld.plan_problems({**GOOD_PLAN, "permission_profile": "file:" + "0123456789abcdef"}) == []
 
 
 @pytest.mark.parametrize(
-    "label", ["file:", "file:abc", "file:XYZ" + "0" * 12, "/etc/x", None, "file:" + "a" * 65, "x"]
-)
+    "label",
+    [
+        "file:", "file:abc", "file:XYZ" + "0" * 12, "/etc/x", None, "file:" + "a" * 65, "x",
+        "file:" + "a" * 12, "file:" + "a" * 15, "file:" + "a" * 17, "file:" + "A" * 16,
+        "file:" + "a" * 64,
+    ],
+)  # fmt: skip
 def test_a_bad_permission_label_is_a_problem(label: object) -> None:
     assert ld.plan_problems({**GOOD_PLAN, "permission_profile": label})
 

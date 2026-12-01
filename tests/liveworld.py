@@ -92,17 +92,18 @@ class World:
         ingest = self.call(ld.ingest_argv(), 300.0)
         assert ingest.returncode == 0, ingest.stderr[-500:]
         self.ledger.require_room("retro run")
-        done = self.call(ld.retro_run_argv(self.settings), RETRO_TIMEOUT)
-        try:
-            doc = json.loads(done.stdout)
-        except ValueError:
-            doc = {}
-        if not isinstance(doc, dict):
-            doc = {}
-        self.cleanup.track(doc.get("csession_id"))
-        details = (doc.get("error") or {}).get("details") or {}
-        self.cleanup.track(details.get("csession_id"))
-        self.ledger.charge("retro run", doc.get("cost_usd"), doc.get("num_turns"))
+        doc: dict[str, Any] = {}
+        with ld.billed(self.ledger, "retro run") as bill:  # charged also when the call raises
+            done = self.call(ld.retro_run_argv(self.settings), RETRO_TIMEOUT)
+            try:
+                parsed = json.loads(done.stdout)
+            except ValueError:
+                parsed = {}
+            doc = parsed if isinstance(parsed, dict) else {}
+            self.cleanup.track(doc.get("csession_id"))
+            details = (doc.get("error") or {}).get("details") or {}
+            self.cleanup.track(details.get("csession_id"))
+            bill.set("retro run", doc.get("cost_usd"), doc.get("num_turns"))
         assert done.returncode == 0 and doc.get("state") == "done", (
             f"retro run exit {done.returncode}: {done.stdout[:400]!r} {done.stderr[-300:]!r}"
         )
@@ -255,19 +256,44 @@ def substitute(
     )
 
 
-def proposal_of(world: World, doc: Any, label: str = "draft") -> dict[str, Any]:
-    """The proposal a ``propose`` (``{"proposals": [..]}``) or ``edit`` document carries; its
-    session is tracked for cleanup and its cost charged to the ledger."""
+def proposal_from(doc: Any) -> dict[str, Any]:
+    """The proposal a ``propose`` (``{"proposals": [..]}``) or ``edit`` document carries; an
+    ``AssertionError`` when the document carries none (an error document, no output)."""
     if isinstance(doc, dict) and doc.get("proposals"):
         proposal = doc["proposals"][0]
     else:
         assert isinstance(doc, dict) and "id" in doc and "state" in doc, doc
         proposal = doc
-    world.track(proposal)
-    world.ledger.charge(
-        f"{label} {proposal['id']}", proposal.get("cost_usd"), proposal.get("num_turns")
-    )
-    return proposal
+    assert isinstance(proposal, dict) and "id" in proposal and "state" in proposal, doc
+    return proposal  # type: ignore[no-any-return]
+
+
+def error_session(doc: Any) -> object:
+    """The session id an error document names in its details, if any."""
+    error = doc.get("error") if isinstance(doc, dict) else None
+    details = error.get("details") if isinstance(error, dict) else None
+    return details.get("csession_id") if isinstance(details, dict) else None
+
+
+def billed_cli(
+    world: World, capsys: pytest.CaptureFixture[str], label: str, *argv: str
+) -> tuple[int, Any, dict[str, Any]]:
+    """Run one billed command (``propose``, ``edit``) and return ``(exit, document, proposal)``.
+
+    The ledger is charged in a ``finally`` (``ld.billed``) before anything inspects the result:
+    the real cost when the proposal carries it, else the reserve, also when the command raised,
+    timed out or printed an error document. The session is tracked for cleanup whenever its id is
+    known."""
+    with ld.billed(world.ledger, label) as bill:
+        code, doc = cli(capsys, *argv)
+        try:
+            proposal = proposal_from(doc)
+        except AssertionError:
+            world.cleanup.track(error_session(doc))
+            raise
+        world.track(proposal)
+        bill.set(f"{label} {proposal['id']}", proposal.get("cost_usd"), proposal.get("num_turns"))
+    return code, doc, proposal
 
 
 def rows() -> list[tuple[Any, ...]]:

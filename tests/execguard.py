@@ -150,12 +150,17 @@ def allow_extra(monkeypatch: pytest.MonkeyPatch, path: str) -> str:
     """Let the exec guard pass exactly one more real binary, for the one test that holds
     ``monkeypatch`` (the override is undone at that test's teardown, so no other test sees it).
 
-    ``path`` must be an absolute path to a file whose base name is in ``EXTRA_NAMES``; the guard
-    still refuses every other binary, and ``crontab`` stays refused whatever the name. Returns the
-    resolved path that is now allowed."""
+    ``path`` must be an absolute path to a file whose base name, and whose resolved target's base
+    name, are in ``EXTRA_NAMES`` (a link called ``notice-route`` to any other program is refused);
+    the guard still refuses every other binary, and ``crontab`` stays refused whatever the name.
+    Returns the resolved path that is now allowed."""
     real = os.path.realpath(path)
-    if not os.path.isabs(path) or os.path.basename(path) not in EXTRA_NAMES:
-        raise RealExecRefused(f"allow_extra: {path!r} is not one of {EXTRA_NAMES}")
+    if (
+        not os.path.isabs(path)
+        or os.path.basename(path) not in EXTRA_NAMES
+        or os.path.basename(real) not in EXTRA_NAMES
+    ):
+        raise RealExecRefused(f"allow_extra: {path!r} (resolving to {real!r}) is not {EXTRA_NAMES}")
     if os.path.basename(real) == "crontab" or not os.path.isfile(real):
         raise RealExecRefused(f"allow_extra: {real!r} is not a plain program file")
     original = allowed_paths

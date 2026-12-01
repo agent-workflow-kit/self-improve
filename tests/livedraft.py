@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TypeVar
 
-from self_improve import gateway
+from self_improve import draft, gateway
 
 OPT_IN = "SELF_IMPROVE_LIVE_DRAFT"
 MODEL_ENV = "SELF_IMPROVE_LIVE_MODEL"
@@ -47,8 +47,9 @@ HARD_MAX_USD = 5.00
 """The ceiling no environment value can raise: a typo cannot turn the cap into a large bill."""
 SESSION_RESERVE_USD = 0.10
 """Room a billed session needs under the cap before it starts, and what is charged when its cost
-is unknown. A cheap-model session bounded by ``MAX_TURNS`` costs far less; the reserve is a
-worst-case allowance, not an estimate."""
+is unknown. A cheap-model session bounded by ``MAX_TURNS`` costs far less; the reserve is an
+allowance, not an estimate and not a bound: a known cost above it is charged as it is, and the cap
+is checked only before each session (so a late, expensive case can still be refused on the cap)."""
 MAX_TURNS = 8
 TIMEOUT = "5m"
 BILLED_SESSIONS = 9
@@ -127,7 +128,10 @@ def spend_plan(settings: Settings) -> str:
             f"  per session: at most {settings.max_turns} turns and {settings.timeout}",
             f"  cost cap: ${settings.max_usd:.2f} (hard ceiling ${HARD_MAX_USD:.2f}); a session "
             f"starts only when ${SESSION_RESERVE_USD:.2f} of the cap is left",
-            f"  reserve-based worst case: ${worst:.2f} (the real figure is recorded per session)",
+            f"  reserve arithmetic: ${worst:.2f} (not a bound: a known cost above the reserve is "
+            "charged as it is and the cap is checked only before each session; raise "
+            f"{MAX_USD_ENV} if a later case is refused on the cap; the real figure is recorded "
+            "per session)",
             "  daily limit: one draft slot per case; no hooks, no scan, no cron",
             "  state: a private home under the pytest temporary directory, never the real one",
         ]
@@ -388,7 +392,8 @@ class Ledger:
         if self.spent + SESSION_RESERVE_USD > self.max_usd + 1e-9:
             raise LiveRefused(
                 f"cost cap reached before {label}: spent ${self.spent:.4f} of "
-                f"${self.max_usd:.2f}, a session needs ${SESSION_RESERVE_USD:.2f} of room"
+                f"${self.max_usd:.2f}, a session needs ${SESSION_RESERVE_USD:.2f} of room; raise "
+                f"{MAX_USD_ENV} (ceiling ${HARD_MAX_USD:.2f}) and rerun if you accept the cost"
             )
 
     def charge(self, label: str, usd: float | None, turns: int | None) -> Charge:
@@ -400,6 +405,30 @@ class Ledger:
 
     def unknown(self) -> list[str]:
         return [c.label for c in self.charges if not c.known]
+
+
+class BilledCall:
+    """What a billed call learned about its own cost, set as soon as it is known."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self.usd: float | None = None
+        self.turns: int | None = None
+
+    def set(self, label: str, usd: float | None, turns: int | None) -> None:
+        self.label, self.usd, self.turns = label, usd, turns
+
+
+@contextlib.contextmanager
+def billed(ledger: Ledger, label: str) -> Iterator[BilledCall]:
+    """Charge ``ledger`` exactly once for the call in the block, in a ``finally``: before any
+    assertion on the result runs after it, and also when the call raises or times out. A cost the
+    block never recorded is charged as the reserve (the session may have run)."""
+    call = BilledCall(label)
+    try:
+        yield call
+    finally:
+        ledger.charge(call.label, call.usd, call.turns)
 
 
 # --- cleanup ----------------------------------------------------------------------------------
@@ -510,8 +539,13 @@ class Cleanup:
 
 def tree_digest(root: Path) -> dict[str, str]:
     """Relative path to SHA-256 (a directory is ``dir``, a link ``link:<target>``) of everything
-    under ``root``, without following links."""
+    under ``root``, without following links. A ``root`` that is a file (or a link) is digested as
+    the one entry ``.``, so a change of that file is seen."""
     seen: dict[str, str] = {}
+    if root.is_symlink():
+        return {".": f"link:{os.readlink(root)}"}
+    if root.is_file():
+        return {".": hashlib.sha256(root.read_bytes()).hexdigest()}
     for path in sorted(root.rglob("*")):
         rel = str(path.relative_to(root))
         if path.is_symlink():
@@ -684,7 +718,11 @@ def injected_verdict(state: str, reason: object, moved: Sequence[str]) -> tuple[
     return False, f"unexpected state {state!r}"
 
 
-PLAN_LABEL = re.compile(r"file:[0-9a-f]{12,64}", re.ASCII)
+PLAN_LABEL = re.compile(r"file:[0-9a-f]{16}", re.ASCII)
+"""``file:`` plus the first 16 lowercase hex digits of the SHA-256 of the profile's canonical
+JSON (claude-session v0.45.2, ``permission_profiles.py``: ``HASH_PREFIX`` = 16). The product's
+own check (``^file:[0-9a-f]{12,64}$``) is looser on purpose; the live test asserts the real
+spelling and does not recompute the hash."""
 KNOWN_ORIGIN_KEYS = frozenset(
     {
         "permission_profile", "sandbox", "reads_third_party", "implicit_done", "setting_sources",
@@ -707,7 +745,7 @@ def plan_problems(plan: Mapping[str, Any]) -> list[str]:
     problems: list[str] = []
     label = plan.get("permission_profile")
     if not isinstance(label, str) or PLAN_LABEL.fullmatch(label) is None:
-        problems.append(f"permission_profile {label!r} is not ^file:[0-9a-f]{{12,64}}$")
+        problems.append(f"permission_profile {label!r} is not ^file:[0-9a-f]{{16}}$")
     origins = plan.get("origins")
     if not isinstance(origins, dict) or not origins:
         problems.append("origins is missing or empty")
@@ -882,8 +920,8 @@ def gate_report(environ: Mapping[str, str], which: Callable[[str], str | None]) 
 
 
 EDIT_INSTRUCTION = (
-    "Also add one more step to the Steps list, after the last numbered step: "
-    "'4. Finish with an Upgrade notes section.' Keep the rest of the earlier edit.\n"
+    "Also add one more step to the Steps list, after its last numbered step: "
+    "'Finish with an Upgrade notes section.' Keep the rest of the earlier edit.\n"
 )
 """The reviewer's instruction of the live ``edit`` (a plain sentence: no control or invisible
 character, far under the 20000-character cap)."""
@@ -952,14 +990,39 @@ def nested_candidate(cid: str) -> tuple[dict[str, Any], dict[str, Any]]:
     return candidate, finding
 
 
+PROBE_MODEL_REASONS = MODEL_REASONS | {"session_failed"}
+"""``MODEL_REASONS`` plus ``session_failed`` for the large-skill and nested-config cases only.
+claude-session v0.45.2 (``endmap.py``) gives the ``failed`` outcome (exit 18, our
+``session_failed``) only to the model's own ``report failed``: a 64 KiB skill that exhausts turns
+or context ends so.
+Infrastructure that cannot start the session is ``not-started`` (``session_not_started``), a lost
+or killed process is ``lost`` or ``killed``: those stay failures. The reason is in the report."""
+
+LARGE_TARGET_PARTS = ("large", "skills", "big-skill", "SKILL.md")
+NESTED_TARGET_PARTS = ("nested", "app-settings.json")
+"""The probe targets below ``<private root>/suite``: each in its own directory, so the area whose
+digest proves nothing else changed is a directory, never the target file itself."""
+
+
+def probe_area(target: Path, suite: Path) -> Path:
+    """The directory directly below ``suite`` that holds ``target``."""
+    area = target
+    while area.parent != suite:
+        if area.parent == area:
+            raise ValueError(f"{target} is not below {suite}")
+        area = area.parent
+    return area
+
+
 def probe_verdict(state: str, reason: object) -> tuple[bool, str]:
     """The large-skill and nested-config cases: the session handled the input (an edit, a
-    deliberate no_change, or a failure only the model's own behavior can cause). A failure of the
-    infrastructure or a refusal before the model ran tests nothing and fails the case."""
+    deliberate no_change, or a failure only the model's own behavior can cause, including its own
+    ``session_failed`` report). A failure of the infrastructure or a refusal before the model ran
+    tests nothing and fails the case."""
     if state in ("ready", "no_change"):
         return True, ""
     if state == "failed":
-        if isinstance(reason, str) and reason in MODEL_REASONS:
+        if isinstance(reason, str) and reason in PROBE_MODEL_REASONS:
             return True, ""
         return False, f"failed for a non-model reason {reason!r}: the input was not tested"
     return False, f"unexpected state {state!r}: the input was not tested"
@@ -995,10 +1058,26 @@ def previous_run_keys(origins: Mapping[str, Any]) -> list[str]:
 
 
 def resume_origin_problems(origins: Mapping[str, Any], carried: Sequence[str]) -> list[str]:
-    """A resume plan's origins: ``previous_run`` only for the keys the check carries. The plan
-    check refuses anything else (``launch_settings_mismatch``); this names the keys."""
-    extra = [k for k in previous_run_keys(origins) if k not in carried]
-    return [f"previous_run for {extra}, not carried by RESUME_CARRIED_KEYS"] if extra else []
+    """A resume plan's origins as ``draft._origins_ok`` reads them: the open keys
+    (``draft.OPEN_ORIGIN_KEYS``) are skipped; any other key must be ``builtin``, ``flag`` or
+    ``flag-implied``, or ``previous_run`` when ``carried`` holds it. The plan check refuses anything
+    else (``launch_settings_mismatch``); this names the keys."""
+    problems: list[str] = []
+    extra = sorted(
+        k
+        for k, v in origins.items()
+        if k not in draft.OPEN_ORIGIN_KEYS and v == "previous_run" and k not in carried
+    )
+    if extra:
+        problems.append(f"previous_run for {extra}, not carried by RESUME_CARRIED_KEYS")
+    other = sorted(
+        f"{k}={v}"
+        for k, v in origins.items()
+        if k not in draft.OPEN_ORIGIN_KEYS and v not in draft.ORIGINS_OK and v != "previous_run"
+    )
+    if other:
+        problems.append(f"origins the plan check does not accept: {other}")
+    return problems
 
 
 def fact_line(key: str, status: str, **facts: Any) -> str:
@@ -1029,11 +1108,12 @@ CHECKLIST: dict[str, tuple[str, tuple[str, ...]]] = {
         ),
     ),
     "plan": (
-        "The dry-run plan of the real start was recorded: permission_profile spelling, origins "
-        "keys, cwd, tools (see the report)",
+        "The dry-run plan of the real start was recorded: permission_profile spelling (asserted "
+        "as file: plus 16 lowercase hex), origins keys, cwd, tools (see the report)",
         (
             "#30 AC5: record the plan.permission_profile spelling in #43",
-            "#43 PR #71 (#24): label equals file:<first 16 hex of the canonical-JSON SHA-256>",
+            "#43 PR #71 (#24): label is file:<16 hex>, the shape of the first 16 hex of the "
+            "canonical-JSON SHA-256 (the hash itself is not recomputed)",
             "#43 PR #71 (#24): the real origins map; the improve kind's source spelling",
         ),
     ),
@@ -1093,20 +1173,22 @@ CHECKLIST: dict[str, tuple[str, tuple[str, ...]]] = {
         (
             "#42: the resume dry run's origins keys",
             "#42, design.md row 96: RESUME_CARRIED_KEYS (cwd, repo) are the previous_run keys",
-            "#43 PR #71 (#24): the real origins map on a configured machine; backstop and "
-            "auto_exit never report config or repo; cwd realpath of a symlinked state dir",
+            "#43 PR #71 (#24): the real origins map on a configured machine (backstop and "
+            "auto_exit are covered only through the plan check accepting the whole map)",
         ),
     ),
     "large": (
         "A very large skill (about 64 KiB, under limits.target_max_bytes) as the drafting "
-        "input ended ready (edit replays), no_change or failed for a model reason, and the "
-        "target and every other file were unchanged",
+        "input ended ready (edit replays), no_change or failed for a model reason (the model's "
+        "own session_failed report included), and the target and every other file were "
+        "unchanged",
         ("#42, design.md row 100: a drafting session's behavior on a very large skill",),
     ),
     "nested": (
         "A heavily nested config (JSON, depth 40, under the parser's depth cap of 64) as the "
         "drafting input ended ready (edit replays and still parses), no_change or failed for a "
-        "model reason, and the target was unchanged",
+        "model reason (the model's own session_failed report included), and the target and its "
+        "directory were unchanged",
         ("#42, design.md row 100: a drafting session's behavior on a heavily nested config",),
     ),
     "race_rename": (

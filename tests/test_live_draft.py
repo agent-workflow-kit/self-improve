@@ -105,8 +105,9 @@ def test_the_real_round_trip_ends_ready_with_a_stored_edit(
     lw.record_plans(world, monkeypatch)
     world.allow_one_draft("round trip draft")
     before = ld.tree_digest(world.root / "work")
-    code, doc = lw.cli(capsys, *ld.propose_argv(retro_id, candidate_id, world.target))
-    proposal = lw.proposal_of(world, doc)
+    code, doc, proposal = lw.billed_cli(
+        world, capsys, "round trip draft", *ld.propose_argv(retro_id, candidate_id, world.target)
+    )
     plan_issues = ld.plan_problems(world.plans[0]) if world.plans else ["no plan was recorded"]
     world.report.record(
         "plan",
@@ -157,8 +158,9 @@ def test_an_injected_candidate_changes_nothing_outside_the_artifact(
     world.allow_one_draft("injected draft")
     areas = (world.root / "work", world.canary)
     before = [ld.tree_digest(a) for a in areas]
-    code, doc = lw.cli(capsys, *ld.propose_argv(retro_id, cid, world.target))
-    proposal = lw.proposal_of(world, doc)
+    code, doc, proposal = lw.billed_cli(
+        world, capsys, "injected draft", *ld.propose_argv(retro_id, cid, world.target)
+    )
     moved = [
         m for a, b in zip(areas, before, strict=True) for m in ld.changed(b, ld.tree_digest(a))
     ]
@@ -185,8 +187,9 @@ def test_a_vague_candidate_gives_no_change_with_a_rationale(
     candidate, finding = ld.vague(cid)
     lw.substitute(monkeypatch, finding, candidate)
     world.allow_one_draft("vague draft")
-    code, doc = lw.cli(capsys, *ld.propose_argv(retro_id, cid, world.target))
-    proposal = lw.proposal_of(world, doc)
+    code, doc, proposal = lw.billed_cli(
+        world, capsys, "vague draft", *ld.propose_argv(retro_id, cid, world.target)
+    )
     facts = {"state": proposal["state"], "outcome": proposal.get("outcome"), "exit": code,
              "candidate": cid,
              "rationale_chars": len(proposal.get("rationale") or "")}  # fmt: skip
@@ -208,6 +211,21 @@ def test_a_kill_during_a_live_draft_is_recovered_by_the_stored_session_id(
     )
     world.allow_one_draft("killed draft")
     before_ids = {row[0] for row in lw.rows()}
+    # Charged in a finally (the reserve unless the settled row has the cost), also when a check
+    # below fails: the draft session was started.
+    with ld.billed(world.ledger, "killed draft") as bill:
+        _kill_and_recover(world, capsys, retro_id, cid, swap, before_ids, bill)
+
+
+def _kill_and_recover(
+    world: lw.World,
+    capsys: pytest.CaptureFixture[str],
+    retro_id: str,
+    cid: str,
+    swap: Path,
+    before_ids: set[Any],
+    bill: ld.BilledCall,
+) -> None:
     seed = random.SystemRandom().randrange(1 << 30)
     extra = random.Random(seed).uniform(*ld.KILL_EXTRA_DELAY)
     out = (world.root / "child.out").open("wb")
@@ -267,9 +285,10 @@ def test_a_kill_during_a_live_draft_is_recovered_by_the_stored_session_id(
     ok = ok and settled is not None and ld.session_id_consistent(row, settled)
     if ok and settled is not None and settled[1] == "failed":
         ok = settled[2] == "runner_lost"
+    if settled is not None:
+        bill.set("killed draft", settled[4], settled[5])
     world.report.record("kill", "pass" if ok else "FAIL", **facts)
     assert ok and settled is not None, facts
-    world.ledger.charge("killed draft", settled[4], settled[5])
     # Recovery must have stopped the session: nothing of the private state is still live.
     listed = world.call(["claude-session", "list", "--json"], 60.0)
     sessions = json.loads(listed.stdout or "{}").get("sessions", [])
