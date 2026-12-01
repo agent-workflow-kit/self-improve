@@ -672,6 +672,4 @@ def cas_proposal(
         ).fetchone()[0]
         if has_applies:
             raise CliError("refused.already_running")
-    raise CliError(
-        "refused.not_ready", state=row[0], expected=states[0] if len(states) == 1 else states
-    )
+    raise CliError("refused.not_ready", state=row[0], expected=states)

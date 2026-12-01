@@ -259,6 +259,17 @@ def test_missing_required_detail_is_refused() -> None:
         CliError("refused.not_ready")
 
 
+def test_a_bare_string_expected_state_is_emitted_as_an_array() -> None:
+    from . import schemacheck
+
+    error = CliError("refused.not_ready", state="applied", expected="ready")
+    assert error.details["expected"] == ["ready"]
+    schemacheck.assert_valid(error.envelope(), "cli/error.json")
+    several = CliError("refused.not_ready", state="applied", expected=("ready", "failed"))
+    assert several.details["expected"] == ["ready", "failed"]
+    schemacheck.assert_valid(several.envelope(), "cli/error.json")
+
+
 def test_failed_rows_carry_retryable() -> None:
     assert CliError("failed.runner_lost").details["retryable"] is True
     assert CliError("failed.claude_session_missing").details["retryable"] is False

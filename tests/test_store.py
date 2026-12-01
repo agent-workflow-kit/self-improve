@@ -11,6 +11,8 @@ import pytest
 from self_improve import gateway, statedir, store
 from self_improve.errors import CliError
 
+from . import schemacheck
+
 
 @pytest.fixture
 def state_root(isolated_environment: Path) -> Path:
@@ -342,8 +344,18 @@ def test_cas_zero_rows_is_not_ready_with_details(db: store.Store) -> None:
         with db.write() as tx:
             store.cas_proposal(tx, "p1", expected="ready", values={"state": "rejected"})
     assert exc.value.exit_code == 20 and reason(exc) == "not_ready"
-    assert exc.value.details["state"] == "applied" and exc.value.details["expected"] == "ready"
+    assert exc.value.details["state"] == "applied" and exc.value.details["expected"] == ["ready"]
+    schemacheck.assert_valid(exc.value.envelope(), "cli/error.json")
     assert db.conn.execute("SELECT state FROM proposals").fetchone()[0] == "applied"
+
+
+def test_cas_several_expected_states_envelope_is_an_array(db: store.Store) -> None:
+    add(db, state="applied")
+    with pytest.raises(CliError) as exc:
+        with db.write() as tx:
+            store.cas_proposal(tx, "p1", expected=["ready", "failed"], values={"state": "x"})
+    assert exc.value.details["expected"] == ["ready", "failed"]
+    schemacheck.assert_valid(exc.value.envelope(), "cli/error.json")
 
 
 def test_cas_accepts_several_expected_states(db: store.Store) -> None:

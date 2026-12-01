@@ -145,7 +145,7 @@ def _dry_run(inv: Invocation, cfg: config.Config, skill: str, path: str) -> int:
         if row is None:
             raise CliError("not_found")
         if row.state != "unresolved":
-            raise CliError("refused.not_ready", state=row.state, expected="unresolved")
+            raise CliError("refused.not_ready", state=row.state, expected=["unresolved"])
         decision = proposals.decide_resolve(conn, row, path)
     if decision.kind == "existing":
         action = "existing"

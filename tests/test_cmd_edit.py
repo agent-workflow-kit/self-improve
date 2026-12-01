@@ -837,6 +837,8 @@ def test_only_ready_and_no_change_can_be_edited(
     assert doc["error"]["details"].get("state") == state
     if reason:
         assert doc["error"]["details"]["reason"] == reason
+        assert isinstance(doc["error"]["details"]["expected"], list)
+    schemacheck.assert_valid(doc, "cli/error.json")
     assert slots() == 1 and "resume_dry_run" not in steps(fake)
 
 

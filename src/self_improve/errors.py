@@ -392,6 +392,11 @@ class CliError(Exception):
 
     def __init__(self, name: str, message: str | None = None, **details: Any) -> None:
         condition = CONDITIONS[name]  # an unknown name is a bug: KeyError, reported as internal
+        if "expected" in details and details["expected"] is not None:
+            # ``details.expected`` is always an array of state names (interface.md): a bare
+            # string or any other sequence is normalized here so no emitter can break the shape.
+            expected = details["expected"]
+            details["expected"] = [expected] if isinstance(expected, str) else list(expected)
         if condition.code == "failed" and "retryable" not in details:
             details["retryable"] = condition.reason in RETRYABLE_REASONS
         for key in condition.required:
