@@ -196,6 +196,8 @@ def test_the_stop_and_forget_defaults_follow_the_real_schemas(
     [
         ("live", {"already_final": False, "canceled": False, "recorded_by_stop": False,
                   "outcome": "killed", "end_reason": "stopped", "run_exit_code": 15}),
+        ("live_reported", {"already_final": False, "canceled": False, "recorded_by_stop": False,
+                           "outcome": "done", "end_reason": "stopped", "run_exit_code": 0}),
         ("canceled", {"already_final": False, "canceled": True, "recorded_by_stop": False,
                       "outcome": "not-started", "end_reason": "canceled", "run_exit_code": 12}),
         ("orphan", {"already_final": False, "canceled": False, "recorded_by_stop": True,

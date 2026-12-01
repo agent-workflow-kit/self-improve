@@ -21,6 +21,7 @@ it is never in argv, the environment, the store or the log.
 from __future__ import annotations
 
 import contextlib
+import sqlite3
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -142,18 +143,22 @@ def store_revision(
     *,
     tier: str,
     warnings: Sequence[str],
+    also: Callable[[sqlite3.Connection], None] | None = None,
 ) -> None:
     """Write the result of a validated run: the new edit (``revise_ready`` or
     ``revise_no_change``), ``stale`` when the target changed during the run, or for any other
     failure ``last_revision_error`` with the proposal otherwise unchanged. Fenced on the lease.
     A transition also stores the run's recomputed ``tier`` and context warnings; a failure
-    changes neither."""
+    changes neither. ``also`` runs inside the same transaction before the write (recovery closes
+    the run record there, so a crash leaves both or neither)."""
     refreshed: dict[str, Any] = {
         "tier": tier,
         "context_warnings": proposals.context_warnings_json(warnings),
     }
     if isinstance(found, artifact.Validated):
         with db.write() as tx:
+            if also is not None:
+                also(tx)
             proposals.transition(
                 tx, proposal_id, found.event, lease=lease, fields={**found.fields, **refreshed}
             )
@@ -165,9 +170,13 @@ def store_revision(
         if collected.num_turns is not None:
             costs["num_turns"] = collected.num_turns
         with db.write() as tx:
+            if also is not None:
+                also(tx)
             proposals.transition(tx, proposal_id, "revise_stale", lease=lease, fields=costs)
         return
-    session.fail_revision(db, lease, session.Failure(found.reason, CliError("internal")), run=run)
+    session.fail_revision(
+        db, lease, session.Failure(found.reason, CliError("internal")), run=run, also=also
+    )
 
 
 def revise_step(

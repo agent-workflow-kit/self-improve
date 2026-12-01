@@ -778,7 +778,7 @@ def test_an_open_edit_run_that_is_running_is_stopped_first_by_its_exact_id(
     edit_row: store.Store, fake: FakeScript, capsys: pytest.CaptureFixture[str]
 ) -> None:
     edit_status(fake, WORKING, KILLED)
-    fake.script("claude-session", "stop", {"variant": "live"})
+    fake.script("claude-session", "stop", {"variant": "live", "doc": {"run": 2}})
     recover(capsys)
     names = csteps(fake)
     assert names[:2] == ["status", "stop"]
@@ -1238,7 +1238,7 @@ def test_a_finished_done_edit_run_is_closed_with_the_frozen_artifact_hash(
     error = json.loads(
         edit_row.conn.execute("SELECT last_revision_error FROM proposals").fetchone()[0]
     )
-    assert error["reason"] == "runner_lost"  # still not validated (TODO(#32))
+    assert error["reason"] == "runner_lost"  # the row has no staged target hash: not validated
 
 
 def test_the_close_of_an_edit_run_of_a_moved_on_proposal_is_fenced_on_the_lease(

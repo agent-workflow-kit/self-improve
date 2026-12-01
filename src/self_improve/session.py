@@ -42,6 +42,7 @@ from __future__ import annotations
 import contextlib
 import os
 import posixpath
+import sqlite3
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -386,8 +387,11 @@ def deadline_seconds(launch: draft.Launch) -> float:
     return launch.timeout + DEADLINE_SLACK
 
 
-def stop_session(csession_id: str, heartbeat: _Heartbeat | None = None) -> bool:
-    """``claude-session stop <id> --grace 5s --json`` (60 s). True when the run is final after it.
+def stop_session(
+    csession_id: str, heartbeat: _Heartbeat | None = None, run: int | None = None
+) -> bool:
+    """``claude-session stop <id> --grace 5s --json`` (60 s). True when the run is final after it;
+    with ``run`` given, only when the run it stopped is that one (another run's end is not ours).
 
     The id is validated here; never raises for a failed call (False).
     """
@@ -407,7 +411,9 @@ def stop_session(csession_id: str, heartbeat: _Heartbeat | None = None) -> bool:
         stopped = csdocs.parse_stop(result.stdout)
     except csdocs.DocError:
         return False
-    return stopped.ended and stopped.csession_id == csession_id
+    return (
+        stopped.ended and stopped.csession_id == csession_id and (run is None or stopped.run == run)
+    )
 
 
 ForgetOutcome = Literal["purged", "unpurged", "gone", "live", "failed"]
@@ -707,10 +713,10 @@ def _run(job: Job, heartbeat: _Heartbeat, progress: _Progress) -> Collected:
     )  # fmt: skip
 
 
-def _stop_quietly(csession_id: str, heartbeat: _Heartbeat | None) -> None:
+def _stop_quietly(csession_id: str, heartbeat: _Heartbeat | None, run: int | None = None) -> None:
     """``stop_session`` that never fails the caller, except for a lost lease (``LeaseLost``)."""
     try:
-        stop_session(csession_id, heartbeat)
+        stop_session(csession_id, heartbeat, run)
     except LeaseLost:
         raise
     except Exception:  # noqa: BLE001  (best effort)
@@ -765,7 +771,7 @@ def _end_unconfirmed(
         and seen.run == run
         and seen.run_state in csdocs.LIVE_STATES
     ):
-        _stop_quietly(csession_id, heartbeat)
+        _stop_quietly(csession_id, heartbeat, run)
 
 
 def _dir_matches(plan_cwd: str, csession_dir: str, csession_id: str) -> bool:
@@ -846,13 +852,23 @@ def fail_draft(db: Store, lease: leases.Lease, proposal_id: str, exc: SessionFai
         )
 
 
-def fail_revision(db: Store, lease: leases.Lease, failure: Failure, *, run: int) -> None:
+def fail_revision(
+    db: Store,
+    lease: leases.Lease,
+    failure: Failure,
+    *,
+    run: int,
+    also: Callable[[sqlite3.Connection], None] | None = None,
+) -> None:
     """A revision that did not finish: the proposal stays as it is; ``last_revision_error``
-    ``{reason, run, at}`` is stored unless the failure is a veto, an escalation or a refusal."""
+    ``{reason, run, at}`` is stored unless the failure is a veto, an escalation or a refusal.
+    ``also`` runs inside the same transaction first (recovery closes the run record there)."""
     if failure.reason is None or not failure.note:
         return
     error = {"reason": failure.reason, "run": run, "at": format_ts(gateway.now())}
     with db.write() as tx:
+        if also is not None:
+            also(tx)
         proposals.note_revision_error(tx, lease.object_id, error, lease=lease)
 
 

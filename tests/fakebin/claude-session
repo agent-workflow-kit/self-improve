@@ -95,6 +95,8 @@ def status_labels() -> list[str]:
 
 
 def status(run: int = 1) -> dict:
+    # Known limit: without ``--run`` the fake reports ``current_run: 1`` (it keeps no sessions);
+    # a test that needs another current run scripts the ``status`` document itself.
     return {
         "csession_id": SESSION,
         "created_at": core.TS,
@@ -277,9 +279,10 @@ def start_doc(run: int = 1) -> dict:
     }
 
 
-STOP_VARIANTS = ("live", "canceled", "orphan")
+STOP_VARIANTS = ("live", "live_reported", "canceled", "orphan")
 """What ``stop`` reports (claude-session v0.45.2, stopper.py) when it did something: ``live`` a
-live run stopped by signal, ``canceled`` a pending run (no wrapper) canceled without a signal,
+live run stopped by signal, ``live_reported`` a live run that had already filed ``done`` and then
+ended ``stopped``, ``canceled`` a pending run (no wrapper) canceled without a signal,
 ``orphan`` a dead wrapper with a live child: stop signals the child and records the final state
 itself. A script picks one with ``{"variant": "<name>"}`` on the ``stop`` step."""
 
@@ -305,6 +308,12 @@ def stop_doc(
     if variant == "live":
         doc.update(
             already_final=False, ended=True, run_exit_code=15, state="killed", outcome="killed",
+            end_reason="stopped",
+            signals=[{"pid": 4241, "role": "wrapper", "signal": "SIGTERM"}],
+        )  # fmt: skip
+    elif variant == "live_reported":
+        doc.update(
+            already_final=False, ended=True, run_exit_code=0, state="exited", outcome="done",
             end_reason="stopped",
             signals=[{"pid": 4241, "role": "wrapper", "signal": "SIGTERM"}],
         )  # fmt: skip
