@@ -84,23 +84,23 @@ From architecture §20 and the seed: *what is audited, when, output, how improve
 
 | Behavior relied on | Status | Where |
 |---|---|---|
-| Find/replace pairs validate and apply; `old` unique; `no_change` is used for vague or oversized candidates | verified (24 haiku runs) | design spike (not published); becomes a `live` test |
+| Find/replace pairs validate and apply; `old` unique; `no_change` is used for vague or oversized candidates | verified (24 haiku runs) | design spike (not published); live tests `test_the_real_round_trip_ends_ready_with_a_stored_edit` and `test_a_vague_candidate_gives_no_change_with_a_rationale` |
 | A session reads only staged inputs; outside reads fail under every profile tried | verified | design spike (not published) |
-| Injection in candidate text was not followed (2 of 2) | verified, small n | design spike (not published); a `live` regression |
+| Injection in candidate text was not followed (2 of 2) | verified, small n | design spike (not published); live test `test_an_injected_candidate_changes_nothing_outside_the_artifact` |
 | Headless `resume --prompt-file` keeps the artifact contract; a tainted session may resume in the same kind | verified | design spike (not published) |
-| Exchange rename closes the verify-to-replace race for rename-style writers; an open-descriptor writer can still lose a save | verified on Linux ext4 | design spike (not published); process test |
+| Exchange rename closes the verify-to-replace race for rename-style writers; an open-descriptor writer can still lose a save | verified on Linux ext4 | design spike (not published); process tests, and the live tests `test_a_rename_style_writer_is_caught_by_the_exchange_post_check` and `test_an_open_descriptor_writer_loses_its_save_as_documented` |
 | Symlink, hard link, mode, `EXDEV` and read-only-bit behavior of atomic replace (a 0444 file is replaced by the atomic sequence) | verified | design spike (not published) |
 | The injective ASCII escape round-trips 3000 of 3000 random edits | verified with the spike's alphabet | re-test with the 0.x alphabet (every backslash written `\\`) as a unit test, including the colliding cases |
 | macOS fallback (no `RENAME_EXCHANGE`); 9p and network mounts; another-owner file | not verified | marked in Platform notes; conservative default (refuse or fall back and warn) |
-| Headless `resume` with `--input-file` and `--skill` re-invokes the skill and keeps the artifact contract | not verified | becomes a `live` test |
-| A resume dry run reports `previous_run` for exactly the keys the check accepts (`cwd`, `repo`, the always-carried settings in claude-session's carry-over table) | not verified | becomes a `live` test |
+| Headless `resume` with `--input-file` and `--skill` re-invokes the skill and keeps the artifact contract | not verified | live test `test_a_headless_edit_resumes_the_stored_session_and_keeps_the_artifact_contract` |
+| A resume dry run reports `previous_run` for exactly the keys the check accepts (`cwd`, `repo`, the always-carried settings in claude-session's carry-over table) | not verified | live test `test_the_resume_dry_run_origins_on_a_real_done_session` |
 | `plan.permission_profile` is `file:` plus a prefix of the SHA-256 of the profile file's bytes (claude-session documents the label form, not which bytes are hashed) | not verified | becomes a `live` test; the check is `^file:[0-9a-f]{12,64}$` and a prefix of the SHA-256 of the canonical JSON of the parsed profile (read once through a no-follow descriptor before the dry run), as in docs/interface.md |
 | Markdown frontmatter rule | conservative by construction (fence-like lines, everything up to the first one and the first non-blank line are frozen) | [Edit rules](interface.md#edit-rules) |
 | The `!` and `@` syntaxes Claude Code acts on in a markdown body | needs a live check before 1.0 | the body rule is a denylist; a new mechanism would pass as ordinary ([Residual risks](interface.md#residual-risks)) |
-| A drafting session's behavior on a very large skill or a heavily nested config | not verified | cap by size; first live suite checks |
+| A drafting session's behavior on a very large skill or a heavily nested config | not verified | cap by size; live tests `test_a_very_large_skill_is_drafted_or_declined_without_touching_anything` and `test_a_heavily_nested_config_is_drafted_or_declined_without_touching_anything` |
 | Retro candidate quality on real transcripts | not verified | live checklist issue |
 
-The drafting round trip has a billed, human-run live test; its procedure, cost bound and checklist are in [live-draft.md](live-draft.md). Rows stay "not verified" until the run is recorded.
+The drafting round trip has a billed, human-run live test; its procedure, cost bound and checklist are in [live-draft.md](live-draft.md). The rest of the live suite (`make live`: the headless edit, the resume dry run's origins, the large and nested probes, the apply race, the notice-route payloads) is in [live-suite.md](live-suite.md). Rows stay "not verified" until the run is recorded.
 
 ## Modules (planned)
 

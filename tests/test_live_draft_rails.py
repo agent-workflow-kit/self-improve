@@ -97,7 +97,8 @@ def test_the_live_module_is_marked_live_and_never_in_make_verify() -> None:
     text = Path("tests/test_live_draft.py").read_text()
     assert "pytestmark = pytest.mark.live" in text
     makefile = Path("Makefile").read_text()
-    assert "SELF_IMPROVE_LIVE" not in makefile and "-m live" not in makefile
+    verify = next(ln for ln in makefile.splitlines() if ln.startswith("verify:"))
+    assert "live" not in verify  # `make live` is its own target (tests/test_live_suite_rails.py)
 
 
 def test_no_workflow_enables_the_opt_in() -> None:

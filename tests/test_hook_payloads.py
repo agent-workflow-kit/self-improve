@@ -11,15 +11,19 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from self_improve import hooks, proposals, store
+from self_improve import gateway, hooks, proposals, store
 from self_improve.commands import cmd_propose
 
-from . import noticeroute_rules, schemacheck
+from . import execguard, noticeroute_rules, schemacheck
+from . import livedraft as ld
+from . import liveworld as lw
+from .conftest import REAL_ENVIRON
 from .fakes import FakeScript
 from .golden import Golden
 from .test_propose import (  # noqa: F401  (fixtures)
@@ -509,21 +513,46 @@ def test_a_hostile_proposal_row_puts_no_text_into_any_attention_payload(
     assert schemacheck.errors(sent[0], "hooks/post-attention.json") == []
 
 
+@pytest.fixture
+def real_notice_route(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+    """The real ``notice-route`` for the one test that asks for it, ``(binary, PATH)``.
+
+    The autouse ``refuse_real_exec`` allows only the interpreter and the fakes, so this fixture
+    lifts it for exactly this binary, and only under the live opt-in (``SELF_IMPROVE_LIVE_DRAFT=1``,
+    no CI variable): without the opt-in the test skips before anything is lifted. The lift is
+    this test's own ``monkeypatch`` (undone at its teardown), ``gateway.run`` is limited to this one
+    program for the same span, and the PATH is the real one captured before ``fake_shell`` replaced
+    it. See ``docs/live-suite.md``."""
+    try:
+        ld.evaluate_unbilled(REAL_ENVIRON)
+    except ld.LiveSkipped as exc:
+        pytest.skip(str(exc))
+    except ld.LiveRefused as exc:
+        pytest.fail(f"refused: {exc}", pytrace=False)
+    path = REAL_ENVIRON.get("PATH", "")
+    found = shutil.which(ld.NOTICE_ROUTE, path=path)
+    if found is None:
+        pytest.skip("notice-route is not installed")
+    real = execguard.allow_extra(monkeypatch, found)
+    allow = ld.Allowlist(lw.REAL_RUN, {ld.NOTICE_ROUTE: real}, programs=(ld.NOTICE_ROUTE,))
+    monkeypatch.setattr(gateway, "run", allow)
+    return real, path
+
+
 @pytest.mark.live
-def test_the_real_notice_route_accepts_every_payload(tmp_path: Path) -> None:
-    """Needs the real ``notice-route`` on PATH; pipes each payload through
+def test_the_real_notice_route_accepts_every_payload(
+    tmp_path: Path, real_notice_route: tuple[str, str]
+) -> None:
+    """Needs the real ``notice-route`` on PATH and the live opt-in; pipes each payload through
     ``notice-route test --stdin-json --config <tmp>/config.yaml`` and asserts a hook shape with no
     ignored label. The config (``enabled: false``) is passed explicitly: notice-route reads its
     home from the passwd database, so ``HOME`` and ``XDG_*`` isolate nothing. Never part of
-    ``make verify``."""
-    binary = shutil.which("notice-route")
-    if binary is None:
-        pytest.skip("notice-route is not installed")
-    from self_improve import gateway
-
+    ``make verify``; the exec guard is lifted for this binary alone (``real_notice_route``)."""
+    binary, path = real_notice_route
     config = tmp_path / "config.yaml"
     config.write_text("enabled: false\n")
     config.chmod(0o600)
+    seen: list[str] = []
     for hook, payload in every_payload():
         done = gateway.run(
             [
@@ -537,9 +566,11 @@ def test_the_real_notice_route_accepts_every_payload(tmp_path: Path) -> None:
             ],
             timeout=30,
             stdin=json.dumps(payload),
-            env={"PATH": os.environ["PATH"]},
+            env={"PATH": path},
         )
         assert done.returncode == 0, hook
         doc = json.loads(done.stdout)
         assert doc["source"] == "self-improve" and doc["hook"] == hook
         assert doc["shape"] == "hook" and doc["labels_ignored"] == 0
+        seen.append(hook)
+    print(ld.fact_line("notice_route", "pass", hooks=seen), file=sys.__stderr__, flush=True)

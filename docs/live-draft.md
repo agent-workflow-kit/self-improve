@@ -5,6 +5,9 @@ The 0.x release gate for drafting: one real round trip with the real `claude-ses
 
 ## Run it
 
+`make live` (see [live-suite.md](live-suite.md)) runs this module first and then the rest of the live
+suite with the same variables and the same rails. The command below runs this module alone.
+
 Prerequisites: `claude`, `claude-session` (0.45.2 or later) and `session-audit` (0.30.0 or later) on
 `PATH`, `bwrap` and `socat` for the sandbox, and a login in the environment.
 
@@ -52,7 +55,7 @@ variables set in the environment (names only; the values are never written to a 
 
 ## What it spends
 
-Five billed sessions: one `session-audit retro run`, three drafts (round trip, injected, vague) and
+This module alone starts five billed sessions: one `session-audit retro run`, three drafts (round trip, injected, vague) and
 one draft that is killed mid-run. Each is bounded by 8 turns and 5 minutes. claude-session has no
 per-session cost limit, so the cap is enforced between sessions: a session starts only when
 $0.10 of the cap is still unspent (the retro run and every draft check this before they start), a
