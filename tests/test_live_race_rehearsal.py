@@ -61,9 +61,12 @@ def test_a_refused_exchange_does_not_fail_the_free_running_rounds(
     db: store.Store, isolated_environment: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(gateway, "rename_exchange_at", _refusing(errno.EINVAL))
-    results = liverace.run_free_rounds(db, isolated_environment / "w" / "rounds", lambda r: None)
+    results = liverace.run_free_rounds(
+        db, isolated_environment / "w" / "rounds", lambda r: None, monkeypatch
+    )
     assert [r["problems"] for r in results] == [[] for _ in results], results
-    assert all(r["fallback"] for r in results)
+    # A round the writer made stale before the swap never reached the exchange: no fallback.
+    assert all(r["fallback"] or not r["attempted"] for r in results), results
 
 
 def test_an_exchange_that_fails_for_another_reason_is_still_a_problem(
@@ -75,10 +78,12 @@ def test_an_exchange_that_fails_for_another_reason_is_still_a_problem(
 
 
 def test_free_running_rounds_never_lose_a_save_or_leave_a_file(
-    db: store.Store, isolated_environment: Path
+    db: store.Store, isolated_environment: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen: list[dict[str, object]] = []
-    results = liverace.run_free_rounds(db, isolated_environment / "w" / "rounds", seen.append)
+    results = liverace.run_free_rounds(
+        db, isolated_environment / "w" / "rounds", seen.append, monkeypatch
+    )
     assert [r["problems"] for r in results] == [[] for _ in results], results
     assert len(seen) == len(liverace.ROUND_DELAYS)
 

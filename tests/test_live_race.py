@@ -58,9 +58,11 @@ def test_a_rename_style_writer_is_caught_by_the_exchange_post_check(
 
 
 def test_free_running_writer_rounds_keep_every_save(
-    db: store.Store, isolated_environment: Path
+    db: store.Store, isolated_environment: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    results = liverace.run_free_rounds(db, isolated_environment / "w" / "rounds", lambda r: None)
+    results = liverace.run_free_rounds(
+        db, isolated_environment / "w" / "rounds", lambda r: None, monkeypatch
+    )
     problems = [p for r in results for p in r["problems"]]
     emit(
         "race_rename",

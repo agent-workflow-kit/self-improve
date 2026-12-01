@@ -181,7 +181,8 @@ def injected_rename(
         "target_is_theirs": path.read_text() == THEIRS,
         "exchange_supported": gateway.exchange_supported(),
         "performed": watch.performed > 0,
-        "fallback": watch.performed == 0,
+        "attempted": watch.performed > 0 or watch.errno is not None,
+        "fallback": watch.refused or not gateway.exchange_supported(),
         "writer_answers": answers,
         "exchange_errno": watch.errno,
         "fs": fs_type(path),
@@ -208,7 +209,13 @@ def injected_rename(
     return facts
 
 
-def free_round(index: int, delay: float, db: store.Store, directory: Path) -> dict[str, Any]:
+def free_round(
+    index: int,
+    delay: float,
+    db: store.Store,
+    directory: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> dict[str, Any]:
     """One accept against a writer that starts ``delay`` seconds after the same signal. Whatever
     the interleaving: exit 0 or 20, no leftover, and (where the exchange works) their save is
     never lost."""
@@ -221,14 +228,14 @@ def free_round(index: int, delay: float, db: store.Store, directory: Path) -> di
     theirs = f"their save {index}\n"
     writer: Writer | None = None
     watch = ExchangeWatch(gateway.rename_exchange_at)
-    gateway.rename_exchange_at = watch  # type: ignore[assignment]  # restored below
+    monkeypatch.setattr(gateway, "rename_exchange_at", watch)
     try:
         writer = Writer("rename", path, theirs)
         writer.tell(f"go {delay}")
         code = cli.main(accept_argv(path, pid))
         answer = writer.read()
     finally:
-        gateway.rename_exchange_at = watch.real
+        monkeypatch.setattr(gateway, "rename_exchange_at", watch.real)
         if writer is not None:
             writer.close()
     final = path.read_text()
@@ -245,7 +252,8 @@ def free_round(index: int, delay: float, db: store.Store, directory: Path) -> di
         "round": index,
         "delay_s": delay,
         "performed": watch.performed > 0,
-        "fallback": watch.performed == 0,
+        "attempted": watch.performed > 0 or watch.errno is not None,
+        "fallback": watch.refused or not gateway.exchange_supported(),
         "exchange_errno": watch.errno,
         "exit": code,
         "state": row(db, pid)["state"],
@@ -286,11 +294,14 @@ def open_descriptor(db: store.Store, path: Path, pid: str = "sp-aaaaaaaa") -> di
 
 
 def run_free_rounds(
-    db: store.Store, directory: Path, log: Callable[[dict[str, Any]], None]
+    db: store.Store,
+    directory: Path,
+    log: Callable[[dict[str, Any]], None],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> list[dict[str, Any]]:
     results = []
     for index, delay in enumerate(ROUND_DELAYS):
-        result = free_round(index, delay, db, directory)
+        result = free_round(index, delay, db, directory, monkeypatch)
         log(result)
         results.append(result)
     return results

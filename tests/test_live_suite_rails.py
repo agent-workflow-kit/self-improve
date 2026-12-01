@@ -1057,7 +1057,7 @@ def test_a_refused_exchange_is_a_fallback_in_every_free_round(
     _needs_exchange()
     monkeypatch.setattr(gateway, "rename_exchange_at", _refusing(errno.EINVAL))
     directory = isolated_environment / "w" / "rounds"
-    results = liverace.run_free_rounds(race_db, directory, lambda r: None)
+    results = liverace.run_free_rounds(race_db, directory, lambda r: None, monkeypatch)
     assert [r["problems"] for r in results] == [[] for _ in results], results
     assert all(r["fallback"] and not r["performed"] for r in results)
 
@@ -1093,8 +1093,22 @@ def test_a_free_round_accepts_only_exit_0_or_20(
     flagged: bool,
 ) -> None:
     monkeypatch.setattr(liverace.cli, "main", lambda argv: code)
-    result = liverace.free_round(0, 0.0, race_db, isolated_environment / "w" / "rounds")
+    result = liverace.free_round(
+        0, 0.0, race_db, isolated_environment / "w" / "rounds", monkeypatch
+    )
     assert any("want 0 or 20" in p for p in result["problems"]) is flagged, result
+
+
+def test_a_round_stale_before_the_swap_is_not_reported_as_a_fallback(
+    race_db: store.Store, isolated_environment: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The writer's rename lands before verify: the apply exits 20 and never tries the exchange.
+    monkeypatch.setattr(liverace.cli, "main", lambda argv: 20)
+    result = liverace.free_round(
+        0, 0.0, race_db, isolated_environment / "w" / "rounds", monkeypatch
+    )
+    assert result["fallback"] is False and result["attempted"] is False, result
+    assert result["exchange_errno"] is None
 
 
 def test_the_filesystem_type_of_stacked_mounts_is_the_last_listed_and_the_longest_wins(
