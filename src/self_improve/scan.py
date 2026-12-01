@@ -13,8 +13,15 @@ also enforces the daily limit, ``scan.max_per_day`` and ``scan.max_per_retro`` a
 counts, so overlapping callers (a second scan after a lease takeover, a manual ``propose``) cannot
 overspend them. The in-memory per-call budget and the deadline are checked before that.
 
-TODO(#38): the failure streak (``scan_state``), the wedged-lease report and the ``scan_failing``
-attention; ``Report.hard_error`` and ``Report.failed_all`` carry what it needs.
+The failure streak, the wedged-lease report and the ``scan_failing`` attention live in
+``scanstate.py`` and ``commands/cmd_scan.py``; ``Report.hard_error``, ``Report.failed_all`` and
+``Report.considered`` carry what the streak needs. A draft that ended ``session_timeout`` while its
+run timeout was shortened to the time left was ended by scan's own deadline, not by a fault: it is
+counted in ``Report.deadline_timeouts`` and left out of the streak (neither a failure nor a
+success). "Shortened" means cut below what an uncut call could give, ``min(draft.timeout,
+DEADLINE_SECONDS)``, by more than ``SHORTENED_TOLERANCE``, and only when an earlier candidate of
+the same call already started a model run (the first run of a call is never neutral); a run that
+ended on the turn limit (``runs.end_reason`` ``max_turns``) is never neutral.
 """
 
 from __future__ import annotations
@@ -46,6 +53,8 @@ DEADLINE_SECONDS = 30 * 60
 """The scan deadline, tested before every candidate (a fixed constant)."""
 MIN_RUN_SECONDS = 60.0
 """No run starts with less time than this left."""
+SHORTENED_TOLERANCE = 1.0
+"""A run timeout this close to what an uncut call gets is not counted as cut by the deadline."""
 MAX_RETROS_SHOWN = 20
 ABANDON_AFTER = 3
 """``retro show`` failures (calls, kept per retro) after which a retro is abandoned."""
@@ -66,8 +75,12 @@ class Report:
     proposals: list[proposals.Proposal] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     hard_error: CliError | None = None
+    deadline_timeouts: int = 0
+    """Failed drafts whose ``session_timeout`` came from a run timeout shortened by the deadline."""
+    considered: int = 0
+    """``drafted`` minus ``deadline_timeouts``: the drafts the streak judges."""
     failed_all: bool = False
-    """``drafted > 0`` and every draft of this call ended ``failed`` (for the streak, #38)."""
+    """``considered > 0`` and every considered draft ended ``failed`` (for the streak)."""
 
     def warn(self, name: str) -> None:
         if name in WARNINGS and name not in self.warnings:
@@ -102,6 +115,13 @@ class Scan:
         self.complete_now: set[str] = set()
         self.lost = False
         self.stop = False
+        self.shortened = False
+        """Whether the last run timeout was cut to the time left (set by ``_run_timeout``)."""
+        self.asked = False
+        """Whether ``_run_timeout`` was asked for the candidate in hand (it is asked twice)."""
+        self.earlier_run = False
+        """Whether an earlier candidate of this call prepared a model run (the first never is
+        deadline-cut)."""
 
     # -- the lease ------------------------------------------------------------------------------
 
@@ -208,6 +228,19 @@ class Scan:
                 ).fetchone()[0]
             )
 
+    def _end_reason(self, proposal_id: str) -> str | None:
+        """The end reason claude-session reported for the proposal's latest run (``timeout`` or
+        ``max_turns`` for a ``session_timeout`` outcome), ``None`` when none is stored."""
+        if self.db is None:
+            return None
+        with self.db.read() as conn:
+            row = conn.execute(
+                "SELECT end_reason FROM runs WHERE proposal_id = ?"
+                " ORDER BY run_number DESC LIMIT 1",
+                (proposal_id,),
+            ).fetchone()
+        return None if row is None else row[0]
+
     def _has_proposal(self, retro_id: str, candidate_id: str) -> bool:
         if self.db is None:
             return False
@@ -245,7 +278,14 @@ class Scan:
         left = self.deadline - gateway.monotonic()
         if left < MIN_RUN_SECONDS:
             raise CliError("internal")
-        return min(float(self.cfg.get("draft.timeout")), left)
+        full = float(self.cfg.get("draft.timeout"))
+        # Only time spent on earlier model runs of this call is what the deadline cut: the
+        # overhead before the first run (retro show, launch checks, hooks) never makes it neutral.
+        self.shortened = self.earlier_run and (
+            left < min(full, DEADLINE_SECONDS) - SHORTENED_TOLERANCE
+        )
+        self.asked = True
+        return min(full, left)
 
     # -- the loop -------------------------------------------------------------------------------
 
@@ -299,7 +339,10 @@ class Scan:
             if not deferred:
                 self._mark_complete(retro_id)
         report.deferred = len([r for r in eligible if r not in self.complete_now])
-        report.failed_all = report.drafted > 0 and report.failed == report.drafted
+        report.considered = report.drafted - report.deadline_timeouts
+        report.failed_all = (
+            report.considered > 0 and report.failed - report.deadline_timeouts == report.considered
+        )
         return report
 
     def _candidates(
@@ -367,6 +410,9 @@ class Scan:
         """Run one candidate and count it; ``True`` when the retro must stay incomplete."""
         report = self.report
         try:
+            self.shortened = False
+            self.earlier_run = self.earlier_run or self.asked
+            self.asked = False
             out = cmd_propose.run_candidate(call, cid)
         except cmd_propose.ScanFiltered:
             report.filtered += 1
@@ -420,6 +466,12 @@ class Scan:
                 self.dry_retro_slots[call.retro.id] = self.dry_retro_slots.get(call.retro.id, 0) + 1
             if out.row is not None and out.row.state == "failed":
                 report.failed += 1
+                if (
+                    out.row.data.get("reason") == "session_timeout"
+                    and self.shortened
+                    and self._end_reason(out.row.id) == "timeout"
+                ):
+                    report.deadline_timeouts += 1
         return False
 
 
