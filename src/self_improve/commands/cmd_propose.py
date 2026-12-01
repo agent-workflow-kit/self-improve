@@ -196,6 +196,8 @@ class Hand:
     inv: Invocation
     tick: Callable[[], None] | None = None
     """``scan``'s renewal of its own lease, called with every proposal-lease renewal."""
+    on_signal: Callable[[sigexit.SignalExit], None] | None = None
+    """``scan``'s record of a signal the ``post-attention`` hook swallowed (see ``_attention``)."""
 
 
 class ScanFiltered(Exception):
@@ -222,6 +224,7 @@ class ScanMode:
     """Seconds: ``min(draft.timeout, time left)``, asked when the run is prepared."""
     slot: proposals.SlotPolicy
     tick: Callable[[], None]
+    on_signal: Callable[[sigexit.SignalExit], None]
 
 
 @dataclass
@@ -245,7 +248,9 @@ class Call:
     @property
     def hand(self) -> Hand:
         assert self.db is not None
-        return Hand(self.db, self.cfg, self.inv, None if self.scan is None else self.scan.tick)
+        if self.scan is None:
+            return Hand(self.db, self.cfg, self.inv)
+        return Hand(self.db, self.cfg, self.inv, self.scan.tick, self.scan.on_signal)
 
 
 @dataclass
@@ -629,11 +634,18 @@ ATTENTION_REASONS = {"ready": "proposal_ready", "failed": "draft_failed"}
 def _attention(hand: Hand, row: proposals.Proposal) -> None:
     """Step 14: ``post-attention`` for a row that entered ``ready`` or ``failed`` (best effort).
     ``hand.tick`` (``scan``'s lease renewal) runs while the hook does. A signal during the hook
-    is dropped: the stored result is what the command reports."""
+    is not lost: the stored result is what the command reports, but under ``scan`` the signal is
+    handed to ``hand.on_signal`` and the scan stops before its next candidate with its exit code."""
     reason = ATTENTION_REASONS.get(row.state)
-    if reason is not None:
-        with contextlib.suppress(Exception, sigexit.SignalExit):
-            hooks.fire_post_attention(hand.cfg, row, reason, hand.tick)
+    if reason is None:
+        return
+    try:
+        hooks.fire_post_attention(hand.cfg, row, reason, hand.tick)
+    except Exception:  # noqa: BLE001  # best effort
+        pass
+    except sigexit.SignalExit as stop:
+        if hand.on_signal is not None:
+            hand.on_signal(stop)
 
 
 def _fail_row(hand: Hand, row: proposals.Proposal, lease: leases.Lease, reason: str) -> None:

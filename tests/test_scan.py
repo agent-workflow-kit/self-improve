@@ -13,7 +13,18 @@ from typing import Any
 
 import pytest
 
-from self_improve import gateway, hooks, leases, proposals, recovery, retro, scan, session, store
+from self_improve import (
+    gateway,
+    hooks,
+    leases,
+    proposals,
+    recovery,
+    retro,
+    scan,
+    session,
+    sigexit,
+    store,
+)
 from self_improve.cli import main
 from self_improve.commands import cmd_propose
 
@@ -1420,3 +1431,33 @@ def test_a_scan_lease_lost_during_a_post_attention_hook_runs_no_later_hook(
     code, doc, _ = run(capsys)
     assert code == 0 and doc["warnings"] == ["already_running"]
     assert calls == [1]
+
+
+def test_a_signal_during_a_post_attention_hook_stops_the_scan_before_the_next_candidate(
+    fake: Any, work: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config(work)
+    set_candidates(fake, candidate("c1", "alpha"), candidate("c2", "beta"))
+    real = hooks.configured
+    monkeypatch.setattr(
+        hooks,
+        "configured",
+        lambda cfg, name: list(_SPEC) if name == "post-attention" else real(cfg, name),
+    )
+    step = Step(ready=("c1", "c2"))
+    monkeypatch.setattr(cmd_propose, "model_step", step)
+    calls: list[int] = []
+
+    def signalled(*_a: Any, **_k: Any) -> None:
+        calls.append(1)
+        raise sigexit.SignalExit(143)
+
+    monkeypatch.setattr(hooks, "_run_one", signalled)
+    code = main(["scan", "--json"])
+    capsys.readouterr()
+    assert code == 143  # the signal's code, not the stored result's 0
+    assert calls == [1]  # no second hook
+    with store.open_store() as db:
+        states = db.conn.execute("SELECT state FROM proposals").fetchall()
+        assert db.conn.execute("SELECT count(*) FROM leases").fetchone()[0] == 0
+    assert states == [("ready",)]  # candidate 1 keeps its stored result; candidate 2 never started
