@@ -160,7 +160,7 @@ def test_a_kill_during_the_resume_stops_the_exact_session_and_notes_runner_lost(
     ended["doc"]["run"] = {**ended["doc"]["run"], "run": 2}
     prior = [live] * len([c for c in steps(fake) if c == "status"])  # the fake counts calls
     status_script(fake, pid, *prior, live, ended)
-    fake.script("claude-session", "stop", {"variant": "live"})
+    fake.script("claude-session", "stop", {"variant": "live", "doc": {"run": 2}})
     code, doc, _ = recover(capsys)
     assert code == 0 and doc["recoveries"][0]["result"] == "runner_lost"
     (stop,) = [c for c in fake.calls("claude-session") if c["step"] == "stop"]
@@ -496,7 +496,315 @@ def test_a_recovered_run_counts_against_the_cap(
     ended["doc"]["run"] = {**ended["doc"]["run"], "run": 2}
     prior = [live] * len([c for c in steps(fake) if c == "status"])  # the fake counts calls
     status_script(fake, pid, *prior, live, ended)
-    fake.script("claude-session", "stop", {"variant": "live"})
+    fake.script("claude-session", "stop", {"variant": "live", "doc": {"run": 2}})
     code, doc, _ = edit_cli(capsys, pid, instruction(work))
     assert code == 20 and doc["error"]["details"]["reason"] == "revision_limit"
     assert columns(pid, "runs")[0] == 2
+
+
+# --- review round 1: corrupt columns, ownership of a stop, no second recovery, gaps ---------------
+
+
+def die_after_close(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], pid: str, work: Path
+) -> None:
+    """The process dies after the run was closed ``done`` and before the revision was stored."""
+    real = artifact.judge
+    monkeypatch.setattr(artifact, "judge", lambda *a, **k: (_ for _ in ()).throw(Crash()))
+    die_in_edit(capsys, pid, work)
+    monkeypatch.setattr(artifact, "judge", real)
+    assert edit_run_rows()[0][3:5] == ("exited", "done") and stored(pid)[1] == 1
+
+
+def set_column(pid: str, column: str, value: str | None) -> None:
+    with store.open_store() as db, db.write() as tx:
+        tx.execute(f"UPDATE proposals SET {column} = ? WHERE id = ?", (value, pid))
+
+
+def candidates() -> list[tuple[str, str]]:
+    from self_improve import recovery
+
+    with store.open_store() as db:
+        return recovery._candidates(db)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["{bad", "[" * 1001 + "]" * 1001, "5", "[1]", '"text"', '{"reason": "x"}'],
+    ids=["syntax", "deep", "5", "list", "str", "no-run"],
+)
+def test_a_corrupt_last_revision_error_never_aborts_the_pass(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], bad: str,
+) -> None:  # fmt: skip
+    """A damaged error column is "no failure for this run": the closed run is recovered once, the
+    column is rewritten (cleared by the stored revision) and the next pass finds nothing."""
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    die_after_close(monkeypatch, capsys, pid, work)
+    set_column(pid, "last_revision_error", bad)
+    lease_expires(clock)
+    assert [p for p, _ in candidates()] == [pid]  # no OperationalError from the SQL
+    code, doc, _ = recover(capsys)
+    assert code == 0 and [r["result"] for r in doc["recoveries"]] == ["ready"]
+    assert stored(pid)[1] == 2 and stored(pid)[5] is None
+    assert candidates() == []
+    code, doc, _ = recover(capsys)
+    assert code == 0 and doc["recoveries"] == []
+
+
+def test_a_corrupt_error_column_does_not_hide_the_other_candidates(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    from .test_recovery import ready_with_open_edit
+
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    die_after_close(monkeypatch, capsys, pid, work)
+    set_column(pid, "last_revision_error", "{bad")
+    with store.open_store() as db:
+        ready_with_open_edit(db, "sp-bbbbbbbb")
+    assert sorted(p for p, _ in candidates()) == sorted([pid, "sp-bbbbbbbb"])
+
+
+def test_a_corrupt_context_warnings_column_does_not_abort_the_recovery(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    kill_at(monkeypatch, "resume", after=True)
+    die_in_edit(capsys, pid, work)
+    set_column(pid, "context_warnings", "{bad")
+    lease_expires(clock)
+    code, doc, _ = recover(capsys)
+    assert code == 0 and [r["result"] for r in doc["recoveries"]] == ["ready"]
+    assert stored(pid)[1] == 2 and columns(pid, "context_warnings")[0] != "{bad"
+
+
+def stop_reporting(fake: FakeScript, run: int, variant: str = "live") -> None:
+    fake.script("claude-session", "stop", {"variant": variant, "doc": {"run": run}})
+
+
+def test_stop_session_succeeds_only_for_the_run_it_was_asked_about(
+    fake: FakeScript, isolated_environment: Path
+) -> None:
+    stop_reporting(fake, 3)
+    assert session.stop_session(ID) is True  # no run asked: any final run
+    assert session.stop_session(ID, None, 3) is True
+    assert session.stop_session(ID, None, 2) is False  # it ended another run: not ours
+
+
+def test_a_stop_that_ended_another_run_leaves_the_row_pending(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    old = stored(pid)
+    fake.script("claude-session", "resume_dry_run", {"doc": good_doc(make_launch(), run=2)})
+    kill_at(monkeypatch, "resume")
+    die_in_edit(capsys, pid, work)
+    lease_expires(clock)
+    live = {"doc": {**WORKING["doc"], "current_run": 2}}
+    live["doc"]["run"] = {**live["doc"]["run"], "run": 2}
+    prior = [live] * len([c for c in steps(fake) if c == "status"])
+    status_script(fake, pid, *prior, live, live)  # still live after the stop
+    stop_reporting(fake, 3)  # the stop says it ended run 3, not ours
+    code, doc, _ = recover(capsys)
+    assert code == 0 and doc["recoveries"] == [] and core(stored(pid)) == core(old)
+    assert stored(pid)[5] is None and edit_run_rows()[0][3] == "open" and lease_count() == 0
+
+
+def test_a_live_run_that_already_filed_done_is_stopped_then_validated_and_stored(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    kill_at(monkeypatch, "resume", after=True)
+    die_in_edit(capsys, pid, work)
+    done = fake._steps["claude-session:status"]  # scripted by the resume that just ran
+    lease_expires(clock)
+    live = {"doc": {**WORKING["doc"], "current_run": 2}}
+    live["doc"]["run"] = {**live["doc"]["run"], "run": 2, **done["doc"]["run"]}
+    live["doc"]["run"].update(state="working", outcome=None, end_reason=None, exit_code=None)
+    prior = [done] * len([c for c in steps(fake) if c == "status"])
+    status_script(fake, pid, *prior, live, done)
+    stop_reporting(fake, 2, "live_reported")
+    code, doc, _ = recover(capsys)
+    assert code == 0 and [r["result"] for r in doc["recoveries"]] == ["ready"]
+    assert "stop" in steps(fake) and stored(pid)[1] == 2 and validated_pairs(pid)
+    assert edit_run_rows()[0][3:5] == ("exited", "done")
+
+
+@pytest.mark.parametrize("path", ["open", "closed"])
+def test_a_failed_validation_is_never_recovered_a_second_time(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], path: str,
+) -> None:  # fmt: skip
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen, marker="not the marker")
+    if path == "open":
+        kill_at(monkeypatch, "resume", after=True)
+        die_in_edit(capsys, pid, work)
+    else:
+        real = artifact.judge
+        monkeypatch.setattr(artifact, "judge", lambda *a, **k: (_ for _ in ()).throw(Crash()))
+        die_in_edit(capsys, pid, work)
+        monkeypatch.setattr(artifact, "judge", real)
+    lease_expires(clock)
+    _, doc, _ = recover(capsys)
+    assert [r["result"] for r in doc["recoveries"]] == ["failed"]
+    first = (stored(pid), edit_run_rows())
+    assert first[0][5] is not None and json.loads(first[0][5])["reason"] == "marker_mismatch"
+    calls = len(steps(fake))
+    code, doc, _ = recover(capsys)
+    assert code == 0 and doc["recoveries"] == []
+    assert len(steps(fake)) == calls  # no new status call
+    assert (stored(pid), edit_run_rows()) == first  # `at` unchanged
+    assert candidates() == []  # and the row is no longer a candidate
+
+
+def test_a_hook_configuration_that_recovery_ignores_fires_on_a_live_propose(
+    fake: FakeScript,
+    spy: Spy,
+    work: Path,
+    frozen: Path,
+    capsys: pytest.CaptureFixture[str],
+    fake_shell: Path,
+) -> None:
+    """Positive control of ``test_recovery_never_calls_a_hook_or_the_attention_command``: the same
+    configuration, on a path that does fire (``post-attention`` is only a hook-point until #40, so
+    ``pre-draft`` stands in), touches its own marker."""
+    ran = work / "pre-draft-ran"
+    write_config(
+        Path(os.environ["HOME"]),
+        f'hooks:\n  post-attention:\n    - cmd: "touch {work / "hook-ran"}"\n'
+        f'  pre-draft:\n    - cmd: "touch {ran}"\n',
+    )
+    ready(fake, spy, work, frozen, capsys)
+    assert ran.exists() and not (work / "hook-ran").exists()
+
+
+def test_a_row_recorded_before_migration_five_is_runner_lost(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    old = stored(pid)
+    writes_revision(fake, spy, frozen)
+    kill_at(monkeypatch, "resume", after=True)
+    die_in_edit(capsys, pid, work)
+    with store.open_store() as db, db.write() as tx:
+        tx.execute("UPDATE runs SET run_token = NULL, target_sha256 = NULL WHERE kind = 'edit'")
+    lease_expires(clock)
+    code, doc, _ = recover(capsys)
+    assert code == 0 and [r["result"] for r in doc["recoveries"]] == ["runner_lost"]
+    now = stored(pid)
+    assert core(now) == core(old) and json.loads(now[5])["reason"] == "runner_lost"
+
+
+def test_a_recovered_revision_to_no_change_is_stored_and_logged_as_such(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen, outcome="no_change", replacements=[], rationale="Fine.")
+    kill_at(monkeypatch, "resume", after=True)
+    die_in_edit(capsys, pid, work)
+    lease_expires(clock)
+    code, doc, _ = recover(capsys)
+    assert code == 0 and [r["result"] for r in doc["recoveries"]] == ["no_change"]
+    assert columns(pid, "state, revision, post_sha256") == ("no_change", 2, None)
+    lines = (gateway.state_dir() / "log.jsonl").read_text().splitlines()
+    last = [r for r in map(json.loads, lines) if r["action"] == "proposal_state"][-1]
+    assert (last["state"], last["revision"]) == ("no_change", 2)
+
+
+def test_a_recovered_revision_stored_under_a_required_sandbox(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    kill_at(monkeypatch, "resume", after=True)
+    die_in_edit(capsys, pid, work)
+    write_config(Path(os.environ["HOME"]), "draft:\n  sandbox: required\n")
+    lease_expires(clock)
+    code, doc, _ = recover(capsys)
+    assert code == 0 and [r["result"] for r in doc["recoveries"]] == ["ready"]
+    assert stored(pid)[1] == 2
+
+
+def test_a_closed_unstored_run_with_an_unknown_status_is_pending_and_writes_nothing(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    die_after_close(monkeypatch, capsys, pid, work)
+    before = (stored(pid), edit_run_rows(), columns(pid, "updated_at"))
+    fake.script("claude-session", "status", {"exit": 1})
+    lease_expires(clock)
+    code, doc, _ = recover(capsys)
+    assert code == 0 and doc["recoveries"] == []
+    assert (stored(pid), edit_run_rows(), columns(pid, "updated_at")) == before
+    assert lease_count() == 0 and len(candidates()) == 1  # still there for the next command
+
+
+def test_a_no_change_proposal_revised_and_killed_is_recovered_to_ready(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    writes_artifact(fake, spy, frozen, outcome="no_change", replacements=[], rationale="Fine.")
+    _, doc, _ = run_propose(capsys, work)
+    pid = doc["proposals"][0]["id"]
+    assert stored(pid)[0] == "no_change"
+    writes_revision(fake, spy, frozen, replacements=[{"old": "Body.", "new": "Fuller body."}])
+    kill_at(monkeypatch, "resume", after=True)
+    die_in_edit(capsys, pid, work)
+    lease_expires(clock)
+    code, doc, _ = recover(capsys)
+    assert code == 0 and [r["result"] for r in doc["recoveries"]] == ["ready"]
+    assert stored(pid)[:2] == ("ready", 2)
+
+
+def test_a_closed_run_without_a_frozen_artifact_is_not_a_candidate(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    die_after_close(monkeypatch, capsys, pid, work)
+    assert [p for p, _ in candidates()] == [pid]
+    with store.open_store() as db, db.write() as tx:
+        tx.execute("UPDATE runs SET artifact_sha256 = NULL WHERE kind = 'edit'")
+    assert candidates() == []
+
+
+def test_unstored_is_true_only_for_a_closed_run_above_the_revision_without_its_own_failure(
+    fake: FakeScript, spy: Spy, work: Path, frozen: Path, clock: Clock,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:  # fmt: skip
+    from self_improve import recovery
+
+    pid, _ = ready(fake, spy, work, frozen, capsys)
+    writes_revision(fake, spy, frozen)
+    die_after_close(monkeypatch, capsys, pid, work)
+
+    def unstored() -> bool:
+        with store.open_store() as db:
+            p = proposals.get(db.conn, pid)
+            row = recovery._run_row(db.conn, pid, "edit", unsettled=True)
+        assert p is not None and row is not None and row.closed
+        return recovery._unstored(p, row)
+
+    assert unstored() is True
+    set_column(pid, "last_revision_error", json.dumps({"reason": "x", "run": 2, "at": "t"}))
+    assert unstored() is False  # a failure for this very run: not again
+    set_column(pid, "last_revision_error", json.dumps({"reason": "x", "run": 1, "at": "t"}))
+    assert unstored() is True  # a failure of another run does not count
+    set_column(pid, "last_revision_error", None)
+    set_column(pid, "revision", "2")
+    assert unstored() is False  # the revision of the run was stored

@@ -2,8 +2,8 @@
 
 This module grows with the drafting stage; each later issue adds its own section below the
 marked extension point (staging #25, start and adopt #26, the artifact validator #27, outcome
-mapping, recovery and cleanup #28, the validation of a recovered edit run #32) and does not
-touch the sections above it. The sections here:
+mapping, recovery and cleanup #28; the validation of a recovered edit run is in recovery.py)
+and does not touch the sections above it. The sections here:
 
 1. ``check_version``: claude-session is installed and at least ``MIN_VERSION``.
 2. Skill preflight (``skill_preflight``): ``--skill`` is ``plugin:skill`` and names the bundled

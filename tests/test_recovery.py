@@ -778,7 +778,7 @@ def test_an_open_edit_run_that_is_running_is_stopped_first_by_its_exact_id(
     edit_row: store.Store, fake: FakeScript, capsys: pytest.CaptureFixture[str]
 ) -> None:
     edit_status(fake, WORKING, KILLED)
-    fake.script("claude-session", "stop", {"variant": "live"})
+    fake.script("claude-session", "stop", {"variant": "live", "doc": {"run": 2}})
     recover(capsys)
     names = csteps(fake)
     assert names[:2] == ["status", "stop"]

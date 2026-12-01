@@ -97,7 +97,9 @@ def _candidates(db: Store) -> list[tuple[str, str]]:
             " WHERE p.state IN ('ready', 'no_change') AND r.kind = 'edit' AND r.state <> ?"
             " AND r.outcome = 'done' AND r.artifact_sha256 IS NOT NULL"
             " AND p.revision < r.run_number"
-            " AND COALESCE(json_extract(p.last_revision_error, '$.run'), 0) <> r.run_number"
+            " AND CASE WHEN json_valid(p.last_revision_error)"
+            " THEN COALESCE(json_extract(p.last_revision_error, '$.run'), 0) ELSE 0 END"
+            " <> r.run_number"
             " ORDER BY 1",
             (proposals.RUN_OPEN, proposals.RUN_OPEN),
         ).fetchall()
@@ -105,21 +107,22 @@ def _candidates(db: Store) -> list[tuple[str, str]]:
 
 
 def _run_row(
-    conn: sqlite3.Connection, proposal_id: str, kind: str, *, open_only: bool
+    conn: sqlite3.Connection, proposal_id: str, kind: str, *, unsettled: bool
 ) -> RunRow | None:
     sql = (
         "SELECT run_number, run_token, target_sha256, state FROM runs"
         " WHERE proposal_id = ? AND kind = ?"
     )
-    if open_only:
-        # an open run, or the proposal's latest run closed ``done`` with a frozen artifact
+    if unsettled:
+        # an unsettled run: open, or the proposal's latest run closed ``done`` with a frozen
+        # artifact (its revision may never have been stored)
         sql += (
             " AND (state = ? OR (outcome = 'done' AND artifact_sha256 IS NOT NULL"
             " AND run_number = (SELECT runs FROM proposals WHERE id = ?)))"
         )
     sql += " ORDER BY run_number DESC LIMIT 1"
     params: tuple[Any, ...] = (proposal_id, kind)
-    if open_only:
+    if unsettled:
         params += (proposals.RUN_OPEN, proposal_id)
     found = conn.execute(sql, params).fetchone()
     if found is None:
@@ -212,7 +215,7 @@ def _recover_one(
 ) -> dict[str, object] | None:
     with db.read() as conn:  # re-read under the lease: another process may have settled it
         p = proposals.get(conn, pid)
-        run = _run_row(conn, pid, kind, open_only=kind == "edit")
+        run = _run_row(conn, pid, kind, unsettled=kind == "edit")
     if p is None:
         return None
     if kind == "draft":
@@ -260,7 +263,7 @@ def _stop_if_live(pid: str, csession_id: str, run: int, seen: Seen, hb: _Beat) -
     ):
         return seen
     hb()
-    session.stop_session(csession_id, hb)
+    session.stop_session(csession_id, hb, run)
     return _look(pid, csession_id, hb)
 
 
@@ -543,7 +546,7 @@ def _unstored(p: Proposal, run: RunRow) -> bool:
     if error is not None:
         try:
             failed_run = json.loads(error).get("run")
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError, RecursionError):
             failed_run = None
     return p.state in KEEP_SESSION and p.data["revision"] < run.number and failed_run != run.number
 
@@ -565,6 +568,10 @@ def _validate_edit(
     staged files are gone)."""
     found, collected = _judge(cfg, p, run, st, done, revision=run.number, prefix="revise")
     frozen = collected.artifact
+    try:
+        warnings = proposals.stored_context_warnings(p)
+    except CliError:
+        warnings = ()  # a damaged column must not abort the pass: the revision is still stored
     revise.store_revision(
         db,
         lease,
@@ -573,7 +580,7 @@ def _validate_edit(
         collected,
         run.number,
         tier=str(p.data["tier"]),
-        warnings=proposals.stored_context_warnings(p),
+        warnings=warnings,
         also=lambda tx: _close_run(
             tx, p.id, run, lease, st, None if frozen is None else frozen.sha256
         ),

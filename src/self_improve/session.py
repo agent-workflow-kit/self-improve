@@ -387,8 +387,11 @@ def deadline_seconds(launch: draft.Launch) -> float:
     return launch.timeout + DEADLINE_SLACK
 
 
-def stop_session(csession_id: str, heartbeat: _Heartbeat | None = None) -> bool:
-    """``claude-session stop <id> --grace 5s --json`` (60 s). True when the run is final after it.
+def stop_session(
+    csession_id: str, heartbeat: _Heartbeat | None = None, run: int | None = None
+) -> bool:
+    """``claude-session stop <id> --grace 5s --json`` (60 s). True when the run is final after it;
+    with ``run`` given, only when the run it stopped is that one (another run's end is not ours).
 
     The id is validated here; never raises for a failed call (False).
     """
@@ -408,7 +411,9 @@ def stop_session(csession_id: str, heartbeat: _Heartbeat | None = None) -> bool:
         stopped = csdocs.parse_stop(result.stdout)
     except csdocs.DocError:
         return False
-    return stopped.ended and stopped.csession_id == csession_id
+    return (
+        stopped.ended and stopped.csession_id == csession_id and (run is None or stopped.run == run)
+    )
 
 
 ForgetOutcome = Literal["purged", "unpurged", "gone", "live", "failed"]
@@ -708,10 +713,10 @@ def _run(job: Job, heartbeat: _Heartbeat, progress: _Progress) -> Collected:
     )  # fmt: skip
 
 
-def _stop_quietly(csession_id: str, heartbeat: _Heartbeat | None) -> None:
+def _stop_quietly(csession_id: str, heartbeat: _Heartbeat | None, run: int | None = None) -> None:
     """``stop_session`` that never fails the caller, except for a lost lease (``LeaseLost``)."""
     try:
-        stop_session(csession_id, heartbeat)
+        stop_session(csession_id, heartbeat, run)
     except LeaseLost:
         raise
     except Exception:  # noqa: BLE001  (best effort)
@@ -766,7 +771,7 @@ def _end_unconfirmed(
         and seen.run == run
         and seen.run_state in csdocs.LIVE_STATES
     ):
-        _stop_quietly(csession_id, heartbeat)
+        _stop_quietly(csession_id, heartbeat, run)
 
 
 def _dir_matches(plan_cwd: str, csession_dir: str, csession_id: str) -> bool:
